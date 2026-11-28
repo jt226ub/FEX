@@ -1249,9 +1249,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   fextl::vector<uint64_t> CodePages;
 
   if (HostCallPoint) {
-    // Listed under the guest page of the point, so that invalidating the point (its
-    // registration changing) discards it; the page is not marked as holding code.
-    CodePages.push_back(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK);
+    // Listed under the guest page of the point (in the shared map that invalidation
+    // walks, and in the thread's), so that invalidating the point (its registration
+    // changing) discards it. The page is not reported as holding code: nothing on it was
+    // translated.
+    const uint64_t Page = GuestRIP & FEXCore::Utils::FEX_PAGE_MASK;
+    CodePages.push_back(Page);
+    const std::array<uint64_t, 1> Entry {GuestRIP};
+    Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE);
   } else if (NeedsAddGuestCodeRanges) {
     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
     // contain code, inform the frontend so it can setup SMC detection.
