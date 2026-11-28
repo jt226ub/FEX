@@ -562,6 +562,48 @@ modes `jit_500_tso_split` (`VECTORTSOSPLIT=3`), `jit_500_tso_merge` and `jit_500
 in `Scripts/macos_asm_tests.py` (not in the default four), and
 configurations `--configs e2` in `Scripts/macos_bench.py` (with `--qos background`).
 
+**Why ordered vector copies are slow on the fast cores, and the store prefetch (round 3,
+task A; measured on an M6 Mac mini, macOS 27.2.1; options off by default).** Measured with
+`Source/Tools/CopyKernelProbe` (the benchmark's `copy_loop` inner loop exactly as the JIT
+emits it, dumped from the translated block, over working sets of 4K to 512M, per core
+type): on the M6's Super and Performance cores every `dmb` (`ishld`, `ishst` or `ish`)
+waits for each earlier store whose cache line the core does not yet own. A vector store
+stream with one barrier per store therefore pays one ownership miss per store once the
+destination is not in L1: today's `copy_loop` code costs about 8 cycles per 16 bytes at
+4K and 160 to 180 from 1M (Performance) or 8M (Super) upward, against 3.3 with ordering
+off. Loads are not the cost: a load stream with `dmb ishld` after every load stays at about
+1.5 cycles per 16 bytes from 4K to 512M. The efficiency cores do not show it at all (3.5
+to 3.8 at every size). Neither `dmb ishst` before the stores, nor `TSOBARRIERMERGE`, nor a
+load prefetch changes it; a prefetch-for-store does.
+
+- `VECTORTSOPREFETCH=D` (0 off, the default; a multiple of 8 up to 4096;
+  `EmitVectorTSOStorePrefetch` in `MemoryOps.cpp`): before each vector TSO store's barrier,
+  `prfm pstl1keep` of the address D bytes beyond the store's own. In the probe it keeps
+  the JIT's `copy_loop` code at 7.8 to 8.0 cycles per 16 bytes at every size from 4K to
+  512M on Super and Performance cores; on efficiency cores it costs up to 0.7 cycles at
+  128K to 1M and nothing measurable otherwise. A prefetch is a hint: not a memory access
+  for ordering, it never faults, and it changes no result, so ordering, atomicity and fault
+  behaviour are the barrier form's. Its rule for "ahead" is fixed (D bytes up): a
+  descending or scattered store pattern gets a useless prefetch, and a prefetch for store
+  takes ownership of a line another thread may be using (a performance effect only).
+  Benchmark results and the ordering proof (litmus and `TEAR-*` tests, soaks, a build
+  that drops the barrier when the option is on and fails 10 tests) are in the round 3
+  report (task A).
+- `VECTORTSOLRCPC3` (0/1, default 0; `UseVectorTSOLRCPC3`): FEAT_LRCPC3's `ldapur`/`stlur`
+  for SIMD&FP registers, for naturally aligned vector accesses of 1 to 16 bytes, only on a
+  host that implements FEAT_LRCPC3. Neither the M4 nor the M6 does, so the option changes
+  nothing on them and **the code has never executed**. The emitter forms (`ldapur`/`stlur`
+  B/H/S/D/Q, `ldap1`/`stl1`, `ldiapp`/`stilp`) are checked against reference encodings by
+  `FEXCoreEmitterEncodingTest` (Arm's A64 ISA XML release 2025-09 and Apple clang's
+  assembler), and `fexmac_hook_test vector-lrcpc3-code` forces the feature for one
+  context (testing build only), translates an aligned `movdqa` load and store that never
+  run, and finds `ldapur q`/`stlur q` in the code buffer (and none with the option off, or
+  with the host's own features).
+- Tests: `FEXCoreOrderingTest --option VECTORTSOPREFETCH=256`, mode `jit_500_tso_pf256` in
+  `Scripts/macos_asm_tests.py`, configurations `tso_on_pf256` and `tso_on_r2_pf256` in
+  `Scripts/macos_bench.py`, and `--copy-bytes N` there to run `copy_loop` at another
+  working-set size.
+
 **x87 stores were not ordered (found in round 2, fixed).** `fst`/`fstp` to memory (32,
 64 and 80 bits) went through the x87 stack pass (`x87StackOptimizationPass.cpp`:
 `StoreStackMem` became a plain `_StoreMemFPR`, the 80-bit form a plain 8-byte `_StoreMemFPR`
