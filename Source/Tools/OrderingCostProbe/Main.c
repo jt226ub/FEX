@@ -46,6 +46,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
 #include <pthread/qos.h>
 
 typedef void (*KernelFn)(uint64_t N, uint8_t* A, uint8_t* B, uint8_t* C);
@@ -606,7 +608,76 @@ static void* RunAll(void* Arg) {
   return NULL;
 }
 
-// Frequency per CPU number, at each QoS class.
+// Frequency and L1 data-cache reach per CPU number, at each QoS class.
+//
+// Two independent signs of the core type: the calibration loop's clock frequency, and the
+// latency of a random pointer chase over a working set that fits the L1 data cache of one
+// core type but not another (on the M6: Super 128K, Performance 64K, Efficiency 96K, per
+// hw.perflevelN.l1dcachesize). A 112K chase stays in L1 only on a core with a 128K L1.
+static uint8_t* ChaseBuf;
+static size_t ChaseLines;
+
+// Builds one random cycle through the first Lines 128-byte lines of ChaseBuf.
+static void BuildChase(size_t Lines) {
+  size_t* Order = malloc(Lines * sizeof(size_t));
+  for (size_t i = 0; i < Lines; ++i) {
+    Order[i] = i;
+  }
+  uint64_t X = 0x9E3779B97F4A7C15ULL;
+  for (size_t i = Lines - 1; i > 0; --i) {
+    X ^= X << 13;
+    X ^= X >> 7;
+    X ^= X << 17;
+    const size_t j = X % (i + 1);
+    const size_t T = Order[i];
+    Order[i] = Order[j];
+    Order[j] = T;
+  }
+  for (size_t i = 0; i < Lines; ++i) {
+    *(uint8_t**)(ChaseBuf + Order[i] * 128) = ChaseBuf + Order[(i + 1) % Lines] * 128;
+  }
+  free(Order);
+  ChaseLines = Lines;
+}
+
+__attribute__((noinline)) static uint8_t* Chase(uint8_t* P, uint64_t Steps) {
+  __asm__ volatile("1:\n" REP8("ldr %[p], [%[p]]\n") "subs %[n], %[n], #8\nb.ne 1b\n" : [p] "+r"(P), [n] "+r"(Steps) : : "memory", "cc");
+  return P;
+}
+
+// Cycles per chase step for a working set of Bytes, using GHz measured just before.
+static double ChaseCycles(size_t Bytes, double GHz) {
+  if (ChaseLines != Bytes / 128) {
+    BuildChase(Bytes / 128);
+  }
+  uint8_t* P = Chase(ChaseBuf, ChaseLines * 2 & ~7ULL); // warm
+  const uint64_t Steps = 8192;
+  const uint64_t T0 = NowNs();
+  P = Chase(P, Steps);
+  const uint64_t T = NowNs() - T0;
+  __asm__ volatile("" ::"r"(P));
+  return (double)T / (double)Steps * GHz;
+}
+
+static int MapSpinners;            // --spinners N: busy threads started before each class is measured
+static const char* MapSpinQos = "interactive";
+static int MapJoin;                // --join: the creator blocks in pthread_join instead of polling
+static volatile int SpinStop;
+
+static qos_class_t QosByName(const char* Name);
+
+static void* Spinner(void* Arg) {
+  (void)Arg;
+  uint64_t X = 0;
+  while (!__atomic_load_n(&SpinStop, __ATOMIC_RELAXED)) {
+    for (int i = 0; i < 100000; ++i) {
+      X += i;
+    }
+  }
+  __asm__ volatile("" ::"r"(X));
+  return NULL;
+}
+
 static void* CpuMap(void* Arg) {
   const QosRun* Q = Arg;
   ApplyClass(Q);
@@ -616,11 +687,18 @@ static void* CpuMap(void* Arg) {
     Calibrate(1 << 16, BufA, BufB, BufC);
   }
   CalN = SizeFor(Calibrate, 1.0);
-  double Sum[32] = {0}, Max[32] = {0};
-  int Count[32] = {0};
+  double Sum[32] = {0}, Max[32] = {0}, Ch48[32] = {0}, Ch112[32] = {0};
+  int Count[32] = {0}, N48[32] = {0}, N112[32] = {0};
   for (int i = 0; i < 2000; ++i) {
     const int C0 = CpuNumber();
     const double G = CalibrateGHz();
+    double L = 0;
+    const int Which = i % 4; // 0: frequency only, 1: 48K chase, 2: 112K chase, 3: frequency only
+    if (Which == 1) {
+      L = ChaseCycles(48 * 1024, G);
+    } else if (Which == 2) {
+      L = ChaseCycles(112 * 1024, G);
+    }
     const int C1 = CpuNumber();
     if (C0 == C1 && C0 >= 0 && C0 < 32) {
       Sum[C0] += G;
@@ -628,17 +706,33 @@ static void* CpuMap(void* Arg) {
       if (G > Max[C0]) {
         Max[C0] = G;
       }
+      if (Which == 1) {
+        Ch48[C0] += L;
+        N48[C0]++;
+      } else if (Which == 2) {
+        Ch112[C0] += L;
+        N112[C0]++;
+      }
     }
   }
-  printf("QoS %-12s", Q->Name);
+  printf("QoS %-12s (spinners %d at %s, creator %s)\n", Q->Name, MapSpinners, MapSpinners ? MapSpinQos : "-",
+         MapJoin ? "in pthread_join" : "polling");
   for (int c = 0; c < 32; ++c) {
     if (Count[c]) {
-      printf("  cpu%d: %d samples, mean %.2f max %.2f GHz;", c, Count[c], Sum[c] / Count[c], Max[c]);
+      printf("    cpu%-2d %5d samples  GHz mean %.2f max %.2f  chase 48K %5.1f cyc  112K %5.1f cyc\n", c, Count[c], Sum[c] / Count[c],
+             Max[c], N48[c] ? Ch48[c] / N48[c] : 0.0, N112[c] ? Ch112[c] / N112[c] : 0.0);
     }
   }
-  printf("\n");
   __atomic_store_n(&((QosRun*)Arg)->Done, 1, __ATOMIC_RELEASE);
   return NULL;
+}
+
+// Does the kernel accept an affinity tag? (Documented as unsupported on Apple silicon;
+// recorded so the map says so from a measurement, not from memory.)
+static void TryAffinity(void) {
+  thread_affinity_policy_data_t P = {1};
+  const kern_return_t K = thread_policy_set(mach_thread_self(), THREAD_AFFINITY_POLICY, (thread_policy_t)&P, THREAD_AFFINITY_POLICY_COUNT);
+  printf("thread_policy_set(THREAD_AFFINITY_POLICY, tag 1): %d (%s)\n", K, mach_error_string(K));
 }
 
 static void RunOn(void* (*Fn)(void*), QosRun* Q) {
@@ -655,11 +749,27 @@ static void RunOn(void* (*Fn)(void*), QosRun* Q) {
   // priority to the thread it waits for (seen on macOS 27.0.1: a background-QoS thread ran
   // on the performance cores while the main thread was in pthread_join, and on the
   // efficiency cores while it polled).
-  while (!__atomic_load_n(&Q->Done, __ATOMIC_ACQUIRE)) {
+  while (!MapJoin && !__atomic_load_n(&Q->Done, __ATOMIC_ACQUIRE)) {
     usleep(2000);
   }
   pthread_join(T, NULL);
   pthread_attr_destroy(&Attr);
+}
+
+static qos_class_t QosByName(const char* Name) {
+  if (!strcmp(Name, "initiated")) {
+    return QOS_CLASS_USER_INITIATED;
+  }
+  if (!strcmp(Name, "default")) {
+    return QOS_CLASS_DEFAULT;
+  }
+  if (!strcmp(Name, "utility")) {
+    return QOS_CLASS_UTILITY;
+  }
+  if (!strcmp(Name, "background")) {
+    return QOS_CLASS_BACKGROUND;
+  }
+  return QOS_CLASS_USER_INTERACTIVE;
 }
 
 static void PrintSysctl(const char* Name) {
@@ -679,10 +789,11 @@ static void PrintSysctl(const char* Name) {
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   const char* QosName = "interactive";
-  int List = 0, Map = 0;
+  int List = 0, Map = 0, QosGiven = 0;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--qos") && i + 1 < argc) {
       QosName = argv[++i];
+      QosGiven = 1;
     } else if (!strcmp(argv[i], "--reps") && i + 1 < argc) {
       Reps = atoi(argv[++i]);
     } else if (!strcmp(argv[i], "--ms") && i + 1 < argc) {
@@ -693,9 +804,15 @@ int main(int argc, char** argv) {
       List = 1;
     } else if (!strcmp(argv[i], "--cpumap")) {
       Map = 1;
+    } else if (!strcmp(argv[i], "--spinners") && i + 1 < argc) {
+      MapSpinners = atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--spinner-qos") && i + 1 < argc) {
+      MapSpinQos = argv[++i];
+    } else if (!strcmp(argv[i], "--join")) {
+      MapJoin = 1;
     } else {
       fprintf(stderr, "usage: %s [--qos interactive|initiated|default|utility|background|darwinbg|both] [--reps N] [--ms T] [--only substring]\n"
-                      "       [--list] [--cpumap]\n",
+                      "       [--list] [--cpumap [--spinners N] [--spinner-qos CLASS] [--join]]\n",
               argv[0]);
       return 2;
     }
@@ -743,6 +860,11 @@ int main(int argc, char** argv) {
   PrintSysctl("hw.perflevel0.logicalcpu");
   PrintSysctl("hw.perflevel1.name");
   PrintSysctl("hw.perflevel1.logicalcpu");
+  PrintSysctl("hw.perflevel2.name");
+  PrintSysctl("hw.perflevel2.logicalcpu");
+  PrintSysctl("hw.perflevel0.l1dcachesize");
+  PrintSysctl("hw.perflevel1.l1dcachesize");
+  PrintSysctl("hw.perflevel2.l1dcachesize");
   PrintSysctl("hw.optional.arm.FEAT_LRCPC");
   PrintSysctl("hw.optional.arm.FEAT_LRCPC2");
   PrintSysctl("hw.optional.arm.FEAT_LRCPC3");
@@ -764,9 +886,27 @@ int main(int argc, char** argv) {
                  {"background", QOS_CLASS_BACKGROUND, 0},
                  {"darwinbg", QOS_CLASS_BACKGROUND, 1}};
   if (Map) {
+    ChaseBuf = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TryAffinity();
+    pthread_t Spin[64];
+    const int NSpin = MapSpinners > 64 ? 64 : MapSpinners;
+    for (int k = 0; k < NSpin; ++k) {
+      pthread_attr_t A;
+      pthread_attr_init(&A);
+      pthread_attr_set_qos_class_np(&A, QosByName(MapSpinQos), 0);
+      pthread_create(&Spin[k], &A, Spinner, NULL);
+      pthread_attr_destroy(&A);
+    }
     for (size_t c = 0; c < sizeof(Classes) / sizeof(Classes[0]); ++c) {
+      if (QosGiven && strcmp(QosName, Classes[c].Name)) {
+        continue; // --cpumap --qos X: only that class
+      }
       QosRun Q = {Classes[c].Qos, Classes[c].Name, Classes[c].DarwinBG};
       RunOn(CpuMap, &Q);
+    }
+    SpinStop = 1;
+    for (int k = 0; k < NSpin; ++k) {
+      pthread_join(Spin[k], NULL);
     }
     PrintLoad("at end");
     return 0;
