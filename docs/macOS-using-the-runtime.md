@@ -1,0 +1,105 @@
+# Using the runtime
+
+A short guide for a project that wants x86-64 code translated on an Apple silicon Mac
+without Rosetta 2. The full reference is `docs/macOS-embedding-interface.md`, and the
+header `Source/Embedding/include/fexmac.h` is the authority where the two differ.
+
+## What it is
+
+A library, `fexmac`, with a plain C interface. Your program (the *host*) owns everything
+about the guest program: loading it, giving it memory, answering its system calls. The
+library does one job: it runs x86-64 code at an address you give it, on ARM64, keeping x86
+behaviour (flags, floating point, memory ordering if asked, exact state at faults,
+self-modifying code), and tells you when it stops and why.
+
+It is not an emulator, a loader or an operating-system layer. It knows nothing about any
+console or any game.
+
+## What you need
+
+- An Apple silicon Mac, macOS 26 or later, Xcode command line tools, CMake and Ninja.
+- If your program uses the hardened runtime (anything distributed outside the App Store
+  does), the entitlement `com.apple.security.cs.allow-jit`
+  (`Data/macOS/jit.entitlements`). No other entitlement is needed.
+
+## Build and link
+
+```
+git submodule update --init --depth 1 Source/Common/cpp-optparse External/fmt External/xxhash External/rpmalloc External/range-v3 External/unordered_dense
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_LTO=OFF -DENABLE_CCACHE=OFF
+ninja -C build fexmac_bundle
+```
+
+That produces `build/Lib/libfexmac_bundle.a`, one self-contained archive. Link it with
+`-lc++`; it depends on nothing else beyond the system. A shared library form exists for
+programs signed with a Team ID. See "The library and how to link it" in the reference.
+
+## The shape of a host program
+
+1. **Configure and create a context.** `fexmac_config_init`, set options, a system call
+   callback and (optionally) a cache directory, then `fexmac_context_create`. One context
+   per process.
+2. **Install the fault handlers,** once: `fexmac_install_fault_handlers`. Translated code
+   takes host faults by design and the library must see them. If your program has its own
+   signal handlers, chain to `fexmac_handle_fault` as the reference describes.
+3. **Give the guest memory.** Map it yourself at the addresses the guest expects, then
+   tell the library with `fexmac_memory_map` (and `fexmac_memory_protect` /
+   `fexmac_memory_unmap` when it changes). Guest addresses are host addresses.
+4. **Create a thread** on each host thread that will run guest code:
+   `fexmac_thread_create`. Fill a `fexmac_x86_state` (instruction pointer, stack pointer,
+   registers, `fs`/`gs` base) and apply it with `fexmac_thread_set_state`.
+5. **Run.** `fexmac_thread_run(thread, &stop)` executes guest code until something needs
+   you, then returns with `stop.reason`:
+
+   | Reason | Meaning | Usual response |
+   |---|---|---|
+   | `FEXMAC_STOP_SYSCALL` | the guest executed `syscall` and your callback asked to stop | handle it, set the result, run again |
+   | `FEXMAC_STOP_HALT` | the guest executed `hlt` | usually the end |
+   | `FEXMAC_STOP_GUEST_FAULT` | the guest faulted; the stop record has the address, kind and x86 exception | deliver it to the guest's own handler, or end |
+   | `FEXMAC_STOP_UNSUPPORTED_INSTRUCTION` | an instruction the translator does not handle | report it (see "Reporting problems") |
+   | `FEXMAC_STOP_REQUESTED` | another thread called `fexmac_thread_request_stop` | whatever you stopped it for |
+
+   Read and change guest registers between runs with `fexmac_thread_get_state` and
+   `fexmac_thread_set_state`.
+6. **When guest code changes** outside the guest's own writes (you load or unload a
+   module, or patch code), call `fexmac_invalidate` for the range.
+7. **Tear down:** destroy threads, then the context.
+
+Calling a native function on the guest's behalf (a reimplemented system library, for
+example) is your side of the boundary: stop at the call, read the arguments from the
+guest state by the x86-64 calling convention, call your native code, write the result
+back, run again.
+
+## Choices you have to make
+
+- **Memory ordering.** x86 guarantees an ordering of memory operations between threads
+  that ARM does not. The library emulates it in software. Scalar ordering is cheap; full
+  ordering (vectors and string instructions too) costs real time. See the options
+  section of the reference and `docs/macOS-benchmarks.md` for measured figures before
+  choosing. If the guest is single-threaded until you start a second thread, the
+  `TSODEFERRED` option skips the cost until then.
+- **The code cache.** Set `code_cache_enabled` so translations are saved and the next
+  launch does not repeat them. Read the trust rules in the header first: a cache file is
+  code that will run.
+- **Options.** Only options whose effect on macOS has been checked are accepted; any
+  other name is refused. `fexmac_option_known` tells you.
+
+## Limits you must design around
+
+- **No guest memory below 4GB.** macOS reserves it in every 64-bit process. 32-bit guest
+  code cannot run.
+- **16K pages.** Guest software assumes 4K. Protection finer than 16K cannot always be
+  enforced; the library tells you when it cannot (`FEXMAC_DONE_UNENFORCED`).
+- **One context per process.**
+- **Apple silicon and macOS only.**
+
+The current list, with what has and has not been shown on real hardware, is in
+`docs/macOS-port-status.md` ("Known limits", "Open items"). Read it before relying on a
+behaviour.
+
+## Reporting problems
+
+Say which machine, macOS version and library version (`fexmac_version`), the options in
+use, the stop record if there is one, and the smallest guest code that shows it. Do not
+attach game files, firmware or keys, or more guest code than the few instructions
+involved. `CONTRIBUTING.md` says how a report becomes a test.
