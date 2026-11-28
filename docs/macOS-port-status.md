@@ -1375,9 +1375,10 @@ started.
 ## Known defects found after 1.0 (round 2)
 
 Added 28 November 2026. Found by round 2's tests on the M4; fixed (or given an opt-in) on
-the round 2 integration branch `macos/wp-r2-ordering-speed`, **not on `macos/v1` or
-`main`**. Details: that branch's copy of this document and the umbrella repository's round
-2 report (task E).
+the round 2 integration branch, which was merged into `macos/v1` and `main` at the owner's
+request on 28 November 2026 (the 1.0 code before that merge, `7d859d8b3`, has them).
+Details: the umbrella repository's round 2 report (task E). The round 2 speed options
+are all off by default.
 
 - **x87 stores to memory bypassed the ordering emulation.** `fst`/`fstp` (32, 64 and 80
   bits) and `fbstp` were emitted as plain stores whatever the ordering settings said. The 1.0 litmus tests had no x87 store test; round 2's x87
