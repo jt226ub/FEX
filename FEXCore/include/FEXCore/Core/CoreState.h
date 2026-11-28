@@ -489,6 +489,13 @@ struct CpuStateFrame {
 
   uint32_t SignalHandlerRefCounter {};
 
+#ifdef __APPLE__
+  // The guest thread's logical CPU number (see FEXCore::CPUID::SetHostThreadVirtualCPU),
+  // which rdtscp (TSC_AUX) and rdpid read. Set by the embedder. Fills the padding before
+  // Thread, so no later member moves.
+  uint32_t VirtualCPU {};
+#endif
+
   InternalThreadState* Thread;
 
 #ifdef _WIN32

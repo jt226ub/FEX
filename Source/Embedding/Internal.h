@@ -178,6 +178,12 @@ struct fexmac_context {
   fexmac_syscall_fn SyscallFn {};
   void* SyscallUserData {};
 
+  // The logical CPU count the guest is told (fexmac_config.guest_cpu_count, or the host's)
+  // and the next number to hand out when every one is taken (fexmac_thread_create, under
+  // ThreadsMutex).
+  uint32_t GuestCPUCount {};
+  uint32_t NextSharedCPU {};
+
   // One descriptor table for every thread, used as both GDT and LDT. Every selector a
   // guest can load reads a present-but-null descriptor instead of memory past the end.
   static constexpr size_t DescriptorCount = 8192;
@@ -287,6 +293,9 @@ struct fexmac_thread {
   uint64_t GuestFPCR {};
   uint64_t HostFPCR {};
   std::atomic<bool> InGuestFPMode {};
+
+  // The guest's logical CPU number (fexmac_config.guest_cpu_count), fixed at creation.
+  uint32_t VirtualCPU {};
 };
 
 namespace fexmac {

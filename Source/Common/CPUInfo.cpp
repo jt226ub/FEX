@@ -16,8 +16,23 @@
 #endif
 #endif
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 namespace FEX::CPUInfo {
-#ifndef _WIN32
+#ifdef __APPLE__
+uint32_t CalculateNumberOfCPUs() {
+  // macOS has no /sys. hw.activecpu is the number of logical CPUs available to run
+  // threads now (hw.logicalcpu_max counts ones that may be offline).
+  int Count = 0;
+  size_t Size = sizeof(Count);
+  if (::sysctlbyname("hw.activecpu", &Count, &Size, nullptr, 0) != 0 || Count < 1) {
+    return 1;
+  }
+  return static_cast<uint32_t>(Count);
+}
+#elif !defined(_WIN32)
 uint32_t CalculateNumberOfCPUs() {
   constexpr auto parse_string = FMT_COMPILE("/sys/devices/system/cpu/cpu{}");
   constexpr auto max_parse_size = ::fmt::formatted_size(parse_string, UINT32_MAX);

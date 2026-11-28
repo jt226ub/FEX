@@ -175,6 +175,9 @@ private:
   FEXCore::CPUID::FunctionResults Function_06h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_07h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_0Dh(uint32_t Leaf) const;
+#ifdef __APPLE__
+  FEXCore::CPUID::FunctionResults Function_0Bh(uint32_t Leaf) const;
+#endif
   FEXCore::CPUID::FunctionResults Function_15h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_1Ah(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_24h(uint32_t Leaf) const;
@@ -233,7 +236,11 @@ private:
     // 0x0A: Architectural performance monitoring
     &CPUIDEmu::Function_Reserved,
     // 0x0B: Extended topology enumeration
+#ifdef __APPLE__
+    &CPUIDEmu::Function_0Bh,
+#else
     &CPUIDEmu::Function_Reserved,
+#endif
     // 0x0C: Reserved?
     &CPUIDEmu::Function_Reserved,
     // 0x0D: Processor extended state enumeration
@@ -279,7 +286,12 @@ private:
     // 0x1E: TMUL info
     &CPUIDEmu::Function_Reserved,
     // 0x1F: V2 Extended topology
+#ifdef __APPLE__
+    // The same levels as 0x0B (SMT and core; no module, tile or die levels).
+    &CPUIDEmu::Function_0Bh,
+#else
     &CPUIDEmu::Function_Reserved,
+#endif
     // 0x20: Processor History Reset info
     &CPUIDEmu::Function_Reserved,
     // 0x21: Unimplemented
@@ -345,7 +357,12 @@ private:
     // 0x0A: Architectural performance monitoring
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
     // 0x0B: Extended topology enumeration
+#ifdef __APPLE__
+    // The x2APIC id differs per guest thread.
+    {SupportsConstant::NONCONSTANT, NeedsLeafConstant::NEEDSLEAFCONSTANT},
+#else
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
+#endif
     // 0x0C: Reserved?
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
     // 0x0D: Processor extended state enumeration
@@ -392,7 +409,12 @@ private:
     // 0x1E: TMUL info
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
     // 0x1F: V2 Extended topology
+#ifdef __APPLE__
+    // The x2APIC id differs per guest thread.
+    {SupportsConstant::NONCONSTANT, NeedsLeafConstant::NEEDSLEAFCONSTANT},
+#else
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
+#endif
     // 0x20: Processor History Reset info
     {SupportsConstant::CONSTANT, NeedsLeafConstant::NOLEAFCONSTANT},
     // 0x21: Unimplemented/Reserved

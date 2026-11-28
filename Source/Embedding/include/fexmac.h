@@ -44,7 +44,8 @@
  * built with. 2.0 is the first version with struct_size fields; nothing built against the
  * 1.x headers of the development branch is compatible with it. 2.1 adds
  * fexmac_context_mark_memory_shared and fexmac_context_ordering_deferred (option
- * TSODEFERRED); no structure changed.
+ * TSODEFERRED); no structure changed. 2.2 grows fexmac_config (guest_cpu_count); a 2.1
+ * fexmac_config (72 bytes) is still accepted and means the defaults for the new fields.
  */
 #ifndef FEXMAC_H
 #define FEXMAC_H
@@ -66,7 +67,7 @@ extern "C" {
 /* Version of this header. fexmac_version() returns the version the library was built
  * with; see "Versions" above. */
 #define FEXMAC_VERSION_MAJOR 2
-#define FEXMAC_VERSION_MINOR 1
+#define FEXMAC_VERSION_MINOR 2
 #define FEXMAC_VERSION ((FEXMAC_VERSION_MAJOR << 16) | FEXMAC_VERSION_MINOR)
 
 typedef struct fexmac_context fexmac_context;
@@ -199,6 +200,18 @@ typedef struct fexmac_config {
   const char* code_cache_directory;
   uint32_t code_cache_enabled;
   uint32_t reserved2;
+
+  /* 2.2. The number of logical CPUs the guest is told it has (CPUID leaves 1, 4, 0xB,
+   * 0x1F and 0x80000008: one package, one thread per core). 0: the host's active logical
+   * CPU count (sysctl hw.activecpu, at most 64). Otherwise 1 to 64 (FEXMAC_ERROR_BAD_CONFIG
+   * outside that). Each guest thread is given a logical CPU number in [0, count) when it is
+   * created: the lowest one no other live thread of the context has, or, when every number
+   * is taken, the next one in turn (so threads share numbers only when there are more
+   * threads than CPUs). It stays the thread's for its life and is what the guest reads as
+   * the APIC id (leaf 1 EBX[31:24]), the x2APIC id (leaves 0xB and 0x1F EDX), TSC_AUX
+   * (rdtscp) and rdpid. It is not the host CPU the thread runs on. */
+  uint32_t guest_cpu_count;
+  uint32_t reserved3;
 } fexmac_config;
 
 /* Fills a config with defaults: no options, no callbacks. */
@@ -220,7 +233,9 @@ FEXMAC_EXPORT fexmac_result fexmac_context_create(const fexmac_config* config, f
  * thread (FEXMAC_ERROR_BUSY otherwise). */
 FEXMAC_EXPORT fexmac_result fexmac_context_destroy(fexmac_context* context);
 
-/* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx. */
+/* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx.
+ * Called from a system call callback, the per-thread values (the APIC ids) are those of
+ * the thread whose callback it is; elsewhere those of logical CPU 0. */
 FEXMAC_EXPORT fexmac_result fexmac_cpuid(fexmac_context* context, uint32_t function, uint32_t leaf, uint32_t out[4]);
 
 /* Discards translations of guest code in [address, address + size). Call it after

@@ -11,6 +11,8 @@
 
 extern const struct Subtest FPModeSubtests[];
 extern const size_t FPModeSubtestCount;
+extern const struct Subtest CPUCountSubtests[];
+extern const size_t CPUCountSubtestCount;
 
 int main(int argc, char** argv) {
   const struct {
@@ -18,6 +20,7 @@ int main(int argc, char** argv) {
     size_t Count;
   } Groups[] = {
     {FPModeSubtests, FPModeSubtestCount},
+    {CPUCountSubtests, CPUCountSubtestCount},
   };
   size_t Total = 0;
   for (size_t i = 0; i < sizeof(Groups) / sizeof(Groups[0]); ++i) {

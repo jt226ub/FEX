@@ -43,7 +43,9 @@ namespace {
   //    (a return to rip 0 matched an empty entry and branched to host address 0).
   //    With vector ordering, a barrier before fxsave/xsave/fnsave/fnstenv's stores and
   //    after fxrstor/xrstor/frstor/fldenv's loads.
-  constexpr uint32_t PortCacheRevision = 7;
+  // 8: round 4, A2: rdtscp's TSC_AUX and rdpid load the guest thread's logical CPU number
+  //    (CpuStateFrame::VirtualCPU) instead of the constant 0.
+  constexpr uint32_t PortCacheRevision = 8;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

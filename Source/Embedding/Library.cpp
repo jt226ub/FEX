@@ -16,6 +16,7 @@
 #include "Common/HostFeatures.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/CPUID.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -192,6 +193,13 @@ namespace {
   template<typename T>
   bool KnownSize(const T* Value) {
     return Value->struct_size == sizeof(T);
+  }
+  // fexmac_config: 2.0/2.1 (72 bytes, up to reserved2) or this version's layout.
+  constexpr uint32_t ConfigSize21 = offsetof(fexmac_config, reserved2) + sizeof(uint32_t);
+  static_assert(ConfigSize21 == 72);
+  template<>
+  bool KnownSize(const fexmac_config* Value) {
+    return Value->struct_size == ConfigSize21 || Value->struct_size == sizeof(fexmac_config);
   }
 
   // ---- Leaving the dispatcher ----
@@ -752,8 +760,17 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
     return FEXMAC_ERROR_INVALID_ARGUMENT;
   }
   *out_context = nullptr;
-  if (config->reserved || config->reserved2) {
+  // An older, smaller config: the fields it does not have are their defaults (zero).
+  // Nothing past its struct_size is read.
+  fexmac_config Full {};
+  memcpy(&Full, config, config->struct_size);
+  Full.struct_size = sizeof(Full);
+  config = &Full;
+  if (config->reserved || config->reserved2 || config->reserved3) {
     return FEXMAC_ERROR_UNSUPPORTED;
+  }
+  if (config->guest_cpu_count > 64) {
+    return FEXMAC_ERROR_BAD_CONFIG;
   }
   if (config->code_cache_enabled > 1 || (!config->code_cache_enabled && config->code_cache_directory) ||
       (config->code_cache_directory && !config->code_cache_directory[0])) {
@@ -840,6 +857,10 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
       HostFeatures.SupportsLRCPC3 = true;
     }
 #endif
+    // The guest's CPU count (fexmac_config.guest_cpu_count; 0: the host's, at most 64).
+    HostFeatures.GuestLogicalCPUs = config->guest_cpu_count ? config->guest_cpu_count :
+                                                              std::clamp<uint32_t>(HostFeatures.CPUMIDRs.size(), 1, 64);
+    Context->GuestCPUCount = HostFeatures.GuestLogicalCPUs;
     Context->HostFeatures = HostFeatures;
     Context->CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
@@ -1154,6 +1175,25 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
     Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(context->Descriptors[FEXCore::Core::CPUState::DEFAULT_USER_CS]);
     Frame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&SynchronousExceptionHandler);
     Thread->GuestFPCR = FPCRModeFromMXCSR(Frame->State.mxcsr);
+    // The lowest logical CPU number no live thread has; when all are taken, the next in
+    // turn (fexmac_config.guest_cpu_count).
+    {
+      const uint32_t Count = context->GuestCPUCount;
+      uint64_t Used[1] {};
+      static_assert(sizeof(Used) * 8 >= 64);
+      for (auto* Other : context->Threads) {
+        Used[0] |= 1ull << Other->VirtualCPU;
+      }
+      uint32_t CPU = 0;
+      while (CPU < Count && (Used[0] & (1ull << CPU))) {
+        ++CPU;
+      }
+      if (CPU == Count) {
+        CPU = context->NextSharedCPU++ % Count;
+      }
+      Thread->VirtualCPU = CPU;
+      Frame->VirtualCPU = CPU;
+    }
     context->Threads.push_back(Thread);
   }
   {
@@ -1330,9 +1370,11 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
   } else {
     // The guest's floating-point mode from the first block; the host's again after the
     // run, however it ended (EnterGuestFPMode in Internal.h).
+    FEXCore::CPUID::SetHostThreadVirtualCPU(thread->VirtualCPU);
     EnterGuestFPMode(thread);
     thread->Context->CTX->ExecuteThread(thread->Thread);
     LeaveGuestFPMode(thread);
+    FEXCore::CPUID::SetHostThreadVirtualCPU(0);
     // The run can end (a guest fault, a stop) before a store to write-protected code
     // that was being single-stepped reached the next block.
     FinishCodeWrite(thread);

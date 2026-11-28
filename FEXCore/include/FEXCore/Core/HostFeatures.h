@@ -135,6 +135,11 @@ struct HostFeatures {
   // Also used for determining number of CPU cores for CPUID
   fextl::vector<uint32_t> CPUMIDRs;
 
+  // The logical CPU count CPUID reports to the guest; 0: CPUMIDRs.size(), the host's.
+  // Not host state and not in the code cache key: CPUID runs at run time, and no
+  // translation depends on it.
+  uint32_t GuestLogicalCPUs {};
+
   // The Linux PID of this process. Useful for punching through perf-top information.
   uint32_t ProcessPID {};
 
