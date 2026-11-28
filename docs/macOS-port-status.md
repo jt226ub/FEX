@@ -26,7 +26,7 @@ items" below.
 Last full check, all on `macos/v1` at `3b12faa03` (the commits after it change documents
 only): the physical-Mac job at full level, every step that ran passed (umbrella
 repository run 46083556911; the Xcode 26.5 leg runs a reduced set, see "Test jobs";
-corrected in round 2: this said "both toolchains, every step PASS"). Soak level: never run in the job (round 2 check, 28 November 2026). The
+corrected in round 2: this said "both toolchains, every step PASS"). Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak). The
 hosted-Mac job (run 46083525991) and the Linux arm64 job (run 46083526078) green.
 Per-test results are in "Tests" below. Defects found after 1.0, not fixed on `macos/v1`:
 "Known defects found after 1.0 (round 2)" below.
@@ -1027,7 +1027,7 @@ lives in the private repository for that reason and checks this repository out r
 
 **Latest physical-Mac run: full level, `macos/v1` at `3b12faa03`, both toolchains**
 (umbrella run 46083556911): every step that ran passed on both legs (corrected in round 2:
-this said "every step PASS on both legs"; the Xcode leg's set is below). Soak level: never run in the job (round 2 check, 28 November 2026).
+this said "every step PASS on both legs"; the Xcode leg's set is below). Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
 Default toolchain: machine
 record, probe enforced, low-memory probe, build, linkage (including the non-Apple compile
 check), coverage, smoke, thread, `fexmac_c_test` 80 subtests, `fexmac_hook_test` 24, mutex
@@ -1154,7 +1154,7 @@ Where each test runs and its result on the last full check (all on `macos/v1` at
 `3b12faa03`): **hosted Mac** is this repository's `macos_core.yml` on GitHub's virtual Mac
 (run 46083525991, on every push to `main` or `macos/**`); **physical Mac** is the
 umbrella repository's `physical_mac.yml` on the M4 at full level (run 46083556911, started
-by push or by hand, not on every push; every step that ran passed; Soak level: never run in the job (round 2 check, 28 November 2026).), "both" meaning as built and as signed for the
+by push or by hand, not on every push; every step that ran passed; Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).), "both" meaning as built and as signed for the
 hardened runtime, on the default toolchain and, only where marked "also Xcode leg", the Xcode 26.5 leg;
 **Linux** is this repository's `linux_core_arm64.yml` (run 46083526078, on every push to
 `main` or `macos/**`). The port's own tools and `fexmac` are Apple-only by design and are
@@ -1170,7 +1170,7 @@ not built on Linux.
 | `FEXCoreASMTestRunner` with `Scripts/macos_asm_tests.py`, checked by `Scripts/macos_asm_check.py` against `Scripts/macos_asm_floor.txt` | Upstream's 2,292 assembly instruction tests plus the port's four in `unittests/macOS/ASM`, in four modes | 2,257 pass, 15 expected failures, 14 skips in each mode (the VM lacks CPU features), 0 unexpected | 2,265 pass, 15 expected failures, 6 skips in each mode, 0 unexpected, both; also Xcode leg |
 | `Scripts/macos_asm_tests.py --smc mtrack` on `SelfModifyingCode/` | The self-modifying-code tests with detection by write protection (package D) | pass, 3 of 3 per mode | pass, 3 of 3 per mode, both |
 | `Scripts/macos_fault_diff.py` with `fexmac_fault_diff` | Differential test of guest-fault delivery: 368 programs, each also with three flag preludes (1,472 cases), in 4 modes and 4 ways including a get/set-state round trip; the 2 known differences are in `fault_diff_known.txt` | pass | pass, both, 0 failures |
-| `FEXCoreOrderingTest` | Multi-thread x86 memory-ordering litmus tests and misaligned locked-operation counts, in three emulation modes; see "x86 memory ordering between threads" | pass; with emulation off or scalar, a forbidden outcome that does not appear only warns | pass, both, in each mode, the forbidden outcomes required with emulation off and scalar; 1,000 starts; also Xcode leg. The `--soak` figures in that section were measured by hand. Soak level: never run in the job (round 2 check, 28 November 2026). |
+| `FEXCoreOrderingTest` | Multi-thread x86 memory-ordering litmus tests and misaligned locked-operation counts, in three emulation modes; see "x86 memory ordering between threads" | pass; with emulation off or scalar, a forbidden outcome that does not appear only warns | pass, both, in each mode, the forbidden outcomes required with emulation off and scalar; 1,000 starts; also Xcode leg. The `--soak` figures in that section were measured by hand. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak). |
 | `FEXCoreMutexWakeTest` | The core's reader-writer lock never loses a wake-up, in six queueing orders | pass | pass, both; also Xcode leg; with the bug restored, two orders hang (by hand) |
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
 | `fexmac_hook_test` | The same library built with test hooks (the separate `fexmac_testing` build, never in production artefacts), 24 subtests: asynchronous signals held off while the core handles a misaligned access, translations overflowing the scratch buffer 0 to 5 times run correctly, translations moving through three code buffers (also from the code cache), a block ending exactly on a code buffer's last byte, 5,014 random-size blocks across six buffers, a first code buffer that cannot be made fails thread creation cleanly and a later one ends the process with an accurate message, a guest store into a code buffer's guard page is a guest fault, a block that never fits stops cleanly at its start and the thread stays usable, each code buffer ends in an inaccessible page, a write past the end of a code buffer dies with a message (also with a host handler chained), guest and callback accesses to guard pages are not claimed, the scratch-buffer guard is disarmed after each translation, a log callback cannot re-enter the library, a fault inside the handler crashes with a message instead of hanging, the log callback is never called from a signal handler, a failed create leaves no log hook, invalidation leaves fault signals unblocked. Round 2 adds `host-features-rcpc`, `vector-split16-testing-only` and 10 `deferred-*` subtests (the core's effective ordering flags, acknowledgement counts, a deliberately broken switch; 36 in all after the integration: 36 of 36 in 5 runs as built and 5 hardened on the M4) | 24 of 24, both | 24 of 24, both; also Xcode leg |
@@ -1520,7 +1520,7 @@ gate saw a short background spike ("Guest program and benchmark" states the load
 
 Of the test jobs (criterion 10): the physical-Mac job runs on one machine (an M4 Mac mini,
 macOS 27.0.1); its runner runs job code as the owner's account and is started by hand for
-supervised runs only (the umbrella's `docs/testing/physical-mac-runner.md`). Soak level: never run in the job (round 2 check, 28 November 2026).
+supervised runs only (the umbrella's `docs/testing/physical-mac-runner.md`). Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
 
 Upstream behaviour kept, not changed by the port: far jumps and calls through memory read
 a 32-bit offset also with REX.W (AMD's behaviour under an Intel CPUID), and `o32 iret`
@@ -1537,7 +1537,7 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   machine (`python3 Scripts/macos_bench.py --loader build/Bin/FEXCoreBench --out
   bench-out --final --write-docs`, from a clean tree).
 - **Physical-Mac runner:** a dedicated non-admin macOS user for the runner (the owner's
-  to set up); until then no nightly schedule. Soak level: never run in the job (round 2 check, 28 November 2026).
+  to set up); until then no nightly schedule. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
 - **Package C:** one sentence for `docs/macOS-embedding-interface.md`: a SIGSEGV or SIGBUS
   sent from outside can re-enter a chained handler (per the progress log; not yet in the
   document).
