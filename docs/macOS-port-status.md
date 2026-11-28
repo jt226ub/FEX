@@ -388,6 +388,12 @@ processors (the hosted virtual Mac) two threads sometimes share a core for a who
 one group and emulation on (or scalar), SB's relaxed outcome is reported but not
 required: two threads alone sometimes show none over 24 runs of 400,000 tries on a loaded
 M4, since it needs a load-acquire to pass a store-release; they must still overlap.
+Likewise a test that must show its forbidden outcome in the mode (`--expect weak` or
+`scalar`) and has not gets more sets of runs (at least two, then up to a minute for the
+test; reported, every outcome counts) before it fails: on an M6 one set of
+`REP-order-stosb-page` in `--tso scalar` misses its rare forbidden outcome in about three
+runs of four, and `MP-stosq-long`/`MP-movsq-long` occasionally do. With emulation on no
+test needs this, so nothing changes there.
 Counting tests instead run one of the locked operations the core emulates from every
 thread of every group on one misaligned operand and check the exact result; each thread
 takes a native ticket before and after its operations, and a gap between the two is the

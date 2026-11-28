@@ -33,7 +33,9 @@
 // Before running, every guest thread of a run waits at a host-side start barrier, so that
 // the threads that run the same code reach its first execution together. A test whose
 // threads were never seen to overlap gets up to two more sets of runs before it fails as
-// NOT RACING (all outcomes count). With fewer than four groups each run has
+// NOT RACING (all outcomes count). A test that must show its forbidden outcome in the
+// mode (--expect weak or scalar) and has not gets more sets of runs in the same way, for up
+// to a minute, before it fails. With fewer than four groups each run has
 // proportionally more iterations.
 //
 // Harness, all in hand-assembled x86-64 guest code:
@@ -3441,6 +3443,26 @@ int main(int argc, char** argv) {
     const bool RelaxedRequired = T.Relaxed >= 0 && (Opt.Mode == Options::TSO::Off || Groups >= 2);
     unsigned ExtraSets = 0;
     const double RacingBudget = Opt.Soak ? 1200.0 : 300.0; // seconds per test
+    const Expect Required = Opt.Want == Options::Expect::TSO    ? T.On :
+                            Opt.Want == Options::Expect::Weak   ? T.Off :
+                            Opt.Want == Options::Expect::Scalar ? T.Scalar :
+                                                                  Expect::Either;
+    // A test that must show its forbidden outcome in this mode (Break) and has not yet
+    // shown it also gets more sets of runs, at least two and then while the test has run
+    // for less than ForbiddenBudget. It still fails if the outcome never appears. Every
+    // outcome of every set counts as before. Only Break tests get these sets, so with
+    // emulation on (every test Hold or Either) nothing changes. The M6's cores show some of
+    // these shapes less often than the M4 the tests were tuned on: a single set of runs
+    // sometimes missed the outcome there.
+    unsigned ForbiddenSets = 0;
+    const double ForbiddenBudget = Opt.Soak ? 600.0 : 60.0; // seconds per test
+    auto ForbiddenSeen = [&] {
+      uint64_t N = 0;
+      for (int F : T.Forbidden) {
+        N += Counts[F];
+      }
+      return N != 0;
+    };
     auto Racing = [&] {
       uint64_t Overlap = 0;
       for (int I : T.Interleaved) {
@@ -3646,6 +3668,10 @@ int main(int argc, char** argv) {
       if (Run + 1 == RunLimit && !Broken && !Racing() && (ExtraSets < 2 || Elapsed < RacingBudget)) {
         ++ExtraSets;
         RunLimit += Runs;
+      } else if (Run + 1 == RunLimit && !Broken && Required == Expect::Break && FinalFailures == 0 && !ForbiddenSeen() &&
+                 (ForbiddenSets < 2 || Elapsed < ForbiddenBudget)) {
+        ++ForbiddenSets;
+        RunLimit += Runs;
       }
     }
 
@@ -3664,10 +3690,6 @@ int main(int argc, char** argv) {
     // have seen some instruction fault on more than one thread at once.
     const bool NeedConcurrentFaults = T.PatchedPerRun && Opt.Mode == Options::TSO::On && Groups >= 2;
     const auto [MostThreadsAtOneSite, FaultingSites] = FaultSiteSummary();
-    const Expect Required = Opt.Want == Options::Expect::TSO    ? T.On :
-                            Opt.Want == Options::Expect::Weak   ? T.Off :
-                            Opt.Want == Options::Expect::Scalar ? T.Scalar :
-                                                                  Expect::Either;
     std::string Verdict;
     bool Failed = true;
     if (Broken) {
@@ -3692,6 +3714,10 @@ int main(int argc, char** argv) {
     }
     if (ExtraSets) {
       Verdict += "; threads not seen to overlap at first, " + std::to_string(ExtraSets) + " more set(s) of " + std::to_string(Runs) + " runs";
+    }
+    if (ForbiddenSets) {
+      Verdict += "; required forbidden outcome not seen at first, " + std::to_string(ForbiddenSets) + " more set(s) of " +
+                 std::to_string(Runs) + " runs";
     }
     if (!FinalMessage.empty()) {
       Verdict += "; wrong total in " + std::to_string(FinalFailures) + " run(s), last: " + FinalMessage;
