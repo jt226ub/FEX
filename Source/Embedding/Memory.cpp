@@ -170,6 +170,31 @@ int GuestMemory::HostProtection(uint64_t HostPageAddress, bool IgnoreCodeProtect
   return Host;
 }
 
+void GuestMemory::RestoreRegisteredProtections() {
+  if (!Chunks) {
+    return;
+  }
+  std::lock_guard Lock {Mutex};
+  for (size_t i = 0; i < ChunkCount; ++i) {
+    const uint8_t* Chunk = Chunks[i].load(std::memory_order_acquire);
+    if (!Chunk) {
+      continue;
+    }
+    for (size_t h = 0; h < HostBytesPerChunk; ++h) {
+      if (Chunk[GuestBytesPerChunk + h] & HostCodeProtected) {
+        const uint64_t HostPageAddress = (static_cast<uint64_t>(i) << ChunkShift) + h * HostPage;
+        ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+        SetCodeProtected(HostPageAddress, false);
+      }
+    }
+  }
+  for (const auto& [HostPageAddress, Count] : Forced) {
+    ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+  }
+  Forced.clear();
+  Writers.clear();
+}
+
 int GuestMemory::ReduceProtection(uint64_t Address, uint64_t Size, int Prot) {
   ProtectionChanges.fetch_add(1, std::memory_order_seq_cst);
   while (Emulations.load(std::memory_order_seq_cst) != 0) {

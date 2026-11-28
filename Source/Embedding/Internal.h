@@ -156,6 +156,12 @@ public:
   // Number of writes to write-protected code handled (statistics, relaxed).
   std::atomic<uint64_t> CodeWriteFaults {};
 
+  // When the context is destroyed: every host page the library changed for its own
+  // purposes (write-protected for translated code, or made writable by a
+  // FEXMAC_WRITE_FORCE window still open) gets the protection its registration gives it
+  // again. Pages never registered, and the rest, are not touched.
+  void RestoreRegisteredProtections();
+
 private:
   uint8_t* Chunk(uint64_t Address, bool Create);
   static constexpr size_t ChunkCount = AddressLimit >> ChunkShift;

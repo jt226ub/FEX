@@ -920,6 +920,9 @@ fexmac_result fexmac_context_destroy(fexmac_context* context) {
     LiveContexts.erase(context);
   }
   ProcessContext.store(nullptr);
+  // The embedder's memory outlives the context: leave it with the protections its
+  // registration gave it, not the library's write protection of translated code.
+  context->Memory.RestoreRegisteredProtections();
 
   for (auto* Dead : context->DeadThreads) {
     delete Dead;
