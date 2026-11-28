@@ -77,3 +77,10 @@ Test_macOS/ud2.asm                       guest-fault signal=4 trap=6 si_code=2 a
 Test_macOS/mov_fs.asm                    unsupported-instruction signal=4 trap=6 si_code=0 at=0x1000001000f
 # The same through the single-step (trap flag) compile path.
 Test_macOS/tf_int80.asm                  unsupported-instruction signal=4 trap=6 si_code=0 at=0x10000010019
+# Stack accesses onto unmapped memory (round 4, task A1; acquire loads and release stores
+# with ordering on, back-patched first when misaligned): the page fault is at the push,
+# call, pop or ret (offset 0xf), with the address of the first byte on the unmapped page.
+Test_macOS/stack_guard_push.asm          guest-fault signal=11 trap=14 si_code=1 at=0x1000001000f fault=0x100dffffffc
+Test_macOS/stack_guard_call.asm          guest-fault signal=11 trap=14 si_code=1 at=0x1000001000f fault=0x100dffffff8
+Test_macOS/stack_guard_pop.asm           guest-fault signal=11 trap=14 si_code=1 at=0x1000001000f fault=0x100e0028000
+Test_macOS/stack_guard_ret.asm           guest-fault signal=11 trap=14 si_code=1 at=0x1000001000f fault=0x100e0028000
