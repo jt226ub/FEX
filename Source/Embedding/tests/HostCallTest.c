@@ -716,6 +716,50 @@ static void TestFaultAtCall(void) {
   fexmac_context_destroy(Context);
 }
 
+
+/* Candidate (b), for the record: what the stop on reaching non-executable memory reports
+ * for a call and for a jump to it. */
+static void TestNoExecStopState(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t X = (uint64_t)(uintptr_t)M.Data + 0x100; /* registered RW, not executable */
+  for (int Jump = 0; Jump < 2; ++Jump) {
+    fexmac_memory_write_begin(Context, (uint64_t)(uintptr_t)M.Code, 0x1000);
+    memset(M.Code, 0xCC, 0x1000);
+    struct Asm A = {M.Code, 0};
+    MovImm(&A, RBX, 0x55);
+    MovImm(&A, RDI, 0x11);
+    if (Jump) {
+      JmpTo(&A, X);
+    } else {
+      CallTo(&A, X);
+    }
+    const uint64_t After = Here(&A);
+    Hlt(&A);
+    fexmac_memory_write_end(Context, (uint64_t)(uintptr_t)M.Code, 0x1000);
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(Context, &Thread);
+    const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    const fexmac_x86_state S = GetState(Thread);
+    uint64_t Top;
+    memcpy(&Top, (void*)(uintptr_t)S.gpr[RSP], 8);
+    printf("  %s: stop %s, signal %d, si_code %d, trap %u, error %#x, access %u, instruction %#" PRIx64 ", fault %#" PRIx64 ", rip %#" PRIx64
+           ", rsp %s, [rsp] %s\n",
+           Jump ? "jmp" : "call", StopName(Stop.reason), Stop.signal, Stop.si_code, Stop.trap_number, Stop.error_code, Stop.access,
+           Stop.instruction_address, Stop.fault_address, S.rip, S.gpr[RSP] == M.StackTop ? "unchanged" : "one push below",
+           Top == After ? "the return address" : "something else");
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.trap_number == 14 && Stop.access == FEXMAC_ACCESS_EXECUTE && Stop.instruction_address == X &&
+            Stop.fault_address == X && S.rip == X && S.gpr[RDI] == 0x11 && S.gpr[RBX] == 0x55,
+          "a fetch fault at the target with the state at its first instruction");
+    Check(Jump ? S.gpr[RSP] == M.StackTop : (S.gpr[RSP] == M.StackTop - 8 && Top == After), "%s", Jump ? "jmp: rsp unchanged" : "call: the return address pushed");
+    fexmac_thread_destroy(Thread);
+  }
+  fexmac_context_destroy(Context);
+}
+
 /* ---- Guest calls ---- */
 
 /* f(a..h) = a + 2b + 3c + 4d + 5e + 6f + 7g + 8h (g and h on the stack); rdx = rdi;
@@ -2086,6 +2130,7 @@ static const struct Subtest Subtests[] = {
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
   {"hc-actions-exact-faults", TestActions, 0, NULL, NULL, 0},
   {"hc-fault-at-call", TestFaultAtCall, 0, NULL, NULL, 0},
+  {"candidate-b-stop-state", TestNoExecStopState, 0, NULL, NULL, 0},
   {"hc-fp-mode", TestFPMode, 0, NULL, NULL, 0},
   {"hc-cache", TestCache, 0, NULL, NULL, 0},
   {"hc-smc", TestSmc, 0, NULL, NULL, 0},

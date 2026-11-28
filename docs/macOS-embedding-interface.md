@@ -72,6 +72,15 @@ fexmac_result fexmac_context_get_counters(fexmac_context*, fexmac_translation_co
 fexmac_result fexmac_context_flush_cache(fexmac_context*);
 fexmac_result fexmac_before_fork(fexmac_context*);
 fexmac_result fexmac_after_fork(fexmac_context*, int child);
+
+/* 2.3: host calls and guest calls (see "Host calls and guest calls") */
+fexmac_result fexmac_host_call_add(fexmac_context*, uint64_t address, fexmac_host_fn, void* user_data);
+fexmac_result fexmac_host_call_add_range(fexmac_context*, uint64_t first, uint64_t stride, uint64_t count,
+                                         fexmac_host_fn, void* user_data);
+fexmac_result fexmac_host_call_remove(fexmac_context*, uint64_t address);
+fexmac_result fexmac_thread_call(fexmac_thread*, fexmac_guest_call*, fexmac_stop*);
+fexmac_result fexmac_thread_call_abandon(fexmac_thread*);
+uint32_t      fexmac_thread_call_depth(fexmac_thread*);
 ```
 
 The header documents every function. The design decisions:
@@ -86,8 +95,8 @@ The header documents every function. The design decisions:
   sizes; a program built against a newer header than its library gets
   `INVALID_ARGUMENT` for a structure that grew.
 - **Versions.** A program must refuse to run if `fexmac_version() >> 16` differs from
-  `FEXMAC_VERSION_MAJOR`. The current interface is 2.0, the first with `struct_size`
-  fields; the 1.x headers of the development branch had different layouts and nothing
+  `FEXMAC_VERSION_MAJOR`. The current interface is 2.3 (2.1 added the ordering deferral,
+  2.3 host calls and guest calls); 2.0 was the first with `struct_size` fields; the 1.x headers of the development branch had different layouts and nothing
   built against them is compatible.
 - **Guest state** (`fexmac_x86_state`): general registers, `rip`, `rflags` as `pushf`
   would see it, FS and GS bases, the six segment selectors (setting `cs`, `ds`, `es` or
@@ -747,6 +756,227 @@ set a new state, for example a guest signal frame it built, and run (`fault-fetc
 Faults that are not the guest's are still passed on (`unclaimed-fault-dies`,
 `callback-callret-guard-passed-on`, `guest-fault-hosted` for a host fault).
 
+## Host calls and guest calls (2.3)
+
+An embedder that implements a guest program's imported libraries natively needs guest
+code to call host functions (G1), host functions to call guest functions on the same
+thread (G2: comparators, callbacks), and "call this guest function and give me the
+result" (G3: thread entries, initialisers, callbacks from host-created threads). The
+header (`fexmac.h`, "Host calls and guest calls") is the contract; this section adds
+how it is implemented, why, what it costs and how it is tested.
+
+### What the embedder sees
+
+- **Host-call points are guest addresses.** `fexmac_host_call_add(context, address, fn,
+  user_data)` registers one; `fexmac_host_call_add_range(context, first, stride, count,
+  ...)` registers a dense table of them (an import area of stubs 16 bytes apart, one
+  registration for tens of thousands of entries; `call->index` tells them apart). Any
+  transfer reaches a point: `call`, `jmp` (tail calls), through a register or a table,
+  `ret`, or running on into it from the instruction before. The bytes at the point
+  (if any) are never translated or read: it may be unmapped, a stub, or a table entry.
+- **The host function sees the System V registers at a function's first instruction**
+  in a `fexmac_host_call` record the library fills: `rdi rsi rdx rcx r8 r9`, `rax` (al is
+  the vector-register count of a variadic call), `xmm0`-`xmm7` and `rsp` (return address
+  at `rsp`, stack arguments from `rsp + 8`). It returns `rax`, `rdx`, `xmm0`, `xmm1` in the
+  same record, and an action: `RETURN` (the guest returns as `ret` does), `STOP` (return,
+  then `fexmac_thread_run` returns `FEXMAC_STOP_HOST_CALL`: for leaving a thread) or
+  `JUMP` (continue from the state it set with `fexmac_thread_set_state`: setcontext,
+  longjmp, exception dispatch). Callee-saved registers, MXCSR, the x87 control word and
+  the direction flag are as at the point; the other caller-saved registers and the
+  arithmetic flags are unspecified (this implementation leaves them unchanged unless the
+  host function made guest calls).
+- **The host's floating-point mode** is in force in the host function (the FPCR the host
+  thread had when the run started), never the guest's MXCSR; a nested guest call runs in
+  the guest's mode as it was at the point, and gives the host function its own FPCR back
+  afterwards, even one it set itself.
+- **Guest calls** (`fexmac_thread_call`): arguments in a `fexmac_guest_call` record (six
+  integer, eight vector, al, words copied to the stack), the stack aligned as the ABI
+  requires, a return address that belongs to the library (the first address of a 16K
+  page it reserves inaccessible at context creation). The whole state is put back after
+  the return. A stop before the return leaves the call pending: `fexmac_thread_run`
+  continues it (and returns `FEXMAC_STOP_RETURNED` when it returns),
+  `fexmac_thread_call_abandon` drops it. A host thread that has never run guest code
+  creates a thread, sets `rsp`, and calls.
+- **Nesting**, to `FEXMAC_CALL_DEPTH_LIMIT` (64) guest calls in progress on a thread;
+  one more returns `FEXMAC_ERROR_TOO_DEEP`. A stop inside a nested call goes to the host
+  function that made it, nowhere else. Measured host stack per level: 1,456 bytes,
+  including a small host function of the test's own (`nest-depth`); 64 levels need
+  about 93K, within a secondary thread's default 512K.
+
+The interface is specified by what the embedder sees, so a different implementation (an
+exit from a virtual machine at the point, for example) can provide it: nothing in it
+depends on how the translator reaches the host.
+
+### How it works (mechanism (d): a registered host-call table)
+
+The core asks the library, through two new `HLE::SyscallHandler` methods, whether an
+address is a point (`HostCallAt`, which returns a token: the library's per-point record)
+and whether any point lies in a range (`HostCallInRange`).
+
+- **At translate time** the frontend ends a block just before a point (an instruction
+  that only overlaps a point runs normally), never follows a branch into one in a
+  multiblock unit, and never makes a point an entry of a unit after a `call`. A branch to
+  a point is an ordinary exit: it is linked, like any other, to whatever translation the
+  point has.
+- **At run time** a point is reached through the dispatcher's lookup like any address
+  (so indirect branches, returns and tables work), and its translation, made by
+  `OpDispatchBuilder::HostCallBlock`, is the core's `Thunk` IR op (which writes every
+  guest register to the frame and calls a host function on the dispatcher's host stack)
+  followed by a guest `ret`. The library resolves the thunk name `HostCallThunkName` to
+  its entry, which fills the record, switches to the host's floating-point mode, calls
+  the embedder's function and returns into the translation: no fault, no return from
+  `fexmac_thread_run`, and the guest's return is predicted by the call/return stack.
+  `STOP` and `JUMP` leave the translation through the dispatcher's stop handler or its
+  fill-state entry instead.
+- **A nested guest call** runs the dispatcher again on top of the host function's stack.
+  Where stops leave to (`Frame->ReturningStackLocation`) is saved and restored around it,
+  and the core's `SignalHandlerRefCounter` is raised meanwhile, so a code buffer that the
+  nested call's translations replace is kept, and still recognised as translated code by
+  the fault handler, while outer translated code that will be returned to lives in it
+  (`nest-code-buffer-switch`). The call/return stack pointer is part of the saved state
+  and is the same after a nested call as before it (`nest-callret`).
+- **Registration** changes the table with the core's invalidation lock held exclusively
+  and discards translations of the affected addresses in the same step, so one
+  translation never sees two answers. A point's translation is listed under its guest
+  page in the code buffer's shared lookup map (without reporting the page as holding
+  code), so removal discards it; before that fix a direct call to a removed point found
+  the old translation again and re-entered it for ever (found by mutant M04 not being
+  caught; `hc-register-translated` now reaches a removed point by a direct call).
+- **The code cache.** A point's own translation is never stored. A translation whose
+  guest code (first to last byte) contains an address registered now as a point is not
+  used (`DiskCache::MayUseCache`). The cache's lookup key is also computed by decoding
+  the first 64 guest bytes with the current frontend, which stops at a point, so a point
+  within those bytes changes the key; the explicit check covers points further in
+  (`hc-cache` puts one at byte 65). A translation that ends at or branches to a point
+  does not depend on whether it is still registered, so registration is not part of the
+  key. Pre-translation (round 5) uses the same path. No change to cache contents or to
+  code generation without points, so the cache port revision is unchanged.
+- **`0F 3F`**, the core's private thunk opcode, is #UD on macOS (as on x86), so guest
+  bytes cannot reach the thunk handler the library now installs (`hc-thunk-opcode-ud`;
+  before, it crashed the translator on a null thunk handler).
+
+### Why this mechanism
+
+Measured per call (`fexmac_hostcall_bench`, 28 Nov 2026, load average 8.6: other
+workers' processes used about 7 of 12 cores, Super cores among them, so "super" runs
+also landed on Performance CPUs 8 to 11; CPUs recorded in `r4-logs/B/bench/`):
+
+| Case | Super | Performance | Efficiency |
+|---|---|---|---|
+| native arm64 indirect call | 0.4 ns | 0.7 ns | 3.1 ns |
+| (d) empty host call | 35.5 ns | 41.0 ns | 174 ns |
+| (d) host call reading six arguments | 36.4 ns | 40.2 ns | 178 ns |
+| (d) empty, guest MXCSR not the host's mode | 54.4 ns | 61.1 ns | 245 ns |
+| (d) host call doing a full `fexmac_thread_get_state` | 81.4 ns | 112 ns | 412 ns |
+| (d) host call making a nested guest call of `ret` | 206 ns | 256 ns | 1,065 ns |
+| `fexmac_thread_call` of `ret`, top level | 164 ns | 198 ns | 845 ns |
+| (a) stub ending in `syscall`, callback with get/set state | 124 ns | 150 ns | 702 ns |
+| (b) non-executable target: run returns a fetch fault, embedder emulates the call | 191 ns | 243 ns | 1,005 ns |
+| virtual-machine exit (round 3) | 670 ns (3,000 cycles) | | |
+
+(d) is 3.5 times cheaper than (a) and 5 times cheaper than (b), and it is the only one
+that is exact by construction: (a) needs a stub in guest memory per import point and a
+reserved system call number (a guest that uses that number, or code that executes the
+stub's `syscall` some other way, is misdispatched), and its "host call" is visible to the
+guest as a system call; (b) turns every call into a whole return from
+`fexmac_thread_run` and needs the embedder to tell its points from real fetch faults (the
+stop is identical: a #PF with the instruction-fetch bit at the target, `rsp` pointing at
+the return address after a `call` and unchanged after a `jmp`, `candidate-b-stop-state`),
+logs a translator error per point, and works only with registered memory. (c), the
+core's existing thunk mechanism, puts a custom-IR trampoline at the address that jumps to
+a guest-side stub containing FEX's `0F 3F` opcode and a 32-byte name, passes one pointer
+argument (a guest-side packer per signature, not the System V registers), is never cached
+and keeps code next to it out of the cache (`MayUseCache` refuses any unit with a custom-IR
+entry), and its trampoline translations are listed under no code page, so they are never
+discarded. (d) keeps its one good part, the inline `Thunk` op, and drops the rest;
+(c) itself is rejected and was not measured separately (its call would cost (d)'s plus one
+linked block).
+
+G4 (narrow register access) is answered by the record: the full `fexmac_thread_get_state`
+from a host function costs 46 ns more per call (about 2.3 times an empty host call), so
+the record carries exactly the registers the ABI uses, and nothing else is added.
+
+### Ordering, faults, threads
+
+- **TSODEFERRED.** A thread in a host function is in host code like one in its system call
+  callback: the ordering switch does not count it and clears its call/return stack, and
+  the host function may create threads and call `fexmac_context_mark_memory_shared`
+  without waiting for itself (`hc-ordering-deferred`; it hung before). While ordering is
+  deferred the host call takes the registry lock once in and once out; afterwards it
+  takes none.
+- **Exact faults** around a call are unchanged: a push that faults stops at the `call`
+  with `rsp` unchanged and the host function not called (`hc-fault-at-call`); a fault
+  after the return, also back in old-buffer code after a nested call, is reported at its
+  instruction (`hc-actions-exact-faults`, `nest-code-buffer-switch`).
+- **A fault in the host function** is not the library's: every claim the library makes
+  is for a PC in translated code or the dispatcher. It reaches the handlers like any host
+  fault (`hc-host-fault-recovered`: the embedder's chained handler recovers with
+  siglongjmp inside the host function; `hc-host-fault-unhandled`: without one the process
+  dies with no library message). If a handler jumps out past the host function, see
+  "Unwinding" below. The library's state is consistent whenever the host function
+  returns; a jump out of it is repaired at the next entry, as described there.
+- **Self-modifying code**: a host function that rewrites the guest code it returns to
+  (inside `fexmac_memory_write_begin`/`_end`) gets the new code after the return
+  (`hc-smc`); the write window discards the translation and clears the call/return stack.
+- **Stop requests** during a host function are answered after it returns, at the next
+  block entry or back-edge; during a nested call, by that call (`nest-stop-request`).
+
+### Unwinding
+
+Unwinding across the boundary is out of scope. Two unsupported cases are detected:
+
+- **Guest code leaving a guest call's frame** (a guest `longjmp` to a frame of the code
+  that made the host call, a stack switch to a higher address): each level records the
+  `rsp` at which it pushed the return address; at the next host call or system call made
+  with `rsp` above it, the call stops with `FEXMAC_STOP_GUEST_UNWOUND` before anything is
+  done, and a return to the library's address with `rsp` not right above that slot does
+  too (`unwind-guest`, `unwind-guest-syscall`). False positive by design: a guest that
+  switches to a stack at a higher address inside a guest call and makes a host call there.
+- **Host code leaving a host function without returning.** A C++ exception is caught by
+  the library around the call (the library is compiled with exceptions; translated code
+  has no unwind information, so it must never be crossed). A `longjmp` is noticed by
+  comparing the host stack pointer with the one recorded when each host function and
+  each nested dispatcher was entered: at the return of an outer host function (exact:
+  any inner level still marked running was skipped), or at the next `fexmac_thread_run`
+  or `fexmac_thread_call` on that thread from that host thread made from a stack position
+  above the skipped host function (a call made from deeper cannot be told apart from a
+  call inside the host function and is refused as `BUSY`). The skipped levels are
+  abandoned and the stop is `FEXMAC_STOP_HOST_UNWOUND` with the state at the host-call
+  point whose function was left; nothing else is done, and the thread runs normally
+  afterwards (`unwind-host`: a jump from a nested host function to the outer one, with
+  the outer one returning or calling again; a jump out of `fexmac_thread_run`; an
+  exception).
+
+### Tests
+
+`fexmac_hostcall_test` (C, the standalone archive, like an outside program) and
+`fexmac_hostcall_hook_test` (the same source with `HOSTCALL_HOOKS`, linked against
+`fexmac_testing`, adding `nest-callret` and `nest-code-buffer-switch`). Every
+requirement has a test that fails against a deliberately broken build: 24 mutants, each
+caught (`r4-logs/B/mutants/`, applied and reverted by `run_mutants.py`).
+
+| Subtest | Checks |
+|---|---|
+| `hc-abi` | every transfer (call, tail-call jmp, call through a table slot, call and jmp through a register, running on into the point, `ret` to it) to a point that is unmapped, executable memory holding `int3`, or non-executable data, with and without registered memory: six integer arguments, al, xmm0-7, two stack arguments, the return address at rsp, `get_state` inside (rip is the point), the four results, callee-saved registers, rsp and DF afterwards |
+| `hc-loops-options` | 100,000 calls through a table into a 1,000-point range, with the defaults, multiblock on and off, TSODEFERRED, best full ordering and SMCCHECKS full |
+| `hc-register-translated` | an address inside a translated block, and a directly called function, become points, stop being points and become points again; each time the right code runs |
+| `hc-multiblock-branch` | a conditional tail call to a point 0x100 bytes ahead inside a multiblock unit leaves the unit |
+| `hc-registration-rules` | addresses 0 and 2^47, overlapping ranges, between a range's points, removal by the first address only, stride 0 |
+| `hc-actions-exact-faults` | `STOP` (stop record, return made, result in rax), `JUMP` (continues at the state set), a guest fault right after a host call is exact |
+| `hc-fault-at-call` | a call whose push faults: exact stop at the call, host function not called |
+| `candidate-b-stop-state` | what candidate (b)'s stop reports for a call and a jmp |
+| `hc-fp-mode` | the four rounding modes, FZ and DAZ set by the guest: the host function computes in the host's mode; a nested guest call in the guest's; the host function's own FPCR afterwards; the guest's mode after the host calls |
+| `hc-cache` | five processes sharing a cache: compiled, loaded with host calls still made, a point registered inside cached code (past the 64-byte key prefix) honoured, translations made with the point cached and loaded, without it again the guest code runs |
+| `hc-smc` | a host function rewrites the instruction after the call |
+| `hc-ordering-deferred` | a host function creates a thread and marks memory shared under TSODEFERRED |
+| `hc-thunk-opcode-ud` | `0F 3F` is #UD |
+| `hc-host-fault-recovered`, `hc-host-fault-unhandled` | a fault in a host function goes to the embedder's handler, or kills the process without a library message |
+| `tc-top`, `tc-foreign-host-thread`, `tc-pending`, `tc-refusals` | top-level calls (results, alignment, whole state put back, a given stack, a stack the guest may not write refused), from a host thread that never ran guest code, pending calls continued and abandoned, refusals |
+| `nest-basic`, `nest-depth`, `nest-fault`, `nest-stop-request`, `nest-syscall` | a host function calling a guest comparator twice which makes host calls itself; 64 levels work, the 65th is `TOO_DEEP`, host stack per level; a fault in a nested call abandoned, fixed and continued, or left pending; stop requests during the host function and the nested call; the system call callback from nested code (which may not call itself) |
+| `unwind-guest`, `unwind-guest-syscall`, `unwind-host` | see "Unwinding" |
+| `nest-callret`, `nest-code-buffer-switch` (hook build) | the call/return stack pointer after a nested call; a nested call that moves translation to a new code buffer |
+| `g0-*` | guest memory changed behind the library's back (`docs/macOS-foreign-memory-design.md`) |
+
 ## Stopping a thread from another thread
 
 `fexmac_thread_request_stop(thread)` may be called from any host thread and from a
@@ -1152,7 +1382,7 @@ alarm kills it.
 | `syscall-prefix` | `48 0F 05` resumes at the next instruction |
 | `syscall-restart` | `RESTART` runs the call again with the state the callback set |
 | `state` | defaults, lossless round trip, registers, flags, XMM and `ds` set from the host and read by the guest, `ud2` and `int3` as guest faults, CPUID |
-| `abi` | sizes 0, smaller, larger and garbage are refused for state, stop records, config and translation counters, with nothing written inside or past the structure (the reviewer's `garb.c`); bad cache fields and a set reserved field; version 2.1 |
+| `abi` | sizes 0, smaller, larger and garbage are refused for state, stop records, config and translation counters, with nothing written inside or past the structure (the reviewer's `garb.c`); bad cache fields and a set reserved field; version 2.3 |
 | `invalidate` | changed code runs after `fexmac_invalidate` |
 | `faults-installed`, `faults-chained`, `faults-hosted` | misaligned `lock xadd` across 16 bytes in each handler arrangement; the host's own fault still reaches the host |
 | `callret-recursion`, `callret-deep-recursion`, `callret-overflow`, `callret-underflow` | recursion 100,000 deep; 1,000,000 deep counting every return (`rec.c`); 200,000 calls never returned; 200,000 returns never called |
@@ -1247,6 +1477,12 @@ mapped as a code range, flushes before exiting and prints the translation counte
   (`Data/macOS/jit.entitlements`).
 
 ## Not covered yet
+
+- Host calls: x87 (`long double`) and ymm arguments and results are not in the host-call
+  record (the host function uses the full state); unwinding across the boundary is
+  detected, not supported (see "Unwinding"); a guest call from inside a system call
+  callback is refused; guest memory changed behind the library's back is the subject of
+  `docs/macOS-foreign-memory-design.md`.
 
 - Exact memory at the fault (running again is right) for the two entries left in
   `fault_diff_known.txt` (see "Guest memory faults: what is exact"): a 32-byte store whose

@@ -67,9 +67,21 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
 7. **Tear down:** destroy threads, then the context.
 
 Calling a native function on the guest's behalf (a reimplemented system library, for
-example) is your side of the boundary: stop at the call, read the arguments from the
-guest state by the x86-64 calling convention, call your native code, write the result
-back, run again.
+example): register the guest addresses the guest calls (an import stub, a table slot's
+target, any address; one call registers a whole table of them,
+`fexmac_host_call_add_range`) with your native function. When guest code reaches one, by
+`call`, `jmp`, through a table or by running on into it, your function runs on the same
+thread with the System V arguments in a record (`rdi`..`r9`, `al`, `xmm0`-`xmm7`, `rsp`
+for the stack arguments), returns `rax`, `rdx`, `xmm0`, `xmm1` in it, and the guest
+returns as from any call, without leaving `fexmac_thread_run` (about 35 ns on a fast
+core). Your function runs in the host's floating-point mode. From it you may call a
+guest function back on the same thread (`fexmac_thread_call`: a comparator, a callback),
+which may itself call native functions, up to 64 levels deep. `fexmac_thread_call` is
+also how you start a guest function from your own code, on any host thread, including
+one that never ran guest code: create a `fexmac_thread`, set `rsp`, call. Do not
+`longjmp` or throw across the boundary: the library detects it and stops the thread
+(`FEXMAC_STOP_HOST_UNWOUND`, `FEXMAC_STOP_GUEST_UNWOUND`) instead of corrupting it.
+Details: the reference, "Host calls and guest calls".
 
 ## Choices you have to make
 
