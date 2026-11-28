@@ -563,7 +563,7 @@ namespace DiskCache {
     }
   }
 
-  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher) {
+  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher, bool CheckCode) {
     struct __attribute__((packed)) {
       uint64_t CodeKey;
       XXH128_hash_t BucketHash;
@@ -586,6 +586,14 @@ namespace DiskCache {
     // The effective memory-ordering emulation, which SetHardwareTSOSupport can change
     // after the configuration was hashed.
     BlobKeyBytes.Flags |= CodeGenStateFlags();
+    // Code from a range whose blocks check their bytes (ExecutableRangeInfo::CheckCode)
+    // is translated with those checks, so it is never used for the same bytes elsewhere,
+    // nor the other way round.
+    if (CheckCode) {
+      BlobKeyBytes.Flags |= 1 << 7;
+    }
+#else
+    (void)CheckCode;
 #endif
 
     return XXH3_64bits(&BlobKeyBytes, sizeof(BlobKeyBytes));
@@ -683,7 +691,13 @@ namespace DiskCache {
     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
 
     uint64_t LookupKey =
-      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed),
+#ifdef __APPLE__
+                    RangeInfo.CheckCode
+#else
+                    false
+#endif
+      );
 
     XXH128_hash_t LiveGuestHash;
     uint64_t LastFootprintHashed = 0;
@@ -1363,7 +1377,13 @@ namespace DiskCache {
 
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
     uint64_t LookupKey =
-      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed),
+#ifdef __APPLE__
+                    RangeInfo.CheckCode
+#else
+                    false
+#endif
+      );
 
 #ifdef __APPLE__
     // Seal the entry (the header already in the blob has the field zeroed).

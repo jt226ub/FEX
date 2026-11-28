@@ -197,6 +197,12 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+#ifdef __APPLE__
+  // ExecutableRangeInfo::CheckCode of the current range, and whether a range with it was
+  // entered while decoding the current instruction.
+  bool ExecutableRangeCheckCode {};
+  bool InstructionInCheckedRange {};
+#endif
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};

@@ -114,6 +114,10 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     ExecutableRangeBase = RangeInfo.Base;
     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
     ExecutableRangeWritable = RangeInfo.Writable;
+#ifdef __APPLE__
+    ExecutableRangeCheckCode = RangeInfo.Size != 0 && RangeInfo.CheckCode;
+    InstructionInCheckedRange |= ExecutableRangeCheckCode;
+#endif
 
     if (RangeInfo.Size == 0) {
       // Return the number of bytes that couldn't be decoded.
@@ -1697,7 +1701,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       LastFieldReadSize = 0;
+#ifdef __APPLE__
+      InstructionInCheckedRange = false;
+#endif
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+#ifdef __APPLE__
+      // Code the host cannot write-protect (ExecutableRangeInfo::CheckCode): the block
+      // checks its bytes before every instruction, as with SMCCHECKS full.
+      if (InstructionInCheckedRange || ExecutableRangeCheckCode) {
+        BlockIt->ForceFullSMCDetection = true;
+      }
+#endif
       if (HitBadRelocation) {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};
