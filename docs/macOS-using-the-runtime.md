@@ -17,7 +17,8 @@ console or any game.
 
 ## What you need
 
-- An Apple silicon Mac, macOS 26 or later, Xcode command line tools, CMake and Ninja.
+- An Apple silicon Mac with Xcode command line tools, CMake and Ninja. The runtime has
+  been tested on macOS 26 and 27; `docs/macOS-port-status.md` says on which machines.
 - If your program uses the hardened runtime (anything distributed outside the App Store
   does), the entitlement `com.apple.security.cs.allow-jit`
   (`Data/macOS/jit.entitlements`). No other entitlement is needed.
