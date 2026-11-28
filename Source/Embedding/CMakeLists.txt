@@ -55,25 +55,42 @@ add_custom_command(TARGET fexmac POST_BUILD
 # core needs into one object, keeping only what fexmac_* reaches and turning every other
 # global symbol private (Apple's single-object prelink). The archive list matches what
 # CMake links for the fexmac target; the C test below fails to link if one is missing.
-set(FEXMAC_BUNDLE "${CMAKE_BINARY_DIR}/Lib/libfexmac_bundle.a")
-set(FEXMAC_PRELINKED "${CMAKE_CURRENT_BINARY_DIR}/fexmac_prelinked.o")
+#
+# Built in two steps so that it carries its own build identity (the code cache key;
+# DiskCacheMacOS.inl, MakePortIdentity): the first `ld -r` keeps every global symbol and
+# leaves FEXCoreTranslatorBuildID at its weak zero definition; MakeBuildID.cmake hashes
+# that object (SHA-256) into a strong definition; the second `ld -r` adds it and makes
+# everything but fexmac_* private. The same sources, options and compiler give the same
+# hash; any change to the translator's code gives another.
 set(FEXMAC_BUNDLE_ARCHIVES
   $<TARGET_FILE:FEXCore> $<TARGET_FILE:Common> $<TARGET_FILE:JemallocLibs> $<TARGET_FILE:FEXCore_Base>
   $<TARGET_FILE:cpp-optparse> $<TARGET_FILE:tiny-json> $<TARGET_FILE:fmt> $<TARGET_FILE:xxhash>
   $<TARGET_FILE:cephes_128bit> $<TARGET_FILE:softfloat_3e> $<TARGET_FILE:rpmalloc>)
-add_custom_command(
-  OUTPUT "${FEXMAC_BUNDLE}"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Lib"
-  COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${FEXMAC_PRELINKED}"
-    -Wl,-force_load,$<TARGET_FILE:fexmac> ${FEXMAC_BUNDLE_ARCHIVES}
-    -Wl,-exported_symbols_list,${FEXMAC_EXPORTS}
-  COMMAND ${CMAKE_COMMAND} -E rm -f "${FEXMAC_BUNDLE}"
-  COMMAND libtool -static -no_warning_for_no_symbols -o "${FEXMAC_BUNDLE}" "${FEXMAC_PRELINKED}"
-  COMMAND sh "${FEXMAC_NO_HOOKS_CHECK}" "${FEXMAC_BUNDLE}"
-  DEPENDS fexmac FEXCore Common JemallocLibs FEXCore_Base cpp-optparse tiny-json fmt xxhash cephes_128bit softfloat_3e rpmalloc
-    "${FEXMAC_EXPORTS}" "${FEXMAC_NO_HOOKS_CHECK}"
-  COMMENT "Prelinking the standalone fexmac archive"
-  VERBATIM)
+set(FEXMAC_BUNDLE_DEPENDS FEXCore Common JemallocLibs FEXCore_Base cpp-optparse tiny-json fmt xxhash cephes_128bit softfloat_3e rpmalloc
+  "${FEXMAC_EXPORTS}" "${FEXMAC_NO_HOOKS_CHECK}" "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake")
+function(fexmac_bundle_from Library Bundle Name)
+  set(Stage1 "${CMAKE_CURRENT_BINARY_DIR}/${Name}_stage1.o")
+  set(IDSource "${CMAKE_CURRENT_BINARY_DIR}/${Name}_build_id.c")
+  set(IDObject "${CMAKE_CURRENT_BINARY_DIR}/${Name}_build_id.o")
+  set(Prelinked "${CMAKE_CURRENT_BINARY_DIR}/${Name}_prelinked.o")
+  add_custom_command(
+    OUTPUT "${Bundle}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Lib"
+    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Stage1}"
+      -Wl,-force_load,$<TARGET_FILE:${Library}> ${FEXMAC_BUNDLE_ARCHIVES}
+    COMMAND ${CMAKE_COMMAND} -DOBJECT=${Stage1} -DOUTPUT=${IDSource} -P "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake"
+    COMMAND ${CMAKE_C_COMPILER} -arch arm64 -c -o "${IDObject}" "${IDSource}"
+    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Prelinked}" "${Stage1}" "${IDObject}"
+      -Wl,-exported_symbols_list,${FEXMAC_EXPORTS}
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${Bundle}"
+    COMMAND libtool -static -no_warning_for_no_symbols -o "${Bundle}" "${Prelinked}"
+    COMMAND sh "${FEXMAC_NO_HOOKS_CHECK}" "${Bundle}"
+    DEPENDS ${Library} ${FEXMAC_BUNDLE_DEPENDS}
+    COMMENT "Prelinking the standalone archive ${Name}"
+    VERBATIM)
+endfunction()
+set(FEXMAC_BUNDLE "${CMAKE_BINARY_DIR}/Lib/libfexmac_bundle.a")
+fexmac_bundle_from(fexmac "${FEXMAC_BUNDLE}" fexmac)
 add_custom_target(fexmac_bundle ALL DEPENDS "${FEXMAC_BUNDLE}")
 
 # Tests that use the public header only, written in C, linked the way an outside
@@ -110,7 +127,7 @@ target_link_libraries(fexmac_hook_test PRIVATE fexmac_testing)
 
 # The round 4 library tests (floating-point mode at the boundary, CPU count, protections
 # after destroy, cache identity, mixed pages and the cache), linked like fexmac_c_test.
-add_executable(fexmac_library_test tests/LibraryTest.c tests/FPModeTest.c tests/CPUCountTest.c tests/DestroyProtTest.c tests/TestSupport.c)
+add_executable(fexmac_library_test tests/LibraryTest.c tests/FPModeTest.c tests/CPUCountTest.c tests/DestroyProtTest.c tests/CacheIdentityTest.c tests/TestSupport.c)
 set_target_properties(fexmac_library_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_include_directories(fexmac_library_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_library_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
@@ -126,3 +143,41 @@ target_compile_options(fexmac_syscall_bench PRIVATE -Wall -Wextra -Werror)
 add_dependencies(fexmac_syscall_bench fexmac_bundle)
 target_link_libraries(fexmac_syscall_bench PRIVATE "${FEXMAC_BUNDLE}" c++)
 set_property(TARGET fexmac_syscall_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
+# A deliberately different build of the library (one string differs; Library.cpp,
+# FEXMAC_TEST_BUILD_VARIANT), as a standalone archive, for the cache identity test only.
+add_library(fexmac_variant STATIC ${FEXMAC_SRCS})
+fexmac_setup(fexmac_variant)
+target_compile_definitions(fexmac_variant PRIVATE FEXMAC_TEST_BUILD_VARIANT=1)
+set(FEXMAC_BUNDLE_VARIANT "${CMAKE_BINARY_DIR}/Lib/libfexmac_bundle_variant.a")
+fexmac_bundle_from(fexmac_variant "${FEXMAC_BUNDLE_VARIANT}" fexmac_variant)
+add_custom_target(fexmac_bundle_variant DEPENDS "${FEXMAC_BUNDLE_VARIANT}")
+
+# The embedders the cache identity test runs: two binaries linked with the same library
+# (different contents, so different LC_UUIDs), and one linked with the variant build.
+set(FEXMAC_HELPER_BUNDLE_a "${FEXMAC_BUNDLE}")
+set(FEXMAC_HELPER_BUNDLE_b "${FEXMAC_BUNDLE}")
+set(FEXMAC_HELPER_BUNDLE_variant "${FEXMAC_BUNDLE_VARIANT}")
+set(FEXMAC_HELPER_TARGET_a fexmac_bundle)
+set(FEXMAC_HELPER_TARGET_b fexmac_bundle)
+set(FEXMAC_HELPER_TARGET_variant fexmac_bundle_variant)
+foreach(Helper a b variant)
+  add_executable(fexmac_cache_identity_helper_${Helper} tests/CacheIdentityHelper.c)
+  set_target_properties(fexmac_cache_identity_helper_${Helper} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  target_compile_definitions(fexmac_cache_identity_helper_${Helper} PRIVATE HELPER_NAME="${Helper}")
+  target_include_directories(fexmac_cache_identity_helper_${Helper} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(fexmac_cache_identity_helper_${Helper} PRIVATE -Wall -Wextra -Werror)
+  add_dependencies(fexmac_cache_identity_helper_${Helper} ${FEXMAC_HELPER_TARGET_${Helper}})
+  target_link_libraries(fexmac_cache_identity_helper_${Helper} PRIVATE "${FEXMAC_HELPER_BUNDLE_${Helper}}" c++)
+  set_property(TARGET fexmac_cache_identity_helper_${Helper} APPEND PROPERTY LINK_DEPENDS "${FEXMAC_HELPER_BUNDLE_${Helper}}")
+  add_dependencies(fexmac_library_test fexmac_cache_identity_helper_${Helper})
+endforeach()
+
+# The same embedder with the core linked in as the plain static library (no build step
+# that identifies the translator): an embedder identity must be refused there.
+add_executable(fexmac_cache_identity_helper_static tests/CacheIdentityHelper.c)
+set_target_properties(fexmac_cache_identity_helper_static PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_compile_definitions(fexmac_cache_identity_helper_static PRIVATE HELPER_NAME="static")
+target_compile_options(fexmac_cache_identity_helper_static PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(fexmac_cache_identity_helper_static PRIVATE fexmac)
+add_dependencies(fexmac_library_test fexmac_cache_identity_helper_static)

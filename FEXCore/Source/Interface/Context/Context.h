@@ -505,6 +505,9 @@ public:
   }
 
 #ifdef __APPLE__
+  bool GetCacheBucketIdentity(uint64_t* Machine, uint64_t* Process) const override {
+    return DiskCache.GetBucketIdentity(Machine, Process);
+  }
   void SetTSOEmulationDeferred(bool Deferred) override {
     TSOEmulationDeferred = Deferred;
     UpdateAtomicTSOEmulationConfig();

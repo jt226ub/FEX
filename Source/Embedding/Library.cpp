@@ -196,6 +196,7 @@ namespace {
   }
   // fexmac_config: 2.0/2.1 (72 bytes, up to reserved2) or this version's layout.
   constexpr uint32_t ConfigSize21 = offsetof(fexmac_config, reserved2) + sizeof(uint32_t);
+  static_assert(sizeof(fexmac_config) == 96);
   static_assert(ConfigSize21 == 72);
   template<>
   bool KnownSize(const fexmac_config* Value) {
@@ -718,7 +719,13 @@ const char* fexmac_result_string(fexmac_result result) {
   case FEXMAC_ERROR_INIT_FAILED: return "core initialisation failed";
   case FEXMAC_ERROR_OUT_OF_MEMORY: return "out of memory";
   case FEXMAC_ERROR_UNSUPPORTED: return "not supported";
+#ifdef FEXMAC_TEST_BUILD_VARIANT
+  // A deliberately different build of the library, for the code cache identity test
+  // only (libfexmac_bundle_variant.a): one string differs, so its build identity does.
+  case FEXMAC_ERROR_INTERNAL: return "internal error (test variant build)";
+#else
   case FEXMAC_ERROR_INTERNAL: return "internal error";
+#endif
   case FEXMAC_DONE_UNENFORCED: return "done, but the host page keeps the unmapped guest pages accessible";
   }
   return "unknown result";
@@ -771,6 +778,15 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
   }
   if (config->guest_cpu_count > 64) {
     return FEXMAC_ERROR_BAD_CONFIG;
+  }
+  if ((config->cache_build_identity != nullptr) != (config->cache_build_identity_size != 0) || config->cache_build_identity_size > 256 ||
+      (config->cache_build_identity && !config->code_cache_enabled)) {
+    return FEXMAC_ERROR_BAD_CONFIG;
+  }
+  if (config->cache_build_identity && !FEXCore::Context::TranslatorBuildIdentified()) {
+    // Only the program's LC_UUID would identify the translator; replacing it would let
+    // another build of the library use the cache.
+    return FEXMAC_ERROR_UNSUPPORTED;
   }
   if (config->code_cache_enabled > 1 || (!config->code_cache_enabled && config->code_cache_directory) ||
       (config->code_cache_directory && !config->code_cache_directory[0])) {
@@ -861,6 +877,10 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
     HostFeatures.GuestLogicalCPUs = config->guest_cpu_count ? config->guest_cpu_count :
                                                               std::clamp<uint32_t>(HostFeatures.CPUMIDRs.size(), 1, 64);
     Context->GuestCPUCount = HostFeatures.GuestLogicalCPUs;
+    if (config->cache_build_identity) {
+      const auto* Identity = static_cast<const uint8_t*>(config->cache_build_identity);
+      HostFeatures.CacheBuildIdentity.assign(Identity, Identity + config->cache_build_identity_size);
+    }
     Context->HostFeatures = HostFeatures;
     Context->CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
@@ -1008,6 +1028,26 @@ fexmac_result fexmac_context_get_counters(fexmac_context* context, fexmac_transl
   if (counters->cache_state > FEXMAC_CACHE_UNAVAILABLE) {
     counters->cache_state = FEXMAC_CACHE_UNAVAILABLE;
   }
+  return FEXMAC_OK;
+}
+
+fexmac_result fexmac_context_cache_identity(fexmac_context* context, char* buffer, size_t size) {
+  if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  if (!buffer || size < FEXMAC_CACHE_IDENTITY_SIZE) {
+    return FEXMAC_ERROR_INVALID_ARGUMENT;
+  }
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  uint64_t Machine, Process;
+  if (!context->CTX->GetCacheBucketIdentity(&Machine, &Process)) {
+    return FEXMAC_ERROR_UNSUPPORTED;
+  }
+  // The bucket directory's name and the database's (RWCacheDB_<process>).
+  snprintf(buffer, size, "%016llx-%016llx", static_cast<unsigned long long>(Machine), static_cast<unsigned long long>(Process));
   return FEXMAC_OK;
 }
 

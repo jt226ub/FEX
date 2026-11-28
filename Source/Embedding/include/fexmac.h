@@ -44,8 +44,9 @@
  * built with. 2.0 is the first version with struct_size fields; nothing built against the
  * 1.x headers of the development branch is compatible with it. 2.1 adds
  * fexmac_context_mark_memory_shared and fexmac_context_ordering_deferred (option
- * TSODEFERRED); no structure changed. 2.2 grows fexmac_config (guest_cpu_count); a 2.1
- * fexmac_config (72 bytes) is still accepted and means the defaults for the new fields.
+ * TSODEFERRED); no structure changed. 2.2 grows fexmac_config (guest_cpu_count,
+ * cache_build_identity) and adds fexmac_context_cache_identity; a 2.1 fexmac_config (72
+ * bytes) is still accepted and means the defaults for the new fields.
  */
 #ifndef FEXMAC_H
 #define FEXMAC_H
@@ -212,6 +213,31 @@ typedef struct fexmac_config {
    * (rdtscp) and rdpid. It is not the host CPU the thread runs on. */
   uint32_t guest_cpu_count;
   uint32_t reserved3;
+
+  /* 2.2. The code cache's bucket (which cache files a context uses) is keyed by the
+   * translator's own build and by the program: with the standalone archive
+   * (libfexmac_bundle.a) linked into a program, by a hash of the archive (made when it is
+   * built) and the program's LC_UUID; with the dylib, by the dylib's LC_UUID. So a cache
+   * made by one program is not used by another, even with the same library.
+   *
+   * cache_build_identity (cache_build_identity_size bytes, 1 to 256, any content) takes
+   * the place of the program's LC_UUID: programs linked with the same library build that
+   * give the same identity share one cache, deliberately (a pre-translation helper and
+   * the program it prepares). The translator's build stays in the key whatever is given:
+   * another build of the library never uses the cache. NULL with size 0: the default.
+   * Only with the cache on (FEXMAC_ERROR_BAD_CONFIG otherwise, or for a size out of
+   * range); FEXMAC_ERROR_UNSUPPORTED if nothing identifies the translator's build apart
+   * from the program (the core linked into it without the standalone archive's build
+   * step, as in-tree tools are).
+   *
+   * TRUST. The identity is a name, not a secret or a signature. A cache file is code that
+   * will run in this process: any program running as this user that gives the same
+   * identity with the same library build writes cache files this program will run, as
+   * any program running as this user can write the cache files in any case (see
+   * code_cache_directory). Share an identity only between programs that are equally
+   * trusted. fexmac_context_cache_identity reports the bucket a context uses. */
+  const void* cache_build_identity;
+  size_t cache_build_identity_size;
 } fexmac_config;
 
 /* Fills a config with defaults: no options, no callbacks. */
@@ -294,6 +320,17 @@ typedef struct fexmac_translation_counters {
 FEXMAC_EXPORT void fexmac_translation_counters_init(fexmac_translation_counters* counters);
 
 FEXMAC_EXPORT fexmac_result fexmac_context_get_counters(fexmac_context* context, fexmac_translation_counters* counters);
+
+/* 2.2. The identity of the code cache bucket the context uses, as text (letters, digits
+ * and '-', NUL-terminated, shorter than FEXMAC_CACHE_IDENTITY_SIZE): two contexts with the
+ * same identity read and write the same cache files (same library build, same program or
+ * same cache_build_identity, same host CPU model and features, same code-affecting
+ * options). It names the bucket only: it does not say whether the cache is trusted or
+ * active (see fexmac_context_get_counters). FEXMAC_ERROR_UNSUPPORTED if the cache is off
+ * or the build could not be identified; FEXMAC_ERROR_INVALID_ARGUMENT for a NULL buffer
+ * or one shorter than FEXMAC_CACHE_IDENTITY_SIZE. */
+#define FEXMAC_CACHE_IDENTITY_SIZE 64
+FEXMAC_EXPORT fexmac_result fexmac_context_cache_identity(fexmac_context* context, char* buffer, size_t size);
 
 /* Waits until every translation queued for the code cache is written (or dropped), then
  * flushes the cache files to stable storage. Call it before the process exits:

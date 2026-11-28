@@ -175,6 +175,16 @@ namespace {
   }
 
   // Empty if the build cannot be identified, in which case nothing is cached.
+  //
+  // What identifies the translator's build (TranslatorBuildIdentity in Context.cpp):
+  //  - the standalone archive (libfexmac_bundle.a) carries a hash of its own prelinked
+  //    object, made when it is built (FEXCoreTranslatorBuildID): the same for every
+  //    program linked with that archive, different for any other build of it;
+  //  - otherwise the LC_UUID of the image the core is in, which identifies the core's
+  //    build only when that image is the core's own (a dylib), not the program's.
+  // Then either the embedder's identity (fexmac_config.cache_build_identity), which takes
+  // the place of the program's LC_UUID so that several programs linked with the same
+  // archive share a cache deliberately, or the LC_UUID of the image (as before).
   fextl::vector<uint8_t> MakePortIdentity(const FEXCore::Context::ContextImpl& CTX) {
     fextl::vector<uint8_t> Out;
     const char Tag[8] = {'F', 'E', 'X', 'M', 'A', 'C', 'O', 'S'};
@@ -182,7 +192,23 @@ namespace {
     Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&PortCacheRevision),
                reinterpret_cast<const uint8_t*>(&PortCacheRevision) + sizeof(PortCacheRevision));
     Out.insert(Out.end(), GIT_HASH.begin(), GIT_HASH.end());
-    if (!AppendImageUUID(Out)) {
+    uint8_t BuildID[32];
+    if (FEXCore::Context::ReadTranslatorBuildID(BuildID)) {
+      const char BuildTag[4] = {'B', 'I', 'D', '='};
+      Out.insert(Out.end(), BuildTag, BuildTag + sizeof(BuildTag));
+      Out.insert(Out.end(), BuildID, BuildID + sizeof(BuildID));
+    }
+    if (!CTX.HostFeatures.CacheBuildIdentity.empty()) {
+      if (!FEXCore::Context::TranslatorBuildIdentified()) {
+        // Nothing would identify the translator's build: sharing would be unsound.
+        return {};
+      }
+      const char EmbedderTag[4] = {'E', 'M', 'B', '='};
+      const uint32_t Size = CTX.HostFeatures.CacheBuildIdentity.size();
+      Out.insert(Out.end(), EmbedderTag, EmbedderTag + sizeof(EmbedderTag));
+      Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&Size), reinterpret_cast<const uint8_t*>(&Size) + sizeof(Size));
+      Out.insert(Out.end(), CTX.HostFeatures.CacheBuildIdentity.begin(), CTX.HostFeatures.CacheBuildIdentity.end());
+    } else if (!AppendImageUUID(Out)) {
       return {};
     }
     char Brand[256] {};
@@ -1406,6 +1432,7 @@ void DiskCache::InitMacOS(const fextl::vector<uint8_t>& BucketBytes, size_t Mach
   ExpectedMetadata.insert(ExpectedMetadata.end(), BucketBytes.begin() + MachineDataSize, BucketBytes.end());
   const uint64_t MachineBucketHash = XXH3_64bits(ExpectedMetadata.data(), MachineDataSize + PortIdentity.size());
   BucketHash.high64 = MachineBucketHash;
+  BucketIdentityKnown = true;
 
   fextl::string BasePath = BasePathOverride();
   if (BasePath.empty()) {
