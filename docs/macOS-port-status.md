@@ -49,7 +49,9 @@ Per-test results are in "Tests" below. Defects found after 1.0, not fixed on `ma
   tests see no forbidden outcome in 100 million tries each, and see them by the million
   with it off; vector and string-instruction ordering are each shown to depend on their
   own setting (physical Mac). Not x87 stores: in 1.0 they bypass the emulation (found in
-  round 2, 28 November 2026; "Known defects found after 1.0 (round 2)").
+  round 2, 28 November 2026; "Known defects found after 1.0 (round 2)"). Not accesses with
+  RSP as base or index, `push`/`pop`/`call`/`ret`, or `movntdqa`: they are never ordered
+  (upstream FEX's rule too; found in round 3; "Known limits", "RSP-based accesses").
 - **Runs a real guest program to the right answer** (criterion 7): a freestanding x86-64
   benchmark run through `fexmac` by `FEXCoreBench`. Its literal mode (16 kernels, no
   system call but exit) reports every checksum right; its timed mode (18 kernels, with a
@@ -360,6 +362,12 @@ loop's own back-edge check is the cost (+18 to 31%) and is what makes the loop s
 
 ## x86 memory ordering between threads
 
+**Not every access is ordered, even with every ordering setting on** (found in round 3;
+"Known limits", "RSP-based accesses"): accesses with RSP as base or index, the stack
+accesses of `push`, `pop`, `call`, `ret`, `enter` and `leave`, `movntdqa` loads and
+non-temporal stores are emitted as plain accesses. The litmus results below hold for the
+accesses the tests make; `GAP-MP-rsp-ld` and `GAP-MP-rsp-st` report the gap.
+
 `FEXCoreOrderingTest` runs litmus tests: two guest threads (hand-assembled x86-64) make a
 few accesses to shared memory, many times over, meeting at a barrier in guest code before
 each try and waiting a small random time after it. Four such pairs run at once on the
@@ -563,46 +571,63 @@ in `Scripts/macos_asm_tests.py` (not in the default four), and
 configurations `--configs e2` in `Scripts/macos_bench.py` (with `--qos background`).
 
 **Why ordered vector copies are slow on the fast cores, and the store prefetch (round 3,
-task A; measured on an M6 Mac mini, macOS 27.2.1; options off by default).** Measured with
+task A, corrected after its independent review; measured on an M6 Mac mini, macOS 27.2.1;
+options off by default).** What was observed, with `Source/Tools/StorePatternProbe` and
 `Source/Tools/CopyKernelProbe` (the benchmark's `copy_loop` inner loop exactly as the JIT
-emits it, dumped from the translated block, over working sets of 4K to 512M, per core
-type): on the M6's Super and Performance cores every `dmb` (`ishld`, `ishst` or `ish`)
-waits for each earlier store whose cache line the core does not yet own. A vector store
-stream with one barrier per store therefore pays one ownership miss per store once the
-destination is not in L1: today's `copy_loop` code costs about 8 cycles per 16 bytes at
-4K and 160 to 180 from 1M (Performance) or 8M (Super) upward, against 3.3 with ordering
-off. Loads are not the cost: a load stream with `dmb ishld` after every load stays at about
-1.5 cycles per 16 bytes from 4K to 512M. The efficiency cores do not show it at all (3.5
-to 3.8 at every size). Neither `dmb ishst` before the stores, nor `TSOBARRIERMERGE`, nor a
-load prefetch changes it; a prefetch-for-store does.
+emits it):
+- On the M6's Super and Performance cores, ordered vector stores (`dmb ish; str q`) that
+  write *every byte* of consecutive 128-byte lines, from a loop that advances *less than a
+  line per iteration* (the JIT's copy loops advance 32 or 64 bytes), cost 40 to 50 ns per
+  16-byte store once the data is not in L1, against about 1.3 ns otherwise. The JIT's
+  `copy_loop` code costs about 8 cycles per 16 bytes at 4K and up to 170 to 190 at larger
+  sizes.
+- The same barriers do not stall in any of these cases: partial lines (7 of 8 slots); a
+  loop that advances a whole line or more per iteration, even with a taken or conditional
+  branch, or a base-register change, in the middle of the line; random lines.
+- 32-byte `stp q` stores stall partly (7 to 20 ns).
+- Any load, load prefetch or store prefetch of the line before or at the stores avoids
+  it, including a prefetch of each store's *own* address.
+- **The cause is not established.** One untested guess: the hardware recognises
+  full-line writes from a short loop, writes those lines without allocating them in L1,
+  and each barrier then waits for those writes.
+- Loads are not the cost: a load stream with `dmb ishld` after every load stays at about
+  1.5 cycles per 16 bytes from 4K to 512M. The efficiency cores show no stall.
 
-- `VECTORTSOPREFETCH=D` (0 off, the default; a multiple of 8 up to 4096;
-  `EmitVectorTSOStorePrefetch` in `MemoryOps.cpp`): before each vector TSO store's barrier,
-  `prfm pstl1keep` of the address D bytes beyond the store's own. In the probe it keeps
-  the JIT's `copy_loop` code at 7.8 to 8.0 cycles per 16 bytes at every size from 4K to
-  512M on Super and Performance cores; on efficiency cores it costs up to 0.7 cycles at
-  128K to 1M and nothing measurable otherwise. A prefetch is a hint: not a memory access
-  for ordering, it never faults, and it changes no result, so ordering, atomicity and fault
-  behaviour are the barrier form's. Its rule for "ahead" is fixed (D bytes up): a
-  descending or scattered store pattern gets a useless prefetch, and a prefetch for store
-  takes ownership of a line another thread may be using (a performance effect only).
-  Benchmark results and the ordering proof (litmus and `TEAR-*` tests, soaks, a build
-  that drops the barrier when the option is on and fails 10 tests) are in the round 3
-  report (task A).
+- `VECTORTSOPREFETCH` (`EmitVectorTSOStorePrefetch` in `MemoryOps.cpp`). Before each
+  vector TSO store's barrier it emits `prfm pstl1keep`:
+  - **1: of the store's own address.** This is the form to use. It touches only the line
+    the store itself is about to take, so it cannot take another thread's cache line. In
+    the probe it keeps the JIT's `copy_loop` code at 7.8 to 10 cycles per 16 bytes at every
+    size on Super and Performance cores.
+  - **A multiple of 8 from 8 to 4096: that many bytes ahead.** For measurement only: the
+    review measured per-thread data laid out D bytes apart running up to 3.2 times slower,
+    because each thread's prefetch takes the next thread's line.
+  - A prefetch is a hint: not a memory access for ordering, it never faults, and it
+    changes no result, so ordering, atomicity and fault behaviour are the barrier form's.
+  - Benchmark results, its worst cases, and the ordering proof (litmus and `TEAR-*`
+    tests, soaks, a build that drops the barrier when the option is on and fails 10 tests,
+    fault-differential cases `pft-*` whose ldr mutant fails) are in the round 3 report
+    (task A).
 - `VECTORTSOLRCPC3` (0/1, default 0; `UseVectorTSOLRCPC3`): FEAT_LRCPC3's `ldapur`/`stlur`
   for SIMD&FP registers, for naturally aligned vector accesses of 1 to 16 bytes, only on a
-  host that implements FEAT_LRCPC3. Neither the M4 nor the M6 does, so the option changes
-  nothing on them and **the code has never executed**. The emitter forms (`ldapur`/`stlur`
-  B/H/S/D/Q, `ldap1`/`stl1`, `ldiapp`/`stilp`) are checked against reference encodings by
-  `FEXCoreEmitterEncodingTest` (Arm's A64 ISA XML release 2025-09 and Apple clang's
-  assembler), and `fexmac_hook_test vector-lrcpc3-code` forces the feature for one
-  context (testing build only), translates an aligned `movdqa` load and store that never
-  run, and finds `ldapur q`/`stlur q` in the code buffer (and none with the option off, or
-  with the host's own features).
-- Tests: `FEXCoreOrderingTest --option VECTORTSOPREFETCH=256`, mode `jit_500_tso_pf256` in
-  `Scripts/macos_asm_tests.py`, configurations `tso_on_pf256` and `tso_on_r2_pf256` in
-  `Scripts/macos_bench.py`, and `--copy-bytes N` there to run `copy_loop` at another
-  working-set size.
+  host that implements FEAT_LRCPC3.
+  - Neither the M4 nor the M6 does, so the option changes nothing on them and **the code
+    has never executed**.
+  - The emitter forms (`ldapur`/`stlur` B/H/S/D/Q, `ldap1`/`stl1`, `ldiapp`/`stilp`) are
+    checked against reference encodings by `FEXCoreEmitterEncodingTest` (Arm's A64 ISA
+    XML release 2025-09 and Apple clang's assembler).
+  - `fexmac_hook_test vector-lrcpc3-code` forces the feature for one context (testing
+    build only), translates an aligned `movdqa` load and store that never run, and finds
+    `ldapur q`/`stlur q` in the code buffer. It finds none with the option off, or with
+    the host's own features.
+  - `SupportsLRCPC3` is in the code cache's machine hash (bit 37 of the hashed word), so a
+    cache made on a host with the feature is not used on one without. A host without it
+    hashes as before.
+- Tests: `FEXCoreOrderingTest --option VECTORTSOPREFETCH=1`, modes `jit_500_tso_pfown`,
+  `jit_500_tso_split_merge_pfown`, `jit_500_tso_pf256` and `jit_500_tso_split_merge_pf256` in `Scripts/macos_asm_tests.py`, fault-differential cases
+  `pft-*`, configurations `tso_on_pfown`, `tso_on_r2_pfown`, `tso_on_pf256` and
+  `tso_on_r2_pf256` in `Scripts/macos_bench.py`, and `--copy-bytes N` there to run
+  `copy_loop` at another working-set size.
 
 **x87 stores were not ordered (found in round 2, fixed).** `fst`/`fstp` to memory (32,
 64 and 80 bits) went through the x87 stack pass (`x87StackOptimizationPass.cpp`:
@@ -1427,7 +1452,7 @@ are all off by default.
   message-passing tests show thousands of forbidden outcomes with `--tso on` on the 1.0
   code (for example 4,342 in 3.2 million for two `fstp qword`) and none after the fix
   (`e57afd2a0`). Criterion 5's "0 forbidden outcomes with everything on" did not cover
-  these stores.
+  these stores, nor RSP-based accesses (round 3; "Known limits").
 - **`rep stos{w,d,q}` with string ordering on could lose its count-zero test.** The loop
   had no placeholder before its release store, so the misaligned-access handler, patching
   an element across 16 bytes, could overwrite the loop's count-zero test; a later `rep
@@ -1489,6 +1514,37 @@ Of the platform (macOS on Apple silicon):
   the faults that matter most; only the physical-Mac job can.
 - **Tools that hang on this Mac:** `lldb` and `sample` (Developer mode is off), and any
   unsigned x86-64 program under Rosetta 2 (it hangs unkillably; the scripts sign theirs).
+
+Of memory ordering (criterion 5):
+
+- **RSP-based accesses are not ordered, even with every ordering setting on** (found by
+  the round 3 review of task A; the same rule as upstream FEX, `IsNonTSOReg`, extracted
+  upstream in `025a06033`). With `TSOENABLED`, `VECTORTSOENABLED` and
+  `MEMCPYSETTSOENABLED` all on, these guest accesses are emitted as plain loads and stores
+  (no acquire, release or barrier):
+  - every memory operand whose base or index register is RSP
+    (`OpcodeDispatcher.cpp` `DecodeAddress`, `IsNonTSOReg` in `OpcodeDispatcher.h`), scalar
+    and vector;
+  - the stack accesses of `push`, `pop`, `call`, `ret`, `enter` and `leave` (the IR's `Push`
+    and `Pop`, JIT `MemoryOps.cpp`: pre- and post-indexed `str`/`ldr`);
+  - non-temporal accesses (`MemoryAccessType::STREAM`, `VLoadNonTemporal`,
+    `VStoreNonTemporal`): `movntdqa`/`vmovntdqa` loads (on ordinary write-back memory x86
+    orders them like any load), and non-temporal stores (`movnti`, `movntdq`, `movntps`,
+    `movntpd`, `movntq`, `movntss`, `movntsd`), which x86 itself orders only weakly;
+  - inside a range that has force-TSO metadata, every instruction not listed in it
+    (only the testing hook `fexmac_testing_force_tso` adds such ranges on macOS).
+
+  Affected guest code: an object on one thread's stack that another thread reads or
+  writes while its owner accesses it RSP-relative (as compilers address locals:
+  completion flags, latches, results handed back to a waiting thread), and the stack
+  slots of `push`/`pop`. Accesses to the same object through another register are
+  ordered. Measured on the M6 by the review (`--tso on`, as built, user-interactive QoS,
+  3.2 million tries each): `GAP-MP-rsp-ld` (reader loads the flag through rsp) 19,388
+  and `GAP-MP-rsp-st` (writer stores data and flag through rsp) 1,017 forbidden outcomes;
+  the `MP` control 0. The two tests are in `FEXCoreOrderingTest` as report-only known
+  gaps (counted in its summary line, never failing the run with ordering on). Not changed
+  in round 3; ordering these accesses is a decision for the owner, with its cost in the
+  umbrella's round 3 report (task A).
 
 Of fault handling (criterion 4, met with documented limits):
 

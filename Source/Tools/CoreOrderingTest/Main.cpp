@@ -489,7 +489,8 @@ struct LitmusTest {
   Expect Scalar = Expect::Hold;
   // With emulation on (--expect tso): Hold for every test whose forbidden outcome x86
   // forbids; Either for the tests that only report something x86 allows (torn unaligned or
-  // 32-byte accesses, stores inside one rep seen out of order).
+  // 32-byte accesses, stores inside one rep seen out of order), and for the known gaps of the
+  // design (GAP-*: RSP-based accesses are not ordered; counted apart in the summary).
   Expect On = Expect::Hold;
   std::function<int(const uint64_t* R0, const uint64_t* R1)> Classify;
   // Counting tests: checks the shared area after a run in which every thread did
@@ -1027,6 +1028,65 @@ std::vector<LitmusTest> MakeTests() {
     T.push_back(std::move(t));
   }
 
+  // KNOWN GAP of 1.0 (round 3 review of task A), report only in every mode with ordering
+  // on: accesses with RSP as base or index are translated as plain accesses even with all
+  // ordering on (OpcodeDispatcher.h IsNonTSOReg, the same rule as upstream FEX; and the
+  // JIT's Push/Pop, which push, pop, call and ret use). Guest code that shares an object on
+  // one thread's stack with another thread and accesses it RSP-relative is not ordered.
+  // Measured on the M6 by the review (3.2 million tries, --tso on): 19,388 and 1,017
+  // forbidden outcomes. See docs/macOS-port-status.md, "Known limits".
+  {
+    auto t = MP("GAP-MP-rsp-ld", "KNOWN GAP (report only): message passing, reader loads the flag through rsp");
+    t.Reset = {D.X, D.Y};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.StoreImm(RBX, D.X, 1);
+        A.StoreImm(RBX, D.Y, 1);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Mov(RSP, RBX);
+        A.Load(RAX, RSP, D.Y);
+        A.Load(RDX, RBX, D.X);
+        A.Mov(RSP, RDI);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], 1) * 3 + State(R1[1], 1);
+    };
+    t.On = t.Scalar = Expect::Either;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = MP("GAP-MP-rsp-st", "KNOWN GAP (report only): message passing, writer stores data and flag through rsp");
+    t.Reset = {D.X, D.Y};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.Mov(RSP, RBX);
+        A.StoreImm(RSP, D.X, 1);
+        A.StoreImm(RSP, D.Y, 1);
+        A.Mov(RSP, RDI);
+      } else {
+        A.Load(RAX, RBX, D.Y);
+        A.Load(RDX, RBX, D.X);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], 1) * 3 + State(R1[1], 1);
+    };
+    t.On = t.Scalar = Expect::Either;
+    T.push_back(std::move(t));
+  }
   {
     auto t = MP("MP-flag-movsb", "message passing, scalar data, reader copies the flag with rep movsb");
     t.Reset = {D.X, D.Y};
@@ -3351,6 +3411,8 @@ int main(int argc, char** argv) {
 
   const auto Start = std::chrono::steady_clock::now();
   int Failures = 0;
+  int KnownGapTests = 0;
+  uint64_t KnownGapForbidden = 0;
   uint64_t AllCpus = 0;
 
   for (auto& T : Tests) {
@@ -3635,6 +3697,12 @@ int main(int argc, char** argv) {
       Verdict += "; wrong total in " + std::to_string(FinalFailures) + " run(s), last: " + FinalMessage;
     }
     Failures += Failed ? 1 : 0;
+    if (!strncmp(T.Name, "GAP-", 4)) {
+      // A known gap of the design (report only): counted apart, never a failure on its own
+      // account with emulation on.
+      KnownGapForbidden += Forbidden;
+      ++KnownGapTests;
+    }
 
     printf("%-20s %s\n", T.Name, T.Description);
     for (size_t i = 0; i < Counts.size(); ++i) {
@@ -3663,6 +3731,11 @@ int main(int argc, char** argv) {
 
   const double Total = std::chrono::duration<double>(std::chrono::steady_clock::now() - Start).count();
   printf("guest threads (QoS %s) ran on CPUs %s\n", QosName, CpuList(AllCpus).c_str());
+  if (KnownGapTests) {
+    printf("known gaps (GAP-*, report only): %d test(s), %llu TSO-forbidden outcome(s) seen; see docs/macOS-port-status.md, "
+           "\"Known limits\"\n",
+           KnownGapTests, static_cast<unsigned long long>(KnownGapForbidden));
+  }
   printf("%s: emulation %s, %d test(s) failed, %.1fs\n", Failures ? "FAIL" : "PASS", ModeName, Failures, Total);
   fflush(stdout);
   _exit(Failures ? 1 : 0);

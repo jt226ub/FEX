@@ -19,6 +19,14 @@
  * handle of the same kind) and a destroy that races with a use is either refused
  * (FEXMAC_ERROR_BUSY) or happens wholly before it.
  *
+ * Memory ordering: with the options TSOENABLED, VECTORTSOENABLED and MEMCPYSETTSOENABLED
+ * the core emulates x86 ordering between guest threads, except for these accesses, which
+ * are never ordered (the same rule as upstream FEX): memory operands with RSP as base or
+ * index; the stack accesses of push, pop, call, ret, enter and leave; movntdqa loads and
+ * non-temporal stores. Guest code that shares an object on one thread's stack with another
+ * thread and accesses it RSP-relative is not ordered. docs/macOS-port-status.md, "Known
+ * limits".
+ *
  * Process-wide state: the core's configuration, its log hooks and the fault handlers are
  * process-wide, so at most one context exists at a time.
  *
