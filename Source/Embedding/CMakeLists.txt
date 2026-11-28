@@ -107,3 +107,22 @@ set_target_properties(fexmac_hook_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUI
 target_include_directories(fexmac_hook_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_hook_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
 target_link_libraries(fexmac_hook_test PRIVATE fexmac_testing)
+
+# The round 4 library tests (floating-point mode at the boundary, CPU count, protections
+# after destroy, cache identity, mixed pages and the cache), linked like fexmac_c_test.
+add_executable(fexmac_library_test tests/LibraryTest.c tests/FPModeTest.c tests/TestSupport.c)
+set_target_properties(fexmac_library_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_library_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_library_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
+add_dependencies(fexmac_library_test fexmac_bundle)
+target_link_libraries(fexmac_library_test PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+set_property(TARGET fexmac_library_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
+# The system call round trip benchmark (the hot path of the floating-point mode switch).
+add_executable(fexmac_syscall_bench tests/SyscallRoundTrip.c)
+set_target_properties(fexmac_syscall_bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_syscall_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(fexmac_syscall_bench PRIVATE -Wall -Wextra -Werror)
+add_dependencies(fexmac_syscall_bench fexmac_bundle)
+target_link_libraries(fexmac_syscall_bench PRIVATE "${FEXMAC_BUNDLE}" c++)
+set_property(TARGET fexmac_syscall_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")

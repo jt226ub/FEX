@@ -783,10 +783,16 @@ namespace {
     pthread_sigmask(SIG_BLOCK, &Mask, &Old);
     // If the previous handler leaves with siglongjmp, the mask is whatever the jump
     // restores, as without the library; the library holds no state that the jump skips.
-    if (Previous.sa_flags & SA_SIGINFO) {
-      Previous.sa_sigaction(Signal, Info, RawContext);
-    } else {
-      Previous.sa_handler(Signal);
+    {
+      // The handler is embedder code: the host's floating-point mode if the signal came
+      // while this host thread was in the guest's (the interrupted FPCR is put back
+      // when the handler returns, by this scope and then by the kernel from the context).
+      HostFPScope HostMode;
+      if (Previous.sa_flags & SA_SIGINFO) {
+        Previous.sa_sigaction(Signal, Info, RawContext);
+      } else {
+        Previous.sa_handler(Signal);
+      }
     }
     pthread_sigmask(SIG_SETMASK, &Old, nullptr);
   }
