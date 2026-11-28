@@ -12,7 +12,10 @@
 //
 //   CopyKernelProbe [--type super|perf|eff] [--sizes 4K,32K,...] [--only v1,v2] [--pf D1,D2]
 //                   [--reps N] [--ms T] [--spinners N --spin-type fast|eff|super|perf]
-//                   [--spin-mem] [--list]
+//                   [--spin-mem] [--ns] [--list]
+//
+// --ns prints nanoseconds per 16 bytes instead of cycles (to compare core types, whose
+// clocks differ); --type any keeps every sample and lists the CPUs they started on.
 //
 // Core type. macOS has no affinity interface (see round1-work/r3-reports/M6-core-map.md).
 // --type super: user-interactive QoS. --type perf: two user-interactive "blocker" threads
@@ -357,11 +360,13 @@ static const char* Only;
 static uint64_t PfList[8];
 static int NPf;
 static int DoPlainPf = 1; // also run each variant without prefetch
+static int PrintNs = 0;   // --ns: nanoseconds per 16 bytes instead of cycles
 
 typedef struct {
   double CycMed, CycMin, NsMed, GHzMed;
   int Kept, Dropped;
   uint32_t CpuMask;
+  int PerType[3]; // kept samples that started on an Efficiency, Super, Performance CPU
 } Result;
 
 static Result MeasureOne(CopyFn Fn, uint64_t Size, uint64_t Pf) {
@@ -402,6 +407,9 @@ static Result MeasureOne(CopyFn Fn, uint64_t Size, uint64_t Pf) {
     }
     if (C0 >= 0 && C0 < 32) {
       R.CpuMask |= 1U << C0;
+    }
+    if (TypeOfCpu(C0) >= 0) {
+      R.PerType[TypeOfCpu(C0)]++;
     }
     const double Units = (double)Passes * (double)Size / 16.0;
     Ns[Kept] = (double)T / Units;
@@ -454,7 +462,7 @@ static void PrintRow(const char* Label, Result* Rs) {
   printf("%-22s", Label);
   for (int s = 0; s < NSizes; ++s) {
     if (Rs[s].Kept) {
-      printf(" %8.2f", Rs[s].CycMed);
+      printf(" %8.2f", PrintNs ? Rs[s].NsMed : Rs[s].CycMed);
     } else {
       printf(" %8s", "-");
     }
@@ -473,7 +481,13 @@ static void PrintRow(const char* Label, Result* Rs) {
       GHi = Rs[s].GHzMed;
     }
   }
-  printf("   kept %d dropped %d, GHz %.2f-%.2f, CPUs", Kept, Dropped, GLo, GHi);
+  int PT[3] = {0, 0, 0};
+  for (int s = 0; s < NSizes; ++s) {
+    for (int t = 0; t < 3; ++t) {
+      PT[t] += Rs[s].PerType[t];
+    }
+  }
+  printf("   kept %d dropped %d (E/S/P %d/%d/%d), GHz %.2f-%.2f, CPUs", Kept, Dropped, PT[0], PT[1], PT[2], GLo, GHi);
   for (int c = 0; c < 32; ++c) {
     if (Mask & (1U << c)) {
       printf(" %d", c);
@@ -498,7 +512,8 @@ static void* Run(void* Arg) {
       break;
     }
   }
-  printf("cycles per 16 bytes copied (median of %d samples on %s cores, about %.0f ms each)\n", Reps, TypeName[Target], SampleMs);
+  printf("%s per 16 bytes copied (median of %d samples on %s cores, about %.0f ms each)\n", PrintNs ? "nanoseconds" : "cycles", Reps,
+         TypeName[Target], SampleMs);
   printf("%-22s", "variant");
   for (int s = 0; s < NSizes; ++s) {
     char N[16];
@@ -564,6 +579,8 @@ int main(int argc, char** argv) {
       Only = argv[++i];
     } else if (!strcmp(argv[i], "--pf") && i + 1 < argc) {
       PfText = argv[++i];
+    } else if (!strcmp(argv[i], "--ns")) {
+      PrintNs = 1;
     } else if (!strcmp(argv[i], "--pf-only")) {
       DoPlainPf = 0;
     } else if (!strcmp(argv[i], "--reps") && i + 1 < argc) {
@@ -587,7 +604,7 @@ int main(int argc, char** argv) {
     } else {
       fprintf(stderr,
               "usage: %s [--type super|perf|eff|any] [--sizes 4K,1M,...] [--only v,v] [--pf D,D [--pf-only]] [--reps N] [--ms T]\n"
-              "          [--spinners N [--spin-type fast|super|perf|eff] [--spin-mem]] [--cpus E,S,P] [--list]\n",
+              "          [--spinners N [--spin-type fast|super|perf|eff] [--spin-mem]] [--cpus E,S,P] [--ns] [--list]\n",
               argv[0]);
       return 2;
     }
