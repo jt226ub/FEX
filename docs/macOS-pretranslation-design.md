@@ -6,6 +6,12 @@ built into the library. The measurements used test-only hooks in the `fexmac_tes
 commits marked EXPERIMENTAL after this document's commit on `macos/wp-r3-pretranslation`;
 they are not for merging. No translator (FEXCore) file was changed.
 
+Revised after an independent review (`round1-work/r3-reports/F-review.md`, logs
+`round1-work/r3-logs/F-review/`): the invariant the first version stated was false, three
+interface statements were wrong, and several figures were stated too strongly. Each
+change below was re-checked by the author (`logs/review-checks.log`) or is marked as the
+reviewer's result.
+
 Machine: Mac mini `Mac18,5`, Apple M6, macOS 27.2.1, 16K pages. Core types by CPU number
 (`round1-work/r3-reports/M6-core-map.md`): 0 to 5 Efficiency (E), 6 and 7 Super (S), 8 to 11
 Performance (P). Every figure below names the core type and the machine's load. The machine
@@ -34,28 +40,42 @@ files. Logs are in `/Volumes/External Data/Coding Projects/round1-work/r3-logs/F
   Super/Performance core, 0.03 to 0.04 s on 8 threads, with a 10.5 to 14 MB cache (`logs/cost-corpus-funcs.log`). A
   list of every block start in multiblock mode is a mistake: 14 times the compile work and
   a 160 MB cache for the same code (`logs/cost-corpus.log`).
-- **Direct branches reach most, not all, executed code.** In the benchmark, 93.7% of the
-  block entries a run executes are reachable from the function symbols by direct branches;
-  the other 6.1% are switch jump-table targets (`logs/bench-lists.log`, first lines; the
+- **Direct branches reach most, not all, executed code.** In the 50-function benchmark
+  guest, 93.7% of the block entries a run executes are reachable from the function symbols
+  by direct branches; the other 6.1% are switch jump-table targets. This is one small
+  program's figure and says nothing about games (no stripped image, no vtables, no
+  engine-sized dispatch) (`logs/bench-lists.log`, first lines; the
   analysis is `logs/scripts/cfg.py`). The same kernel defeats AnyPS5's own discovery
   (`r3-reports/D-converter-facts.md`, section 6). Run-time translation stays the fallback.
 - **The cache key forces pre-translation on the playing machine with the playing build.**
   An M4 cache made by the very same binary is not used on this M6: the CPU brand string
   differs and the M6 adds one host feature (CSSC) (`logs/key-M4-vs-M6.log`). Relocating
-  the game changes nothing in the key (100% hits at a new base); relinking it with every
-  function moved still hit 96% (`logs/relink-relocate.log`).
+  the game changes nothing in the key (100% hits at a new base, `logs/relink-relocate.log`).
+  Relinking with every function moved: the benchmark guest, executed, loaded 96% (multiblock
+  off) and 83% (on) of its blocks from the other link's cache with every checksum right
+  (`logs/review-checks.log`, "executed relink"); the corpus's 96% is a hit count only (it is
+  never run). The cache is also tied to the binary that holds the core when the core is
+  linked statically: a cache made by another binary is ignored.
 - **Cost:** 0.08 to 0.2 s of one Super/Performance core per MB of guest code in multiblock
-  mode, about 4.5 times less on 8 threads; cache 6 to 10 bytes per byte of guest code. A
-  200 MB program: roughly 20 to 40 s on one core, 5 to 10 s on 8, and 1 to 2 GB of cache,
+  mode, about 4.5 times less on 8 threads; cache about 10 bytes per byte of guest code with
+  the library's default `MAXINST` (5.6 to 10.5 measured). A 200 MB program: roughly 20 to
+  40 s on one core, 5 to 10 s on 8, and about 2 GB of cache,
   which the 1.0 cache cannot hold as built (its 256 MB file limit and two-generation
   rotation would delete pre-translated entries; question 6).
-- **Exactness holds by construction if three rules are kept:** pre-translate in a context
-  that does not then run the game (one per process: translations it makes are registered
-  in its lookup cache and write-protect pages); never preload entries into a playing
-  context's lookup cache (keep loading lazy, on a miss at exactly that address); and
-  pre-translate with exactly the configuration, memory protections and effective ordering
-  state of the run. Every other risk listed under "Exactness" (after question 8) is
-  already excluded by the key or by the core's existing fallbacks.
+- **Exact faults survive, but not because units are identical.** An entry is used only for
+  identical guest bytes over its extents, identical key flags, inside one executable range
+  of equal writability. Its unit boundaries **may** differ from what a run would compile at
+  that address (it can have been made at another address, or from bytes outside its extents
+  that were different then), exactly as in 1.0. What protects exact faults is that fault
+  state is reconstructed per instruction whatever the boundaries, that `fexmac_thread_run`
+  has no instruction budget (stops are asynchronous), and that single-step translations
+  are never cached (the trap flag is in the key). The reviewer ran the full fault
+  differential with every case pre-translated: 4 known differences, 0 failures, also with
+  the round 2 options. The rules that remain: pre-translate in a context that does not then
+  run the game, and restore (or re-register) the embedder's page protections afterwards
+  (destroying a context leaves its write protection behind: a `fexmac` defect today);
+  pre-translate in the binary that will play; match configuration, page writability and
+  ordering state. See "Exactness" (after question 8).
 
 ## 1. Interface
 
@@ -69,7 +89,8 @@ files. Logs are in `/Volumes/External Data/Coding Projects/round1-work/r3-logs/F
   - the writability of the code pages: the lookup key has a "writable" bit from
     `QueryGuestExecutableRange` (`DiskCache.cpp:573`, `Memory.cpp:454`). Pre-translating
     the corpus with its pages mapped writable and then reading the same cache with them
-    read-only hit nothing: 3,078 compiled both times (`logs/exactness-corpus.log`,
+    read-only hit nothing from the old cache: 3,078 compiled both times; the 1,584 "loaded"
+    in each line are duplicates found within the same run (`logs/exactness-corpus.log`,
     "writable mapping");
   - the bytes: the key and the guest hash are of the bytes (`DiskCache.cpp:651`-`670`),
     so imports or pointers the loader patches into code must be patched first.
@@ -80,9 +101,13 @@ files. Logs are in `/Volumes/External Data/Coding Projects/round1-work/r3-logs/F
   size the runtime ignores except as a range check. Function sizes are not needed: the
   translator decides how far a unit reaches (question 2).
 - **The target ordering state**, only if `TSODEFERRED=1`: `DEFERRED`, `ORDERED` or `BOTH`
-  (question 5; without this the state is whatever the pre-translating context happens to
-  be in, which is how my first deferred experiment went wrong: `logs/exactness-deferred.log`
-  is the corrected run).
+  (question 5). Creating a second `fexmac_thread` switches ordering on for good
+  (`Library.cpp:440`-`452`; my first deferred experiment fell into exactly this, and
+  `logs/exactness-deferred.log` is the corrected run). So with today's library the
+  `DEFERRED` state can be pre-translated only on one thread and first, then `ORDERED` on
+  any number. A `BOTH` request with `threads > 1` runs the deferred part single-threaded;
+  parallel deferred translation needs translation workers that are not guest threads
+  (a library change, round 4 item 5).
 - **Threads and QoS**: number of host threads (default: Super plus Performance core count)
   and a QoS class.
 
@@ -96,7 +121,7 @@ typedef struct fexmac_pretranslate_request {
   uint32_t struct_size, reserved;
   const fexmac_pretranslate_entry* entries; size_t entry_count;
   uint32_t threads; uint32_t qos;               /* 0: library default */
-  uint32_t ordering_state;                      /* only with TSODEFERRED */
+  uint32_t ordering_state;                      /* only with TSODEFERRED; DEFERRED is translated on one thread, before ORDERED */
   /* Called from the calling thread every N entries; non-zero stops the job early. */
   int (*progress)(size_t done, size_t total, void* user_data); void* user_data;
 } fexmac_pretranslate_request;
@@ -119,8 +144,33 @@ otherwise have made at a different entry (block identity changes; question 2), a
 write-protect pages the game has not executed yet, so its data writes to them would take
 code-write faults. Both are behaviour-preserving in principle but are changes the 1.0
 tests never covered. The safe shape for round 4: the caller creates a context, maps the
-guest, pre-translates, destroys the context, and creates the playing context (in the same
-process, one after the other, or in a helper process). A background job inside a playing
+guest, pre-translates, destroys the context, and creates the playing context, in the same
+process, one after the other. Two conditions found by the review:
+
+- **Destroying a context leaves the embedder's memory write-protected.** Under the default
+  `SMCCHECKS mtrack`, translating code on a writable registered page removes host write
+  access (`Memory.cpp:500`-`509`), and `fexmac_context_destroy` (`Library.cpp:858`-`892`,
+  `~GuestMemory`, `Memory.cpp:53`-`62`) never gives it back. Measured with the reviewer's
+  reproducer against this branch's production archive: host protection 3 after mapping, 1
+  after translating, still 1 after destroy and after creating the next context, 3 only when
+  the next context registers the range again (`logs/review-checks.log`, `destroy_prot.c` in
+  `round1-work/r3-logs/F-review/`). So any native write by the embedder between the two
+  contexts faults with no context to resolve it, and a range the playing context does not
+  register again stays read-only for the whole run. This is a `fexmac` defect in its own
+  right, present today without pre-translation (any embedder that destroys a context and
+  keeps its memory). Round 4 fixes it in the library (restore every page the context
+  protected, at destroy), with the reproducer as its test; until then re-registering every
+  range before any native write is a stated duty.
+- **A helper process works only if it is the same binary, or the core is a shared
+  library.** When the core is linked statically the machine bucket carries the Mach-O
+  UUID of the host binary (`DiskCacheMacOS.inl:176`-`195`). Measured: a cache made by
+  `FEXCoreBench_pretrans` and run by the production `FEXCoreBench`: compiled 83 of about
+  86, a second bucket created; the same cache run by `FEXCoreBench_pretrans`: compiled 0
+  (`logs/review-checks.log`, "cross-binary"). The job's report must include the bucket
+  identity (machine and process bucket names), and a playing context must report its own,
+  so the embedder can compare them before relying on the cache.
+
+A background job inside a playing
 context needs a core path that compiles and stores **without** publishing (no lookup-cache
 registration, no page marking): a translator change, left for later.
 
@@ -130,7 +180,8 @@ registration, no page marking): a translator change, left for later.
 typedef struct fexmac_pretranslate_report {
   uint32_t struct_size, reserved;
   uint64_t translated;          /* compiled and queued to the cache */
-  uint64_t already_cached;      /* found in the cache (this or an earlier job, or identical bytes elsewhere) */
+  uint64_t already_cached;      /* found in a database that existed when the job started */
+  uint64_t duplicate_in_job;    /* served by an entry this job made earlier (identical bytes at another address) */
   uint64_t covered;             /* already an entry point of a unit made by this job */
   uint64_t refused_unmapped;    /* address not in registered executable memory */
   uint64_t refused_not_code;    /* the decoder found no valid instruction at the address, or an instruction the translator cannot translate */
@@ -139,6 +190,7 @@ typedef struct fexmac_pretranslate_report {
   uint64_t guest_bytes;         /* guest bytes covered by what was translated */
   uint64_t cache_bytes_written;
   uint32_t cache_state;         /* as fexmac_cache_state */
+  char bucket[64];              /* machine and process bucket names, to compare with the playing context's */
 } fexmac_pretranslate_report;
 ```
 
@@ -215,30 +267,48 @@ benchmark and 38 entries on the corpus (`logs/bench-closure.log`).
 - Multiblock is in the process-bucket key (`Multiblock=` in the description record,
   `logs/key-M6-same-binary.txt`; option hashing `DiskCache.cpp:477`), so multiblock-off
   entries and multiblock-on entries live in different database files and never meet.
-- Within multiblock mode, a cache entry is keyed by the address it was translated from
-  (the bytes from there: `DiskCache.cpp:651`-`670`), not by the blocks it covers. A unit
+- Within multiblock mode, a cache entry is keyed by the **bytes** from the address it was
+  translated from (`DiskCache.cpp:651`-`670`: a hash of the first 64 decoded bytes, then
+  the full hash over the entry's extents), not by its address and not by the blocks it
+  covers. A unit
   made from function entry F that covers block B is found only by a miss at F; loading it
   registers all its entry points, B included (`Core.cpp:1149`-`1155`). A separate unit
   translated from B (pre-translated, or compiled at run time because the run reached B
   before F, through an indirect jump) is a different entry under B's key. Both can exist.
-- **Which one is used:** the one under the key of the address the run misses at. In the
-  lookup cache the latest registration of an address wins (`insert_or_assign`,
-  `LookupCache.h:104`). Both are correct translations of the same bytes: they differ only
-  in where their unit boundaries are, so in where stop requests, the ordering switch's
-  acknowledgements and self-modifying-code single-stepping take effect, never in
-  instruction results or in the state a fault reports (faults are reported per instruction
-  from the host context: `docs/macOS-embedding-interface.md`).
-- **Can they conflict:** not through the cache: two different units never share a key
-  (different start bytes or different start address bytes), and a lookup never returns a
-  unit for an address it was not made at. They can coexist in the lookup cache exactly as
-  they do in 1.0 without pre-translation. Pre-translation changes nothing here as long as
-  loading stays lazy: the playing process loads the unit for a miss at X, which is the unit
-  the run would have compiled at X (same bytes, same options, same `MAXINST`, because
-  `CompileRIP` passes `MaxInst` 0 like the dispatcher, `Context.cpp:23`, `Core.cpp:1102`).
-  Measured: entries pre-translated from the recorded list and entries written by an
-  ordinary cold run have the same keys (505 of 505 multiblock off, 77 of 77 on) and the
-  same bytes except one run of host-code bytes near the end of each block, which differs
-  identically between two ordinary cold runs (`logs/exactness-bench.log`, "host code").
+- **Which one is used:** whatever entry matches the bytes at the address the run misses at.
+  That can be an entry made at **another address** (the corpus cache serves 1,584 of 4,685
+  function entries from entries made for other functions with identical bytes), or one made
+  when bytes **outside its extents** were different. In the lookup cache the latest
+  registration of an address wins (`insert_or_assign`, `LookupCache.h:104`).
+- **Boundaries can differ from what a run would compile at that address.** A unit's shape
+  depends on more than the bytes in its extents (`Frontend.cpp:1621`-`1834`, `1202`-`1280`):
+  a non-entry block that fails to decode is erased and its bytes are not in the entry
+  (`:1730`-`1742`); the "two zero bytes" early stop reads bytes of a block it then does not
+  create, and applies only when the instruction does not cross a 4K page (`:1679`-`1683`);
+  a block running into non-executable memory is erased; and whether the cache is on changes
+  the code (`WantsDataMasks`, `:1623`). Shown by the reviewer and re-run by me
+  (`round1-work/r3-logs/F-review/divergence.py`, `divergence2.py`): the same 94-byte block
+  at 0 (branch target: a faulting load) and at 0x200 (branch target: an invalid opcode);
+  pre-translating only 0x200, a run from 0 **loads** the 0x200 entry (2 sub-blocks instead of
+  the 3 a cold run makes) and compiles the target separately; the same with the target
+  invalid at pre-translation and valid at run time. Both runs report the fault identically
+  (reason 3, at +0x5f, same registers and flags). This happens in 1.0 already, without
+  pre-translation.
+- **Can they conflict:** no entry is used unless its bytes over its extents, its key flags
+  and the executable range match, so every unit that runs is a correct translation of the
+  bytes it covers; units of different shape covering the same bytes coexist as in 1.0. What
+  differs between shapes is where an asynchronous stop lands (block entry or back-edge;
+  `fexmac_thread_run` has no instruction budget, `fexmac.h:487`-`502`), which entry points
+  get registered, and how many code-write faults are taken; never the state a fault reports,
+  which is reconstructed per instruction from the host context
+  (`docs/macOS-embedding-interface.md`), and never single-stepping, whose translations are
+  never cached (the trap flag is in the key, `DiskCache.cpp:579`).
+- Measured for completeness: entries pre-translated from the recorded list and entries
+  written by an ordinary cold run have the same keys (505 of 505 multiblock off, 77 of 77
+  on) and the same bytes except one run of host-code bytes near the end of each block,
+  which differs identically between two ordinary cold runs (`logs/exactness-bench.log`,
+  "host code"). `CompileRIP` and the dispatcher both translate with `MaxInst` 0
+  (`Context.cpp:23`, `Core.cpp:1102`).
 
 ## 3. Fit with the cache as built
 
@@ -296,6 +366,14 @@ No address appears in any of them (fexmac has no file-backed regions:
   function at a new offset): 4,489 loaded, 175 compiled (96% hits)
   (`logs/relink-relocate.log`). One changed byte in one function: exactly that unit
   compiled, 4,662 loaded (`logs/exactness-corpus.log`, "stale guest bytes").
+
+The corpus's 96% is a hit count: the corpus is never run, and `DISKCACHEVALIDATION` cannot
+judge relinked hits (it compares unrelocated blobs; the reviewer's `repro-relink.log`). It
+must not be quoted as shown correct. Executed instead (`logs/review-checks.log`, "executed
+relink"): the benchmark guest linked with its two objects in the other order (every
+function moved, `_bench_main` 0x460 to 0x8e0), run with the cache pre-translated from the
+original link: multiblock off 555 loaded, 24 compiled; on 70 loaded, 14 compiled; every
+checksum right. One small program; round 4 keeps an executed relink test (test 13).
 
 ### Host features in the key: pre-translation must run on the playing machine
 
@@ -359,8 +437,9 @@ format, or `FEXOfflineCompiler`. This closes open question 1 of
 
 Pre-translated code is valid only for the process bucket (every code-affecting option) and
 the effective ordering flags it was made with. Measured: the corpus cache made with
-`TSOENABLED=1` read with `TSOENABLED=0`: 3,079 compiled, nothing loaded
-(`logs/exactness-corpus.log`, "options mismatch").
+`TSOENABLED=1` read with `TSOENABLED=0`: 3,079 compiled, no hit on the old cache (the
+log's `loaded 1584` are in-run duplicates: identical bytes at other addresses translated
+earlier in the same run) (`logs/exactness-corpus.log`, "options mismatch").
 
 Sets a caller is likely to want, and what pre-translating each costs (time is nearly the
 same for all: tso_on within 10% of tso_scalar, `logs/cost-corpus.log`):
@@ -374,7 +453,12 @@ same for all: tso_on within 10% of tso_scalar, `logs/cost-corpus.log`):
 Recommendation: pre-translate **one** set per game, the one the caller will run it with;
 the caller's per-title setting decides. Pre-translating a second set doubles disk use for
 an option the player may never select; if the caller lets players switch, pre-translate
-the second set lazily (when the player first selects it, before launching).
+the second set lazily (when the player first selects it, before launching), into its own
+database: pre-translated databases are named by game **and** process bucket (see question
+6). A database opened read-write with another configuration's description is emptied:
+measured, a TSOENABLED=1 database placed under the TSOENABLED=0 name and opened by a
+TSOENABLED=0 run logged "made for a different configuration or build ... not using it",
+then "emptied ... and starting it again" (`logs/review-checks.log`).
 
 **`TSODEFERRED`.** The effective flags are in the entry key (`DiskCacheMacOS.inl:824`) and
 change for good at the second thread (`Library.cpp:450`). Measured on the benchmark with
@@ -427,7 +511,12 @@ small multiblock-off block (5.3 against 1.7 us).
 
 Parallel (corpus, functions, tso_scalar, MB on, MAXINST 500, user-interactive threads):
 1 thread 130 ms, 4 threads 43 ms, 8 threads 29 ms (4.5x); with defaults 172 ms and 38 ms
-(4.6x) (`logs/cost-corpus-funcs.log`). Multiblock off, static blocks: 262, 189, 145, 102,
+(4.6x) (`logs/cost-corpus-funcs.log`). The parallel figures include duplicated work: two
+threads translating units that cover each other. The reviewer reads it as about 24% (3,826
+"compiled" against 3,079), but that 3,826 is the experiment's per-entry flag, which is racy
+with several threads (each worker sees the global counter move when another compiles).
+The core's own counter says 3,246 compiles at 8 threads against 3,079 on one: 5% duplicated
+(`counter_compiled` in the same lines). Either way the speed-up is measured wall time. Multiblock off, static blocks: 262, 189, 145, 102,
 97 ms for 1, 2, 4, 8, 12 threads (2.7x at 8; small units contend on the shared locks). Six
 background-QoS threads were slower than one interactive thread (406 ms), on a loaded
 machine. Whole process including the cache flush with `F_FULLFSYNC`: 157 ms (1 thread),
@@ -452,15 +541,17 @@ pre-translation summary): identical template instantiations and small stubs.
 
 Assumptions: multiblock on, a function-entry list covering 80% of the code, 0.1 to 0.2 s per
 MB on one Super or Performance core (the corpus and the instruction tests bound it), 4.5x
-on 8 threads, 6 to 10 bytes of cache per byte of code covered.
+on 8 threads, 5.6 to 10.5 bytes of cache per byte of code covered; with the library's
+default `MAXINST` the corpus is at the top (10.5), so read the cache column at its top.
 
 | Program code | One S/P core | 8 threads | E core only | Cache |
 |---|---|---|---|---|
 | 10 MB | 1 to 2 s | 0.25 to 0.5 s | 2 to 4 s | 50 to 100 MB |
 | 50 MB | 5 to 10 s | 1.2 to 2.5 s | 10 to 20 s | 250 to 500 MB |
-| 200 MB | 20 to 40 s | 5 to 10 s | 40 to 80 s | 1.0 to 2.0 GB |
+| 200 MB | 20 to 40 s | 5 to 10 s | 40 to 80 s | about 2 GB (1.1 to 2.1) |
 
-How rough: a factor of 2 either way, probably more on the high side, because:
+How rough: a factor of 2 either way, probably more on the high side. These bars are a
+judgment, not a measured spread (one sample per configuration), because:
 
 - every figure was taken on a shared machine (load averages 8 to 130 during the session;
   see each log), and a single corpus of one program's C++;
@@ -481,11 +572,27 @@ being written, and play sessions that add entries rotate pre-translated ones out
 of every generation in use is read at each start (about 9% of the cache for multiblock
 units: 0.99 MB of 10.8 MB in the corpus cache, `logs/cache-breakdown.log`), so a 1.5 GB cache
 means reading about 140 MB at start. Round 4 must give pre-translated entries their own
-read-only database per game, written by the job and never rotated, read alongside the
-read-write one (the core already reads several databases; `DiskCacheRODBNames` is the
-upstream mechanism, refused today by the trust model, `docs/macOS-code-cache-design.md`,
-open question 2: a database written by the same user in the verified bucket fits the
-existing rules), with a size limit sized to the game.
+read-only database, written by the job and never rotated, read alongside the read-write
+one (the core already reads several databases; `DiskCacheRODBNames` is the upstream
+mechanism, refused today by the trust model, `docs/macOS-code-cache-design.md`, open
+question 2: a database written by the same user in the verified bucket fits the existing
+rules). Its rules:
+
+- **Name:** by game and process bucket (option set), inside the machine bucket. One name
+  per game would be emptied by a job with another option set (measured above, question 5).
+- **Interface:** `DiskCacheRODBNames` is not in fexmac's option allow-list
+  (`Options.cpp:84`-`87` accepts only `DISKCACHEMAXFILESIZE` and `DISKCACHEVALIDATION`), so a
+  `fexmac_config` field names the game's database; the job writes it with its own size
+  limit (not the 256 MB of the read-write files, which would rotate it).
+- **Lifetime:** it lives in the machine bucket, so every library update and every chip
+  change orphans it, and pruning removes a bucket unused for seven days. A playing context
+  must report "pre-translated database missing", "refused" (description mismatch, untrusted,
+  damaged) or "in use" through `fexmac_context_get_counters`, so the embedder re-runs the job
+  instead of stuttering silently.
+- **Concurrency:** read-only databases are opened with no lock and no repair; a game started
+  while the job is still appending reads the index once and cuts a partial last record in
+  memory (reviewer's reading of `DiskCacheMacOS.inl:901`-`918` and `LoadIndex`), which is
+  safe.
 
 ### Commands (for re-measurement on an idle machine)
 
@@ -539,14 +646,18 @@ symbols only: checksums right with 458 (multiblock off) or 30 (on) blocks compil
 (`logs/bench-lists.log`).
 
 **Reporting after a play session.** The counters exist (`fexmac_context_get_counters`:
-`blocks_compiled`, `blocks_loaded`). Round 4 adds the addresses: a bounded log, kept by
+`blocks_compiled`, `blocks_loaded`), but `blocks_loaded` mixes two things: hits on entries
+that were on disk when the run started (pre-translated or from earlier runs) and hits on
+entries made earlier in the same run for identical bytes at another address. Round 4
+splits it (`blocks_loaded_from_disk`, `blocks_loaded_in_run`, and per database: pre-translated
+or read-write), since only the first measures pre-translation. Round 4 adds the addresses: a bounded log, kept by
 the library, of each address at which a playing context compiled instead of loading (the
 lookup-cache miss in `CompileBlock` is the place, `Core.cpp:1131`; the experiment's
 recorder sits exactly there), returned by `fexmac_context_get_missed_entries` as image
 offsets for the caller's registered image ranges, with a count per address and a flag for
 "not cacheable" (so the caller does not add those). The caller merges them into its list
 and re-runs pre-translation for the new entries only. Ratio to show a user:
-`blocks_loaded / (blocks_loaded + blocks_compiled)` for the session.
+`blocks_loaded_from_disk / (blocks_loaded_from_disk + blocks_compiled)` for the session.
 
 ## 8. Where the list comes from
 
@@ -586,15 +697,27 @@ This is the shape D recommends (its section 5, options 2 and 4).
 ## Exactness: every way pre-translation could change behaviour
 
 Pre-translation must not change what the guest computes, where a fault or stop is
-reported, or the guest state reported with it. The invariant the design keeps: **for every
-address X at which a run misses, the unit the run gets is the unit the run would have
-compiled at X.** Each risk, and what the design does:
+reported, or the guest state reported with it. The first version stated an invariant
+("a miss at X gets exactly the unit a run would compile at X"); it is false (question 2:
+entries are keyed by bytes, and a unit's shape depends on bytes outside its extents and on
+neighbouring pages). The real guarantee: **an entry is used only for identical guest bytes
+over its extents, identical key flags (options, writability, trap flag, Mono, effective
+ordering), inside one executable range of equal writability; its block boundaries may
+differ from what a run would compile at that address.** What makes faults exact anyway:
+fault state is reconstructed per instruction whatever the boundaries; `fexmac_thread_run`
+has no instruction budget, so boundaries only move where an asynchronous stop lands;
+single-step translations are never cached. Evidence that this holds with pre-translation:
+the reviewer's full fault differential with every case pre-translated in a separate
+process, `1700 cases x 4 modes x 4 ways; 4 known differences; 0 failures`, also with the
+round 2 option set, and a direct comparison of complete guest state differing in 0 of 425
+cases x 4 modes (`round1-work/r3-logs/F-review/fd-pretrans.log`, `fd-pretrans-r2opts.log`,
+`direct-diff.log`; not re-run by me). Each risk, and what the design does:
 
 | Risk | Why it could change behaviour | What the design does | Evidence |
 |---|---|---|---|
-| Block boundaries differ from run-time discovery | A unit from F covering B, used where the run would have started a unit at B, moves where stop requests, ordering acknowledgements and self-modifying-code single-stepping act | Lookups stay lazy and by exact address: the playing context loads an entry only on a miss at the address it was made from; nothing is preloaded into the lookup cache; the job runs in its own context. Boundaries are then those of the run itself | Keys and bytes of pre-translated entries equal those of an ordinary cold run (505/505, 77/77; one per-process field differs as between two cold runs): `logs/exactness-bench.log` |
+| Block boundaries differ from run-time discovery | A unit made at another address, or from earlier bytes outside its extents, has other boundaries; this moves where asynchronous stops land, which entry points are registered and how many code-write faults are taken | Accepted, as in 1.0: boundaries are not part of the guarantee. Faults are exact per instruction; no run budget; single-step never cached. Lazy loading and no preloading are kept so the playing context behaves like 1.0, not because boundaries would otherwise be fixed | `divergence.py`, `divergence2.py` (reviewer, re-run by me): different shape, identical fault report; reviewer's pre-translated fault differential: 4 known, 0 failures |
 | A pre-translated unit translated with different state | The trap flag, Mono flags, code-segment mode, writability and effective ordering are in the key or decide decoding | The job's thread is a fresh `fexmac_thread` (64-bit, trap flag clear); the request names the ordering state; the caller maps the guest as at run time. Anything that differs only misses | Writable mismatch: 0 hits; options mismatch: 0 hits (`logs/exactness-corpus.log`); `DISKCACHEVALIDATION` gives the same 12 and 10 mismatch lines as for an ordinary cache (`logs/exactness-bench.log`) |
-| Self-modifying-code detection for pages translated but never executed | In the translating process, every translated page is write-protected (`Core.cpp:1240`, `Memory.cpp:473`); a game writing data on such a page would take code-write faults it would not otherwise take | The job's context is destroyed before play; in the playing context pages are protected only when a block is loaded or compiled from them, as today (`Core.cpp:1142` marks pages on a cache hit too) | Self-modifying-code tests with `SMCCHECKS mtrack`, complete and half lists: 0 differences (`logs/asm-pretrans-smc-mtrack.log`) |
+| Self-modifying-code detection for pages translated but never executed | In the translating process, every translated page is write-protected (`Core.cpp:1240`, `Memory.cpp:473`); a game writing data on such a page would take code-write faults it would not otherwise take; and destroying the job's context leaves that protection on the embedder's memory | The job's context is destroyed before play, and its protections are restored (round 4 library fix) or every range is re-registered before any native write; in the playing context pages are protected only when a block is loaded or compiled from them, as today (`Core.cpp:1142` marks pages on a cache hit too) | Self-modifying-code tests with `SMCCHECKS mtrack`, complete and half lists: 0 differences (`logs/asm-pretrans-smc-mtrack.log`) |
 | Code changed between pre-translation and run (or during the run) | A stale translation would run old code | The entry key and the full guest hash are of the bytes (`DiskCache.cpp:651`-`670`); changed bytes miss and are compiled. In-run changes use the existing invalidation | One changed byte: that unit compiled, the rest loaded (`logs/exactness-corpus.log`) |
 | `TSODEFERRED`'s switch discarding translations | Entries made in one ordering state must not be used in the other | The effective flags are in the key (`DiskCacheMacOS.inl:824`); the switch discards everything in memory (`Library.cpp:452`) and later lookups find only entries of the new state. The request names which state(s) to make | Table in question 5 (`logs/exactness-deferred.log`) |
 | Entry not mapped, not executable | The translator could read unmapped memory | `QueryGuestExecutableRange` refuses it (`Memory.cpp:425`-`470`); the core makes a fault block (logs "NoExec instruction in entry block") and stores nothing. The job should check the memory map first and report `refused_unmapped` | `logs/exactness-corpus.log` (entry below the image) |
@@ -634,10 +757,17 @@ guards):
    (today 505/505 and 77/77); `DISKCACHEVALIDATION=1` warm run reports the same mismatches as
    on an ordinary cache (today 12 and 10). Fails if the job translates with different state
    (break: set the trap flag on the job's thread).
-8. **Exact faults.** `Scripts/macos_fault_diff.py` and the fault-handling C tests with a
-   pre-translated cache for their guests: the same four known differences, no new ones.
-   Fails if a pre-translated unit has different boundaries from the one the run would make
-   at that address.
+8. **Exact faults (standing).** `Scripts/macos_fault_diff.py` with every case pre-translated
+   in a separate process (the reviewer's `tool.sh` wrapper), with defaults and with the
+   round 2 options, plus the fault-handling C tests with a pre-translated cache: the same
+   four known differences, no new ones (reviewer today: 4 known, 0 failures, both option
+   sets). Different block boundaries are not a failure. It fails if any reported guest state
+   (registers, flags, fault address, instruction address, memory) differs from a run without
+   a cache; break to show it: corrupt one patched immediate at load.
+8a. **Cross-address and stale-boundary cases.** `divergence.py` (an entry made at another
+   address is served with other boundaries) and `divergence2.py` (an entry made from earlier
+   bytes outside its extents): the fault report equals the cold run's. Fails if the served
+   entry runs code that is not the live bytes (break: drop the guest-hash check).
 9. **`TSODEFERRED`.** The table of question 5: both states pre-translated give 0 compiled
    on the second run; the deferred-switch tests (`deferred-*`, `FEXCoreOrderingSwitchTest`)
    pass with a pre-translated cache. Fails if the job's state is not the requested one.
@@ -647,26 +777,46 @@ guards):
 11. **Cancel and size.** Cancel half-way: the cache stays valid and the next run loads what was
     stored. Pre-translate more than one file's worth: nothing deleted, every entry loadable
     (fails today: rotation).
-12. **Separate context.** Pre-translate, destroy the context, create the playing one: pages are
-    not write-protected and the lookup cache is empty at start (a guest write to a
-    pre-translated page takes no code-write fault, `CodeWriteFaults` 0). Fails if state leaks
-    between contexts.
+12. **Separate context.** Pre-translate, destroy the context: the embedder's pages have their
+    protection back **before** any new context exists (the reviewer's `destroy_prot.c`: today
+    3, 1, 1 after destroy: fails), a native write to them succeeds; then create the playing
+    one: the lookup cache is empty and a guest write to a pre-translated page takes no
+    code-write fault (`CodeWriteFaults` 0). Fails if any protection or state leaks.
+13. **Executed relink.** The benchmark guest linked in two orders, each run with a cache
+    pre-translated from the other: checksums right (today: multiblock off 555 loaded,
+    on 70, all right). Fails if a patched field is re-read wrongly at load.
+14. **Same binary.** A cache pre-translated by another binary is reported as another bucket by
+    the job and ignored by the game; the embedder's bucket comparison says so. Fails if the
+    comparison claims a match.
 
 ## What round 4 would build, in order
 
+0. **Fix `fexmac_context_destroy`** to give back every host page protection the context
+   removed (a defect today, independent of pre-translation; test 12 with `destroy_prot.c`).
 1. **The job call** `fexmac_pretranslate` on a dedicated context (question 1), with the
    refusal reasons and the report; multiblock-on translation of function entries plus the
    decoder's closure (external direct targets, post-`syscall` and `MAXINST` continuations,
-   direct-call targets); block-start derivation for multiblock off. Tests 1, 2, 7, 10.
+   direct-call targets); block-start derivation for multiblock off; the bucket identity in
+   the report. Tests 1, 2, 7, 10, 14.
 2. **Storage that holds a game:** a per-game read-only pre-translated database in the
-   verified bucket, never rotated, read with the read-write one, its own size limit. Tests 5,
-   6, 11.
+   verified bucket, named by game and process bucket, never rotated, read with the
+   read-write one, its own size limit, a config field, and a missing/refused/in-use state.
+   Tests 5, 6, 11.
 3. **The session report:** the missed-entry log and its call, in image offsets. Test 3 and
    the feedback loop.
 4. **The list format** and its reader, with the image hash check; the AnyPS5 fork side
    writes it (in their fork, not here). Test 4.
-5. **`TSODEFERRED` states** in the request. Test 9.
+5. **`TSODEFERRED` states** in the request (deferred translated single-threaded and first, or
+   translation workers that are not guest threads). Test 9.
 6. **Parallel translation** (threads and QoS in the request), measured again on an idle
-   machine. Then test 8 and 12 over everything.
+   machine. Then tests 8, 8a, 12 and 13 over everything.
 7. Later, only if wanted: a background job inside a playing context, which needs a core path
    that compiles and stores without publishing.
+8. Separately (not pre-translation): the guest is told it has one CPU core. Found here and
+   confirmed by the reviewer from a guest `cpuid`: leaf 1 EBX `0x00010800` (one logical
+   processor), leaf 4 cores-per-package 0, leaves 0xB and 0x1F zero, 0x80000008 ECX 0
+   (`round1-work/r3-logs/F-review/cpuid.log`). Cause: `Source/Common/CPUInfo.cpp:21`-`35`
+   counts CPUs through `/sys`, which macOS lacks; `HostFeatures.cpp:30`-`31` sizes the MIDR
+   list from it and `CPUID.cpp:1397` takes the core count from that. Games that size thread
+   pools from CPUID get one worker. Fixing it changes the machine bucket (the MIDR words are
+   in it), which only costs cold caches.
