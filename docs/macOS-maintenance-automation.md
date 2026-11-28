@@ -4,6 +4,18 @@ Status: **a sketch.** Nothing described here is built. It sets out how crash rep
 upstream tracking, releases and a regular survey of similar projects could run largely on
 automation with AI agents, so the owner can decide what to build first.
 
+**Decisions since this was first written (owner, 28 November 2026):**
+
+- The runtime moves into the umbrella repository (`jt226ub/Apple-Silicon-Translation-Runtime`)
+  in round 6, with its history, and this fork is retired. That settles "where issues
+  live": there. The jobs below run from that repository, not from this fork.
+- That repository stays private until a full 1.0. Until then the jobs can run privately
+  (the weekly job and the survey need no outside users); crash reports from outside users
+  and donated runners start when it is public.
+- Crash reports are automatic by default with the full record (see below).
+
+Where this document says "this repository", read the umbrella repository after the move.
+
 ## Principles
 
 1. **Agents propose, hardware decides, a person approves.** An agent may triage, write a
@@ -25,11 +37,9 @@ automation with AI agents, so the owner can decide what to build first.
 
 - **GitHub Actions is currently disabled on this repository** (a manual start is refused
   with "Actions has been disabled for this repository"). Scheduled jobs need it on.
-- **Issues are off by default on a fork.** Crash reports and survey findings need an issue
-  tracker. Either enable Issues here, or move the runtime to a standalone public
-  repository before opening it to others (the plan already folds it into the umbrella
-  repository at some point). A standalone repository also removes the risk of a pull
-  request defaulting to upstream FEX. **Owner's decision.**
+- **Issues are off by default on a fork.** Decided: the runtime moves to the umbrella
+  repository in round 6 and issues live there. That also removes the risk of a pull
+  request defaulting to upstream FEX.
 - **Scheduled workflows run from the default branch,** so the workflow files have to be on
   `main`.
 - **An agent needs credentials** for a model provider, stored as repository secrets, and a
@@ -132,6 +142,40 @@ Issues on a public repository can be read by anyone. So the relay splits the rec
 The **signature** is a short hash of the library version, stop reason and faulting
 instruction. The relay uses it to add a count to an existing issue instead of opening a
 duplicate, and it limits how many reports one machine can send in a day.
+
+### Where the relay runs
+
+Proposed: **a Cloudflare Worker with R2 object storage**, behind a domain the project
+owns.
+
+- **Cost.** Expected to be nothing at this project's volume. Checked on 28 November 2026:
+  the free Workers plan allows 100,000 requests a day, and R2's free allowance is 10 GB
+  stored, 1 million writes and 10 million reads a month. A full record is a few hundred
+  kilobytes, so the free storage holds tens of thousands. Prices change; check again when
+  building.
+- **Nothing to keep running.** No server to patch; it runs only when a report arrives.
+- **What the platform already provides:** rate limiting, a request size limit, and
+  automatic deletion of stored objects after a set age (the 90-day rule).
+- **One limit to design for:** a free-plan Worker gets 10 ms of processor time per
+  request. Signing the GitHub App's token is the only heavy step. If it does not fit, the
+  paid plan starts at 5 US dollars a month.
+- **Maintainers' access** to full records goes through a login in front of the bucket,
+  never a public link.
+
+Whatever the host:
+
+- The relay's address is compiled into the library, so it must be **a domain the project
+  owns** (about 10 to 15 US dollars a year), not a provider's address. The host can then
+  change without a new library release.
+- The relay's code lives in the repository and is reviewed like any other change. The
+  GitHub App's private key is a secret on the platform, never in the repository.
+- The relay accepts only the record format, checks the signature hash, and stores no
+  network address.
+
+Considered and not chosen: AWS Lambda with S3 (as cheap, more to set up and easier to be
+billed by surprise); a small rented server (a machine to secure and keep alive); GitHub
+Actions as the receiver (something must still hold a credential to start it, which is the
+problem the relay exists to solve).
 
 ### Order of building
 
@@ -236,7 +280,8 @@ person to read.
 
 ## Suggested order
 
-1. Turn Actions back on; decide where issues live.
+1. Have Actions available where the jobs run (on this fork it is off; after round 6
+   the jobs run from the umbrella repository).
 2. The weekly job without the release step: fetch, merge onto a branch, test, report.
    It exercises everything else and is the most valuable on its own.
 3. Crash record, local file and helper in `fexmac`, and the issue template.
@@ -248,11 +293,13 @@ person to read.
 
 ## Decisions for the owner
 
-- A standalone public repository for the runtime, or keep the fork and enable Issues?
 - An organisation account, which runner groups and a GitHub App both work better with?
 - Who approves pull requests and releases, and whether weekly pre-releases may ever be
   fully automatic.
 - A monthly budget for agent runs.
-- Where the crash relay runs, who can read the full records, and how long they are kept.
+- The relay: accept Cloudflare as proposed, which domain, who can read the full records,
+  and how long they are kept.
 
-Decided: crash reports are automatic by default with the full record (28 November 2026).
+Decided (28 November 2026): crash reports are automatic by default with the full record;
+the runtime and its issues move to the umbrella repository in round 6; that repository is
+private until 1.0.
