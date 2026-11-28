@@ -198,6 +198,7 @@ JIT_KERNEL(KJitIshst, NOP4 NOP4 NOP4 "nop\n",
   "dmb ish\n"                            \
   "str q18, [x20, #0x10]\n"
 #define PAD52 NOP4 NOP4 NOP4 "nop\n"
+JIT_KERNEL(KJitOnPfst0, PAD52, JIT_ON_PFST(0))
 JIT_KERNEL(KJitOnPfst256, PAD52, JIT_ON_PFST(256))
 JIT_KERNEL(KJitOnPfst1024, PAD52, JIT_ON_PFST(1024))
 JIT_KERNEL(KJitOnPfst4096, PAD52, JIT_ON_PFST(4096))
@@ -211,6 +212,7 @@ JIT_KERNEL(KJitIshstPfst1024, PAD52, JIT_ISHST_PFST(1024))
     {"jit-ldonly", KJitLdOnly, NULL, 64, "jit-on with the stores' DMB ISH removed (load barriers only)"},     \
     {"jit-stonly", KJitStOnly, NULL, 64, "jit-on with the loads' DMB ISHLD removed (store barriers only)"},   \
     {"jit-ishst", KJitIshst, NULL, 64, "jit-on with DMB ISHST for the stores"},                              \
+    {"jit-on-pfst0", KJitOnPfst0, NULL, 64, "jit-on + PRFM PSTL1KEEP of each store's own address (VECTORTSOPREFETCH=1)"}, \
     {"jit-on-pfst256", KJitOnPfst256, NULL, 64, "jit-on + PRFM PSTL1KEEP 256 bytes ahead of each store"},    \
     {"jit-on-pfst1024", KJitOnPfst1024, NULL, 64, "jit-on + PRFM PSTL1KEEP 1K ahead of each store"},         \
     {"jit-on-pfst4096", KJitOnPfst4096, NULL, 64, "jit-on + PRFM PSTL1KEEP 4K ahead of each store"},         \
