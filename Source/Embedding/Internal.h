@@ -275,6 +275,18 @@ struct fexmac_thread {
   // when it next re-enters the dispatcher through a resync, or ends or starts a run
   // (AcknowledgeOrdering).
   std::atomic<uint32_t> OrderingAckPending {};
+
+  // The floating-point mode at the boundary (fexmac::EnterGuestFPMode and the functions
+  // after it). GuestFPCR: the guest's FPCR mode bits (rounding, flush-to-zero) while the
+  // thread is in host mode (stopped, or in a callback); set from MXCSR by set_state and
+  // at creation, captured from FPCR when the guest leaves. HostFPCR: the FPCR of the host
+  // thread when it entered fexmac_thread_run. InGuestFPMode: FPCR holds the guest's mode
+  // now. All three are touched only by the host thread running the thread (and by
+  // set_state while it is not in guest mode); InGuestFPMode is also read by that host
+  // thread's signal handlers.
+  uint64_t GuestFPCR {};
+  uint64_t HostFPCR {};
+  std::atomic<bool> InGuestFPMode {};
 };
 
 namespace fexmac {
@@ -318,4 +330,97 @@ extern std::atomic<fexmac_context*> ProcessContext;
 // Fills a stop record for a guest page fault: signal, si_code, #PF error code and access
 // from what the embedder registered (or, without registration, from the host fault).
 void DescribePageFault(fexmac_context* Context, fexmac_stop* Stop, uint64_t Address, uint32_t Access, int HostSignal, bool HostPermissionFault);
+
+// ---- The floating-point mode at the boundary ----
+//
+// While guest code runs, FPCR holds the guest's mode: rounding (RMode) and flush-to-zero
+// (FZ) from MXCSR (or from the x87 control word with X87REDUCEDPRECISION), plus the
+// translator's own bits (AH, NEP, and FIZ for MXCSR.DAZ), which the dispatcher sets on
+// entry and clears whenever translated code calls out. Embedder code must never run in
+// that mode, so every way from guest code to embedder code goes through these:
+//  - EnterGuestFPMode at the start of fexmac_thread_run: remembers the host thread's
+//    FPCR and sets the guest's;
+//  - LeaveGuestFPMode when the guest stops running (the end of the run, the start of a
+//    callback that is called with the guest's registers spilled, such as the system call
+//    callback): keeps the guest's mode bits and puts the host's FPCR back;
+//  - ResumeGuestFPMode when guest code continues after such a callback;
+//  - HostFPScope around embedder code that the library calls at an arbitrary point
+//    (the log callback, an embedder signal handler it chains to): if this host thread is
+//    in guest mode, the host's FPCR for the length of the scope, and the exact FPCR back
+//    after it.
+// Any new path from guest code to embedder code must use one of them.
+constexpr uint64_t FPCRModeMask = (3ull << 22) | (1ull << 24); // RMode, FZ
+// The translator's own bits: FIZ, AH, NEP.
+constexpr uint64_t FPCRTranslatorMask = 0x7;
+
+inline uint64_t ReadFPCR() {
+  uint64_t Value;
+  asm volatile("mrs %0, fpcr" : "=r"(Value)::"memory");
+  return Value;
+}
+inline void WriteFPCR(uint64_t Value) {
+  asm volatile("msr fpcr, %0" ::"r"(Value) : "memory");
+}
+
+// FPCR mode bits for an MXCSR: RC (bits 13-14; 0 nearest, 1 down, 2 up, 3 toward zero)
+// to RMode (bits 22-23; 0 nearest, 1 up, 2 down, 3 toward zero), FZ (bit 15) to FZ (bit
+// 24). DAZ becomes FIZ, which the dispatcher sets from MXCSR on every entry.
+inline uint64_t FPCRModeFromRounding(uint32_t RC) {
+  constexpr uint64_t RMode[4] = {0, 2, 1, 3};
+  return RMode[RC & 3] << 22;
+}
+inline uint64_t FPCRModeFromMXCSR(uint32_t MXCSR) {
+  return FPCRModeFromRounding(MXCSR >> 13) | (static_cast<uint64_t>((MXCSR >> 15) & 1) << 24);
+}
+
+inline void EnterGuestFPMode(fexmac_thread* Thread) {
+  Thread->HostFPCR = ReadFPCR();
+  Thread->InGuestFPMode.store(true, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  WriteFPCR(Thread->GuestFPCR);
+}
+inline void LeaveGuestFPMode(fexmac_thread* Thread) {
+  if (!Thread->InGuestFPMode.load(std::memory_order_relaxed)) {
+    return;
+  }
+  // A write to FPCR costs about 10 ns on the M6 (measured with fexmac_syscall_bench), so
+  // it is skipped when FPCR already holds the value (a guest whose mode is the host's).
+  const uint64_t Current = ReadFPCR();
+  Thread->GuestFPCR = Current & FPCRModeMask;
+  if (Current != Thread->HostFPCR) {
+    WriteFPCR(Thread->HostFPCR);
+  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  Thread->InGuestFPMode.store(false, std::memory_order_relaxed);
+}
+inline void ResumeGuestFPMode(fexmac_thread* Thread) {
+  Thread->InGuestFPMode.store(true, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (ReadFPCR() != Thread->GuestFPCR) {
+    WriteFPCR(Thread->GuestFPCR);
+  }
+}
+
+class HostFPScope {
+public:
+  HostFPScope() {
+    auto* Current = GetCurrentThread();
+    if (Current && Current->InGuestFPMode.load(std::memory_order_relaxed)) {
+      Saved = ReadFPCR();
+      Restore = true;
+      WriteFPCR(Current->HostFPCR);
+    }
+  }
+  ~HostFPScope() {
+    if (Restore) {
+      WriteFPCR(Saved);
+    }
+  }
+  HostFPScope(const HostFPScope&) = delete;
+  HostFPScope& operator=(const HostFPScope&) = delete;
+
+private:
+  uint64_t Saved {};
+  bool Restore {};
+};
 } // namespace fexmac

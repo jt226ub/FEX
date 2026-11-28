@@ -109,6 +109,9 @@ namespace {
       return;
     }
     if (LogFn) {
+      // The core can log while translating for a running guest thread, in the guest's
+      // floating-point mode: the callback runs in the host's.
+      HostFPScope HostMode;
       InLogCallback = true;
       LogFn(static_cast<fexmac_log_level>(Level), Message, LogUserData);
       InLogCallback = false;
@@ -321,6 +324,16 @@ namespace {
     State.es_cached = CPUState::CalculateGDTBase(*CPUState::GetSegmentFromIndex(State, State.es_idx));
     State.ss_cached = CPUState::CalculateGDTBase(*CPUState::GetSegmentFromIndex(State, State.ss_idx));
 
+    // The guest's floating-point mode, applied when guest code next runs (also when this
+    // is called from a callback). Only a changed value changes it: writing back the state
+    // that get_state read keeps the mode exactly as the guest left it, including an x87
+    // rounding mode set by fldcw with X87REDUCEDPRECISION (which shares FPCR with MXCSR's).
+    if (In->mxcsr != State.mxcsr) {
+      Thread->GuestFPCR = FPCRModeFromMXCSR(In->mxcsr);
+    }
+    if (FEXCore::Config::Get_X87REDUCEDPRECISION() && ((In->fcw ^ State.FCW) & 0x0C00)) {
+      Thread->GuestFPCR = (Thread->GuestFPCR & ~(3ull << 22)) | FPCRModeFromRounding(In->fcw >> 10);
+    }
     State.mxcsr = In->mxcsr;
     State.FCW = In->fcw;
     State.AbridgedFTW = In->ftw;
@@ -644,8 +657,14 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
 
   fexmac_syscall_action Action = FEXMAC_SYSCALL_STOP;
   if (Context->SyscallFn) {
+    // The callback runs in the host's floating-point mode; a set_state it makes applies
+    // when the guest resumes.
+    LeaveGuestFPMode(Thread);
     Action = Context->SyscallFn(Thread, Context->SyscallUserData);
     SetInCallback(Thread, false);
+    if (Action != FEXMAC_SYSCALL_STOP) {
+      ResumeGuestFPMode(Thread);
+    }
   }
   if (Action == FEXMAC_SYSCALL_RESUME) {
     return;
@@ -1134,6 +1153,7 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
     Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
     Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(context->Descriptors[FEXCore::Core::CPUState::DEFAULT_USER_CS]);
     Frame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&SynchronousExceptionHandler);
+    Thread->GuestFPCR = FPCRModeFromMXCSR(Frame->State.mxcsr);
     context->Threads.push_back(Thread);
   }
   {
@@ -1308,7 +1328,11 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
                                        .reason = FEXMAC_STOP_REQUESTED,
                                        .instruction_address = thread->Thread->CurrentFrame->State.rip};
   } else {
+    // The guest's floating-point mode from the first block; the host's again after the
+    // run, however it ended (EnterGuestFPMode in Internal.h).
+    EnterGuestFPMode(thread);
     thread->Context->CTX->ExecuteThread(thread->Thread);
+    LeaveGuestFPMode(thread);
     // The run can end (a guest fault, a stop) before a store to write-protected code
     // that was being single-stepped reached the next block.
     FinishCodeWrite(thread);
