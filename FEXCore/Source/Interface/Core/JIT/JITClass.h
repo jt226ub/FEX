@@ -345,6 +345,11 @@ private:
   static constexpr uint8_t VECTOR_TSO_SPLIT_KEEP_ALIGNED = 16;
   [[nodiscard]]
   bool UseVectorTSOSplit(IR::OpSize AccessSize, IR::OpSize Align, bool IsStore) const;
+  // VectorTSOLRCPC3: a naturally aligned vector TSO access of 1 to 16 bytes as one
+  // FEAT_LRCPC3 LDAPUR/STLUR (SIMD&FP), when the host implements FEAT_LRCPC3 and the option
+  // is on. No Apple chip so far reports FEAT_LRCPC3: never executed (MemoryOps.cpp).
+  [[nodiscard]]
+  bool UseVectorTSOLRCPC3(IR::OpSize AccessSize, IR::OpSize Align) const;
   // The base register and unscaled offset for an access of Span bytes, split into 8-byte
   // parts: [Base + Imm] to [Base + Imm + Span - 8] all encodable as LDAPUR/STLUR (signed
   // 9-bit offsets). Materialises the address into Tmp when they are not.
@@ -352,6 +357,10 @@ private:
   std::pair<ARMEmitter::Register, int32_t> SplitTSOAddress(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
                                                            IR::MemOffsetType OffsetType, uint8_t OffsetScale, uint32_t Span,
                                                            IR::OpSize AccessSize, ARMEmitter::Register Tmp);
+  // VectorTSOPrefetch: a PRFM PSTL1KEEP for the address Distance bytes beyond a vector
+  // TSO store's own, emitted before the store's barrier (MemoryOps.cpp).
+  void EmitVectorTSOStorePrefetch(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
+                                  uint8_t OffsetScale, IR::OpSize AccessSize);
   // TSOBarrierMerge: emits a vector TSO barrier. A load's DMB ISHLD is remembered; a
   // store's DMB ISH that follows it with only register-only IR ops between (same block)
   // replaces it (in its place if adjacent, otherwise the DMB ISHLD becomes a NOP).

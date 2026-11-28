@@ -76,8 +76,12 @@ FEXMAC_EXPORT fexmac_result fexmac_testing_add_thunk_trampoline(fexmac_context* 
 FEXMAC_EXPORT fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int supported);
 
 /* The RCPC levels the context's host features record (FEAT_LRCPC, FEAT_LRCPC2,
- * FEAT_LRCPC3), each 0 or 1. LRCPC3 is recorded only; no code uses it. */
+ * FEAT_LRCPC3), each 0 or 1. LRCPC3 is used only by VECTORTSOLRCPC3 (never executed). */
 FEXMAC_EXPORT fexmac_result fexmac_testing_rcpc_features(fexmac_context* context, int* rcpc, int* rcpc2, int* rcpc3);
+/* The next context created records FEAT_LRCPC3 in its host features whatever the host
+ * reports (only so that code using FEAT_LRCPC3 can be translated and inspected: running
+ * it on a host without the feature raises SIGILL). */
+FEXMAC_EXPORT void fexmac_testing_force_lrcpc3_next_context(void);
 FEXMAC_EXPORT fexmac_result fexmac_testing_force_tso(fexmac_context* context, uint64_t begin, uint64_t end, uint64_t instruction);
 
 /* Called (NULL to stop) where the core reports guest code it starts executing, which is

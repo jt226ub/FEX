@@ -864,6 +864,79 @@ static void TestRcpcFeatures(void) {
   fexmac_context_destroy(Context);
 }
 
+/* VECTORTSOLRCPC3 (vector ordering with FEAT_LRCPC3's SIMD&FP LDAPUR/STLUR). No host
+ * this port has run on implements FEAT_LRCPC3, so the code is translated here and never
+ * run: the guest function branches around an aligned 16-byte load and store (movdqa), the
+ * multiblock translator translates both paths, the run takes the branch, and the thread's
+ * code buffer is then searched for the two encodings. Three contexts: the feature forced
+ * on (testing hook) with the option on: both must be there; the feature forced on with the
+ * option off: neither (the barrier form); the option on with the host's real features:
+ * neither on a host without FEAT_LRCPC3. Returns how many LDAPUR Q and STLUR Q words, and
+ * DMB ISHLD words, the translation holds. */
+static void CountLrcpc3Code(int ForceFeature, int Option, int* Ldapur, int* Stlur, int* Ishld, int* Halted) {
+  fexmac_install_fault_handlers();
+  static const uint8_t Program[] = {
+    0x48, 0x85, 0xFF,       /* test rdi, rdi */
+    0x74, 0x08,             /* jz +8 (to hlt) */
+    0x66, 0x0F, 0x6F, 0x06, /* movdqa xmm0, [rsi] */
+    0x66, 0x0F, 0x7F, 0x02, /* movdqa [rdx], xmm0 */
+    0xF4,                   /* hlt */
+  };
+  const fexmac_option Options[] = {{"TSOENABLED", "1"}, {"VECTORTSOENABLED", "1"}, {"MULTIBLOCK", "1"}, {"VECTORTSOLRCPC3", Option ? "1" : "0"}};
+  uint8_t* Code = MapGuestMemory(0x10000);
+  uint8_t* Data = MapGuestMemory(0x10000);
+  memcpy(Code, Program, sizeof(Program));
+  if (ForceFeature) {
+    fexmac_testing_force_lrcpc3_next_context();
+  }
+  fexmac_context* Context = CreateContextWithOptions(Options, 4, NULL, NULL);
+  int Rcpc = 0, Rcpc2 = 0, Rcpc3 = 0;
+  fexmac_testing_rcpc_features(Context, &Rcpc, &Rcpc2, &Rcpc3);
+  if (ForceFeature) {
+    Check(Rcpc3 == 1, "FEAT_LRCPC3 recorded as %d when forced", Rcpc3);
+  }
+  fexmac_thread* Thread = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+  fexmac_x86_state State = GetState(Thread);
+  State.gpr[RDI] = 0; /* take the branch: the vector accesses are never executed */
+  State.gpr[RSI] = (uint64_t)(uintptr_t)Data;
+  State.gpr[RDX] = (uint64_t)(uintptr_t)Data + 0x100;
+  SetState(Thread, &State);
+  const fexmac_stop Stop = Run(Thread);
+  *Halted = Stop.reason == FEXMAC_STOP_HALT;
+  uint64_t Used = 0, Usable = 0;
+  fexmac_testing_code_buffer_use(Thread, &Used, &Usable);
+  const uint64_t Guard = fexmac_testing_code_buffer_guard(Thread);
+  *Ldapur = *Stlur = *Ishld = 0;
+  if (Guard && Usable >= Used) {
+    const uint32_t* Words = (const uint32_t*)(uintptr_t)(Guard - Usable);
+    for (uint64_t i = 0; i < Used / 4; ++i) {
+      const uint32_t W = Words[i];
+      *Ldapur += (W & 0xFFE00C00u) == 0x1DC00800u; /* LDAPUR Qt, [Xn, #simm9] */
+      *Stlur += (W & 0xFFE00C00u) == 0x1D800800u;  /* STLUR Qt, [Xn, #simm9] */
+      *Ishld += W == 0xD50339BFu;                  /* DMB ISHLD */
+    }
+  }
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+static void TestVectorLrcpc3Code(void) {
+  int L, S, B, H;
+  CountLrcpc3Code(1, 1, &L, &S, &B, &H);
+  printf("    feature forced, option on:  LDAPUR Q %d, STLUR Q %d, DMB ISHLD %d, halted %d\n", L, S, B, H);
+  Check(H && L >= 1 && S >= 1, "VECTORTSOLRCPC3 with FEAT_LRCPC3: the movdqa load and store are LDAPUR Q / STLUR Q (%d, %d)", L, S);
+  CountLrcpc3Code(1, 0, &L, &S, &B, &H);
+  printf("    feature forced, option off: LDAPUR Q %d, STLUR Q %d, DMB ISHLD %d, halted %d\n", L, S, B, H);
+  Check(H && L == 0 && S == 0 && B >= 1, "option off: the barrier form (no LDAPUR Q / STLUR Q, a DMB ISHLD)");
+  int Present = 0;
+  const int HostHas = SysctlFlag("hw.optional.arm.FEAT_LRCPC3", &Present);
+  CountLrcpc3Code(0, 1, &L, &S, &B, &H);
+  printf("    host features (FEAT_LRCPC3 %d), option on: LDAPUR Q %d, STLUR Q %d, DMB ISHLD %d, halted %d\n", HostHas, L, S, B, H);
+  if (!HostHas) {
+    Check(H && L == 0 && S == 0 && B >= 1, "on a host without FEAT_LRCPC3 the option changes nothing");
+  }
+}
+
 #define OVERRUN_TEXT "fexmac: SIGBUS: write past the end of a code buffer, at address 0x"
 
 /* VECTORTSOSPLIT bits 4, 8 and 16 (16-byte vector accesses as two 8-byte halves: not
@@ -929,6 +1002,7 @@ static const struct Subtest Subtests[] = {
   {"code-buffer-first-fails", TestCodeBufferFirstFails, 0, MAP_FAILED_TEXT("16"), "guard page", 1},
   {"code-buffer-later-fails-dies", TestCodeBufferLaterFailsDies, SIGILL, MAP_FAILED_TEXT("32"), "guard page", 1},
   {"host-features-rcpc", TestRcpcFeatures, 0, NULL, NULL, 0},
+  {"vector-lrcpc3-code", TestVectorLrcpc3Code, 0, NULL, NULL, 0},
   {"vector-split16-testing-only", TestVectorSplit16TestingOnly, 0, NULL, "fexmac:", 0},
 };
 

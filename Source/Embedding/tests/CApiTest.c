@@ -768,6 +768,10 @@ static void TestErrors(void) {
     {"VECTORTSOSPLIT", "19", "aligned-forms bit: testing build only"},
     {"VECTORTSOSPLIT", "03", "mask with a leading zero"},
     {"TSOBARRIERMERGE", "yes", "boolean spelt yes"},
+    {"VECTORTSOPREFETCH", "7", "prefetch distance not a multiple of 8"},
+    {"VECTORTSOPREFETCH", "4104", "prefetch distance above 4096"},
+    {"VECTORTSOPREFETCH", "-8", "negative prefetch distance"},
+    {"VECTORTSOLRCPC3", "2", "boolean that is not 0 or 1"},
     {"SMCCHECKS", "sometimes", "unknown named value"},
     {"HOSTFEATURES", "disablesve,nonsense", "unknown host feature name"},
     {"HOSTFEATURES", "enablesve", "forcing a feature on (the M4 has no SVE: SIGILL)"},
@@ -784,14 +788,16 @@ static void TestErrors(void) {
 
   Check(fexmac_option_known("MULTIBLOCK") && fexmac_option_known("Multiblock"), "option names known in both spellings");
   Check(fexmac_option_known("VECTORTSOSPLIT") && fexmac_option_known("VectorTSOSplit") && fexmac_option_known("TSOBARRIERMERGE") &&
-          fexmac_option_known("TSOBarrierMerge"),
+          fexmac_option_known("TSOBarrierMerge") && fexmac_option_known("VECTORTSOPREFETCH") &&
+          fexmac_option_known("VectorTSOPrefetch") && fexmac_option_known("VECTORTSOLRCPC3") && fexmac_option_known("VectorTSOLRCPC3"),
         "the vector ordering options are known");
   Check(!fexmac_option_known("FEX_MULTIBLOCK") && !fexmac_option_known("DISKCACHE") && !fexmac_option_known(NULL), "other names unknown");
 
   /* After all those failures, a good configuration still works. */
   fexmac_option Good[] = {{"SMCCHECKS", "full"}, {"MaxInst", "0x100"}, {"MULTIBLOCK", "0"}, {"HOSTFEATURES", "disablesve,disablefrintts"},
                           {"HostFeatures", "off"},
-                          {"VECTORTSOSPLIT", "3"}, {"TSOBarrierMerge", "0"}};
+                          {"VECTORTSOSPLIT", "3"}, {"TSOBarrierMerge", "0"}, {"VECTORTSOPREFETCH", "4096"},
+                          {"VectorTSOPrefetch", "0x100"}, {"VECTORTSOLRCPC3", "1"}};
   fexmac_config_init(&Config);
   Config.options = Good;
   Config.option_count = sizeof(Good) / sizeof(Good[0]);

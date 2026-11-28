@@ -38,6 +38,9 @@ namespace fexmac {
 namespace {
   pthread_key_t CurrentThreadKey;
   pthread_once_t CurrentThreadKeyOnce = PTHREAD_ONCE_INIT;
+#ifdef FEXMAC_TESTING
+  std::atomic<bool> TestForceLRCPC3 {false};
+#endif
   void CreateCurrentThreadKey() {
     pthread_key_create(&CurrentThreadKey, nullptr);
   }
@@ -811,6 +814,13 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
 
   {
     auto HostFeatures = FEX::FetchHostFeatures(true);
+#ifdef FEXMAC_TESTING
+    // fexmac_testing_force_lrcpc3: the next context records FEAT_LRCPC3 whatever the host
+    // says, so that code using it can be translated and inspected (never run) here.
+    if (TestForceLRCPC3.exchange(false)) {
+      HostFeatures.SupportsLRCPC3 = true;
+    }
+#endif
     Context->HostFeatures = HostFeatures;
     Context->CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
@@ -1552,6 +1562,10 @@ fexmac_result fexmac_testing_rcpc_features(fexmac_context* context, int* rcpc, i
   *rcpc2 = context->HostFeatures.SupportsTSOImm9;
   *rcpc3 = context->HostFeatures.SupportsLRCPC3;
   return FEXMAC_OK;
+}
+
+void fexmac_testing_force_lrcpc3_next_context(void) {
+  TestForceLRCPC3.store(true);
 }
 
 fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int supported) {

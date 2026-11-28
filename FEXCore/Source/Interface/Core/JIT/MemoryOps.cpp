@@ -830,6 +830,34 @@ bool Arm64JITCore::UseVectorTSOSplit(IR::OpSize AccessSize, IR::OpSize Align, bo
   return true;
 }
 
+// Vector memory-ordering emulation with FEAT_LRCPC3 (VectorTSOLRCPC3, off by default).
+// FEAT_LRCPC3 adds acquire (RCpc) loads and release stores for SIMD&FP registers:
+// LDAPUR/STLUR <Bt|Ht|St|Dt|Qt>, [Xn, #simm9]. They give a vector access the ordering the
+// scalar path gets from LDAPUR/STLUR, with no barrier and as one access of the same width
+// as the LDR/STR they replace (so no weaker single-copy atomicity than today's form: the
+// architecture's atomicity rules for SIMD&FP accesses apply to both; Arm's instruction
+// description of LDAPUR (SIMD&FP), A64 ISA XML 2025-09, makes no separate statement).
+//
+// Only for accesses the IR knows are naturally aligned (Align >= size, e.g. MOVAPS,
+// MOVDQA): an acquire/release access that crosses a 16-byte boundary raises an alignment
+// fault (as measured for the general-register forms on the M4), and the misaligned-access
+// handler (HandleUnalignedAccess) does not decode these SIMD&FP forms. Everything else
+// keeps the barrier form. 32-byte SVE accesses keep the barrier form.
+//
+// NEVER EXECUTED: no host this port has run on (M4, M6) implements FEAT_LRCPC3, and the
+// option has no effect without it (HostFeatures.SupportsLRCPC3, from
+// hw.optional.arm.FEAT_LRCPC3). The encodings are tested without executing them
+// (FEXCoreEmitterEncodingTest; fexmac_hook_test vector-lrcpc3-code).
+bool Arm64JITCore::UseVectorTSOLRCPC3(IR::OpSize AccessSize, IR::OpSize Align) const {
+  if (!CTX->Config.VectorTSOLRCPC3() || !CTX->HostFeatures.SupportsLRCPC3 || !CTX->IsVectorAtomicTSOEnabled()) {
+    return false;
+  }
+  if (AccessSize < IR::OpSize::i8Bit || AccessSize > IR::OpSize::i128Bit) {
+    return false;
+  }
+  return AccessSize == IR::OpSize::i8Bit || (Align != IR::OpSize::iInvalid && Align >= AccessSize);
+}
+
 std::pair<ARMEmitter::Register, int32_t>
 Arm64JITCore::SplitTSOAddress(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
                               uint8_t OffsetScale, uint32_t Span, IR::OpSize AccessSize, ARMEmitter::Register Tmp) {
@@ -850,6 +878,39 @@ Arm64JITCore::SplitTSOAddress(ARMEmitter::Register Base, IR::OrderedNodeWrapper 
     return {Tmp, 0};
   }
   return {ApplyMemOperand(AccessSize, Base, Tmp, Offset, OffsetType, OffsetScale), 0};
+}
+
+// VectorTSOPrefetch (off by default; round 3, task A2). Measured on the M6
+// (Source/Tools/CopyKernelProbe, round1-work/r3-reports/A.md): on the Super and
+// Performance cores any DMB waits for every earlier store whose cache line the core does
+// not yet own, so a stream of vector stores, each behind its DMB ISH, pays one full miss
+// per store once the destination is not in L1 (about 150 cycles per 16 bytes, against 7.5
+// when it is). A prefetch-for-store of the line ahead gets the ownership before the store
+// reaches it. A PRFM is a hint: it is not a memory access in the ordering sense, never
+// faults (whatever the address), and changes no result, so ordering and atomicity are
+// exactly those of the barrier form. "Ahead" is fixed: Distance bytes above the store's
+// address (sequential ascending walks; a descending or scattered pattern only gets a
+// useless prefetch).
+void Arm64JITCore::EmitVectorTSOStorePrefetch(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
+                                              uint8_t OffsetScale, IR::OpSize AccessSize) {
+  const uint32_t Distance = CTX->Config.VectorTSOPrefetch();
+  if (Distance == 0) {
+    return;
+  }
+  uint64_t Const = 0;
+  if (Offset.IsInvalid() || IsInlineConstant(Offset, &Const)) {
+    const int64_t Imm = static_cast<int64_t>(Const) + Distance;
+    if (Imm >= 0 && Imm <= 32760 && Imm % 8 == 0) {
+      prfm(ARMEmitter::Prefetch::PSTL1KEEP, Base, static_cast<uint32_t>(Imm));
+      return;
+    }
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, static_cast<uint64_t>(Imm));
+    add(ARMEmitter::Size::i64Bit, TMP4, Base, TMP4);
+    prfm(ARMEmitter::Prefetch::PSTL1KEEP, TMP4, 0);
+    return;
+  }
+  const auto Addr = ApplyMemOperand(AccessSize, Base, TMP4, Offset, OffsetType, OffsetScale);
+  prfm(ARMEmitter::Prefetch::PSTL1KEEP, Addr, Distance);
 }
 
 void Arm64JITCore::EmitVectorTSOBarrier(ARMEmitter::BarrierScope Scope) {
@@ -1023,6 +1084,18 @@ DEF_OP(LoadMemTSO) {
       }
       // Half-barrier once back-patched.
       nop();
+    }
+  } else if (Op->Class != IR::RegClass::GPR && UseVectorTSOLRCPC3(OpSize, Op->Align)) {
+    // See UseVectorTSOLRCPC3. Never executed.
+    const auto Dst = GetVReg(Node);
+    const auto [Base, Imm] = SplitTSOAddress(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, 8, OpSize, TMP1);
+    switch (OpSize) {
+    case IR::OpSize::i8Bit: ldapur(Dst.B(), Base, Imm); break;
+    case IR::OpSize::i16Bit: ldapur(Dst.H(), Base, Imm); break;
+    case IR::OpSize::i32Bit: ldapur(Dst.S(), Base, Imm); break;
+    case IR::OpSize::i64Bit: ldapur(Dst.D(), Base, Imm); break;
+    case IR::OpSize::i128Bit: ldapur(Dst.Q(), Base, Imm); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
     }
   } else if (UseVectorTSOSplit(OpSize, Op->Align, false)) {
     // See UseVectorTSOSplit. The vector register is written only after the last load.
@@ -2062,6 +2135,18 @@ DEF_OP(StoreMemTSO) {
       default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
       }
     }
+  } else if (Op->Class != IR::RegClass::GPR && UseVectorTSOLRCPC3(OpSize, Op->Align)) {
+    // See UseVectorTSOLRCPC3. Never executed.
+    const auto Src = GetVReg(Op->Value);
+    const auto [Base, Imm] = SplitTSOAddress(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, 8, OpSize, TMP1);
+    switch (OpSize) {
+    case IR::OpSize::i8Bit: stlur(Src.B(), Base, Imm); break;
+    case IR::OpSize::i16Bit: stlur(Src.H(), Base, Imm); break;
+    case IR::OpSize::i32Bit: stlur(Src.S(), Base, Imm); break;
+    case IR::OpSize::i64Bit: stlur(Src.D(), Base, Imm); break;
+    case IR::OpSize::i128Bit: stlur(Src.Q(), Base, Imm); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
+    }
   } else if (UseVectorTSOSplit(OpSize, Op->Align, true)) {
     // See UseVectorTSOSplit.
     const auto Src = GetVReg(Op->Value);
@@ -2120,6 +2205,8 @@ DEF_OP(StoreMemTSO) {
     }
   } else {
     if (CTX->IsVectorAtomicTSOEnabled()) {
+      // See EmitVectorTSOStorePrefetch (VectorTSOPrefetch, off by default).
+      EmitVectorTSOStorePrefetch(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, OpSize);
       // Half-Barrier.
       EmitVectorTSOBarrier(ARMEmitter::BarrierScope::ISH);
     }

@@ -641,6 +641,29 @@
           "replaces the pair."
         ]
       },
+      "VectorTSOPrefetch": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "When vector TSO emulation is enabled: 0 (default) off; otherwise a distance in bytes (a multiple of 8, at",
+          "most 4096). Before each vector store's barrier, emit a prefetch-for-store (PRFM PSTL1KEEP) of the address",
+          "that many bytes beyond the store's own. A prefetch is a hint: it is not a memory access for ordering, never",
+          "faults, and changes no result. On the fast cores of Apple's M-series chips a barrier waits for every earlier",
+          "store whose cache line is not yet owned, so a store stream with one barrier per store runs at the speed of",
+          "one cache miss per store; the prefetch fetches the line ahead of the store. Round 3, task A2."
+        ]
+      },
+      "VectorTSOLRCPC3": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "When vector TSO emulation is enabled and the host implements FEAT_LRCPC3, emit naturally aligned",
+          "vector-register loads and stores of 1 to 16 bytes as LDAPUR/STLUR (SIMD&FP) instead of a plain access and",
+          "a barrier. Has no effect on a host without FEAT_LRCPC3 (no Apple chip so far reports it). Never executed."
+        ]
+      },
       "MemcpySetTSOEnabled": {
         "Type": "bool",
         "Default": "false",

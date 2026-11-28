@@ -565,6 +565,9 @@ def main():
         # key whatever the other switches say (both are marked AffectsCodeGen).
         ("vector TSO split", {"FEX_VECTORTSOSPLIT": "1"}),
         ("TSO barrier merge", {"FEX_TSOBARRIERMERGE": "1"}),
+        # Round 3 (task A2): the store prefetch distance and the FEAT_LRCPC3 forms.
+        ("vector TSO store prefetch", {"FEX_VECTORTSOPREFETCH": "256"}),
+        ("vector TSO LRCPC3 forms", {"FEX_VECTORTSOLRCPC3": "1"}),
         ("max instructions 1", {"FEX_MAXINST": "1"}),
         ("multiblock on", {"FEX_MULTIBLOCK": "1"}),
         # FEXCoreCacheTest states SMCCHECKS none unless told otherwise.

@@ -1960,6 +1960,77 @@ public:
     constexpr uint32_t Op = 0b0001'1001'000 << 21;
     SubAtomicImm(Op, ARMEmitter::SubRegSize::i64Bit, 0b01, rt, rn, static_cast<uint32_t>(Imm) & 0x1'FF);
   }
+
+  // FEAT_LRCPC3. Encodings from Arm's A64 instruction descriptions (ISA XML release
+  // 2025-09: ldapur_fpsimd.xml, stlur_fpsimd.xml, ldiapp.xml, stilp.xml, ldap1_advsimd_sngl.xml;
+  // STL1 is LDAP1 with L = 0, taken from the assembler only), checked against Apple clang
+  // 2100's assembler with -march=armv8.9-a+rcpc3. Tested by encoding only (unittests/macOS/Emitter): no machine
+  // this port has run on implements FEAT_LRCPC3, so none of these has ever executed.
+  //
+  // LDAPUR/STLUR (SIMD&FP): size:2 | 011101 | opc:2 | 0 | imm9 | 10 | Rn | Rt; B/H/S/D are
+  // size 00/01/10/11 with opc 01 (load) or 00 (store); Q is size 00 with opc 11 or 10.
+  void ldapur(ARMEmitter::BRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b00, 0b01, rt.Idx(), rn, Imm);
+  }
+  void ldapur(ARMEmitter::HRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b01, 0b01, rt.Idx(), rn, Imm);
+  }
+  void ldapur(ARMEmitter::SRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b10, 0b01, rt.Idx(), rn, Imm);
+  }
+  void ldapur(ARMEmitter::DRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b11, 0b01, rt.Idx(), rn, Imm);
+  }
+  void ldapur(ARMEmitter::QRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b00, 0b11, rt.Idx(), rn, Imm);
+  }
+  void stlur(ARMEmitter::BRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b00, 0b00, rt.Idx(), rn, Imm);
+  }
+  void stlur(ARMEmitter::HRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b01, 0b00, rt.Idx(), rn, Imm);
+  }
+  void stlur(ARMEmitter::SRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b10, 0b00, rt.Idx(), rn, Imm);
+  }
+  void stlur(ARMEmitter::DRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b11, 0b00, rt.Idx(), rn, Imm);
+  }
+  void stlur(ARMEmitter::QRegister rt, ARMEmitter::Register rn, int32_t Imm) {
+    LRCPC3SIMDUnscaled(0b00, 0b10, rt.Idx(), rn, Imm);
+  }
+  // LDIAPP/STILP: 1 | size[0] | 0110010 | L | 0 | Rt2 | 000 | opc2[0] | 10 | Rn | Rt. The
+  // offset forms (opc2[0] = 1) have no immediate; LDIAPP's other form post-increments by
+  // the pair's size, STILP's pre-decrements by it. LDIAPP: the access to Rt is
+  // Ordered-before the access to Rt2, both with acquire (RCpc) semantics; STILP is
+  // release. Rt == Rt2 (LDIAPP) and writeback with Rn == Rt or Rt2 are CONSTRAINED
+  // UNPREDICTABLE: refused here.
+  void ldiapp(ARMEmitter::XRegister rt, ARMEmitter::XRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(1, 1, 1, rt, rt2, rn);
+  }
+  void ldiapp(ARMEmitter::WRegister rt, ARMEmitter::WRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(0, 1, 1, rt, rt2, rn);
+  }
+  void ldiapp_post(ARMEmitter::XRegister rt, ARMEmitter::XRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(1, 1, 0, rt, rt2, rn);
+  }
+  void stilp(ARMEmitter::XRegister rt, ARMEmitter::XRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(1, 0, 1, rt, rt2, rn);
+  }
+  void stilp(ARMEmitter::WRegister rt, ARMEmitter::WRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(0, 0, 1, rt, rt2, rn);
+  }
+  void stilp_pre(ARMEmitter::XRegister rt, ARMEmitter::XRegister rt2, ARMEmitter::Register rn) {
+    LRCPC3Pair(1, 0, 0, rt, rt2, rn);
+  }
+  // LDAP1/STL1 (SIMD&FP single structure, 64-bit lane): 0 | Q | 0011010 | L | 000001 | 100001 |
+  // Rn | Rt, with Q the lane index.
+  void ldap1(ARMEmitter::VRegister rt, uint32_t Index, ARMEmitter::Register rn) {
+    LRCPC3Lane(1, rt, Index, rn);
+  }
+  void stl1(ARMEmitter::VRegister rt, uint32_t Index, ARMEmitter::Register rn) {
+    LRCPC3Lane(0, rt, Index, rn);
+  }
   // Load register literal
   void ldr(ARMEmitter::WRegister rt, int32_t Imm) {
     LOGMAN_THROW_A_FMT(Imm >= -1048576 && Imm <= 1048575 && ((Imm & 0b11) == 0), "Unscaled offset too large");
@@ -4320,6 +4391,37 @@ private:
     Instr |= Encode_rn(rn);
     Instr |= Encode_rt(rt);
 
+    dc32(Instr);
+  }
+  // FEAT_LRCPC3 helpers (see ldapur/stlur (SIMD&FP), ldiapp/stilp, ldap1/stl1).
+  void LRCPC3SIMDUnscaled(uint32_t size, uint32_t opc, uint32_t rt, ARMEmitter::Register rn, int32_t Imm) {
+    LOGMAN_THROW_A_FMT(Imm >= -256 && Imm <= 255, "Unscaled offset too large");
+    uint32_t Instr = 0b0001'1101 << 24;
+    Instr |= size << 30;
+    Instr |= opc << 22;
+    Instr |= (static_cast<uint32_t>(Imm) & 0x1'FF) << 12;
+    Instr |= 0b10 << 10;
+    Instr |= Encode_rn(rn);
+    Instr |= rt;
+    dc32(Instr);
+  }
+  void LRCPC3Pair(uint32_t Is64, uint32_t L, uint32_t NoWriteback, ARMEmitter::Register rt, ARMEmitter::Register rt2, ARMEmitter::Register rn) {
+    LOGMAN_THROW_A_FMT(!(L && rt.Idx() == rt2.Idx()), "LDIAPP with Rt == Rt2 is CONSTRAINED UNPREDICTABLE");
+    LOGMAN_THROW_A_FMT(NoWriteback || rn.Idx() == 31 || (rn.Idx() != rt.Idx() && rn.Idx() != rt2.Idx()),
+                       "Writeback with Rn == Rt or Rt2 is CONSTRAINED UNPREDICTABLE");
+    uint32_t Instr = (1U << 31) | (Is64 << 30) | (0b0110010 << 23) | (L << 22);
+    Instr |= rt2.Idx() << 16;
+    Instr |= NoWriteback << 12;
+    Instr |= 0b10 << 10;
+    Instr |= Encode_rn(rn);
+    Instr |= Encode_rt(rt);
+    dc32(Instr);
+  }
+  void LRCPC3Lane(uint32_t L, ARMEmitter::VRegister rt, uint32_t Index, ARMEmitter::Register rn) {
+    LOGMAN_THROW_A_FMT(Index < 2, "Lane index out of range");
+    uint32_t Instr = (Index << 30) | (0b0011010 << 23) | (L << 22) | (0b000001 << 16) | (0b100001 << 10);
+    Instr |= Encode_rn(rn);
+    Instr |= Encode_rt(rt);
     dc32(Instr);
   }
   // Load register literal
