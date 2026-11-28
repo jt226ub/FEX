@@ -31,7 +31,7 @@ namespace {
     HostFeatures,
     OnlyOne, // "1": IS64BIT_MODE, which may only confirm 64-bit mode
     Mask5,   // 0 to 31 (a five-bit mask)
-    PrefetchDistance, // 0, or a multiple of 8 from 8 to 4096
+    PrefetchDistance, // 0, 1, or a multiple of 8 from 8 to 4096
   };
 
   struct OptionInfo {
@@ -70,8 +70,9 @@ namespace {
     // effective only on a host that implements FEAT_LRCPC3, which no Apple chip so far
     // does, so on every machine tested it changes nothing. Its code has never executed.
     OPTION(VECTORTSOLRCPC3, VectorTSOLRCPC3, Bool),
-    // A prefetch-for-store this many bytes ahead of each ordered vector store (round 3,
-    // A2; 0, the default, is off). A hint only: ordering and results are unchanged.
+    // A prefetch-for-store before each ordered vector store (round 3, A2): 0 off (the
+    // default), 1 the store's own address, 8 to 4096 (multiples of 8) that many bytes
+    // ahead. A hint only: ordering and results are unchanged.
     OPTION(VECTORTSOPREFETCH, VectorTSOPrefetch, PrefetchDistance),
     // No ordering emulation while the context has one guest thread and no memory is
     // declared shared (fexmac_context_mark_memory_shared); switched on for good, with
@@ -167,7 +168,7 @@ namespace {
     }
     case Rule::PrefetchDistance: {
       const auto Number = ParseUnsigned(Value);
-      if (!Number || *Number > 4096 || *Number % 8) {
+      if (!Number || *Number > 4096 || (*Number % 8 && *Number != 1)) {
         return std::nullopt;
       }
       return fextl::fmt::format("{}", *Number);

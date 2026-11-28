@@ -880,23 +880,33 @@ Arm64JITCore::SplitTSOAddress(ARMEmitter::Register Base, IR::OrderedNodeWrapper 
   return {ApplyMemOperand(AccessSize, Base, Tmp, Offset, OffsetType, OffsetScale), 0};
 }
 
-// VectorTSOPrefetch (off by default; round 3, task A2). Measured on the M6
-// (Source/Tools/CopyKernelProbe, round1-work/r3-reports/A.md): on the Super and
-// Performance cores any DMB waits for every earlier store whose cache line the core does
-// not yet own, so a stream of vector stores, each behind its DMB ISH, pays one full miss
-// per store once the destination is not in L1 (about 150 cycles per 16 bytes, against 7.5
-// when it is). A prefetch-for-store of the line ahead gets the ownership before the store
-// reaches it. A PRFM is a hint: it is not a memory access in the ordering sense, never
-// faults (whatever the address), and changes no result, so ordering and atomicity are
-// exactly those of the barrier form. "Ahead" is fixed: Distance bytes above the store's
-// address (sequential ascending walks; a descending or scattered pattern only gets a
-// useless prefetch).
+// VectorTSOPrefetch (off by default; round 3, task A2). What was measured on the M6
+// (Source/Tools/StorePatternProbe and CopyKernelProbe, round1-work/r3-reports/A.md): on the
+// Super and Performance cores, a stream of ordered vector stores (DMB ISH; STR Q) that
+// writes every byte of consecutive 128-byte lines from a loop advancing less than a line
+// per iteration (the JIT's copy loops advance 32 or 64 bytes) costs 40 to 50 ns per store
+// once the data is not in L1, against about 1.3 ns otherwise. Partial lines, loops that
+// advance a whole line or more, and random lines do not stall. Any load or prefetch of the
+// line before the stores avoids it, including a prefetch of the store's own address. Why
+// is not established (one guess: a full-line write-streaming mode in which each barrier
+// waits for the streamed writes). The efficiency cores do not show it.
+//
+// Value 1 (the recommended form): a PRFM PSTL1KEEP of the store's own address. It touches
+// only the line the store itself is about to take, so it cannot take another thread's line
+// the way a prefetch D bytes ahead can (a slot of another thread's data D bytes away). A
+// multiple of 8 from 8 to 4096: the address that many bytes beyond the store's (kept for
+// measurement; it slows per-thread data laid out at multiples of D). A PRFM is a hint: not
+// a memory access in the ordering sense, it never faults (whatever the address), and it
+// changes no result, so ordering, atomicity and fault behaviour are those of the barrier
+// form.
 void Arm64JITCore::EmitVectorTSOStorePrefetch(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
                                               uint8_t OffsetScale, IR::OpSize AccessSize) {
-  const uint32_t Distance = CTX->Config.VectorTSOPrefetch();
-  if (Distance == 0) {
+  const uint32_t Option = CTX->Config.VectorTSOPrefetch();
+  if (Option == 0) {
     return;
   }
+  // 1: the store's own address.
+  const uint32_t Distance = Option == 1 ? 0 : Option;
   uint64_t Const = 0;
   if (Offset.IsInvalid() || IsInlineConstant(Offset, &Const)) {
     const int64_t Imm = static_cast<int64_t>(Const) + Distance;

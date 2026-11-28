@@ -121,7 +121,12 @@ struct HostFeatures {
   uint32_t SupportsAVXInst             : 1 {}; // [35]
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};  // [36]
-  uint32_t pad           : 27 {}; // [63:37]
+  // FEAT_LRCPC3 (vector and pair acquire/release forms). macOS port: used only by the option
+  // VectorTSOLRCPC3 (off by default), which emits FEAT_LRCPC3 instructions, so it is in the
+  // hashed first eight bytes: a code cache made on a host with it is never used on one
+  // without (where that code would raise SIGILL). A host without it hashes as before.
+  uint32_t SupportsLRCPC3 : 1 {}; // [37]
+  uint32_t pad            : 26 {}; // [63:38]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};
@@ -132,10 +137,6 @@ struct HostFeatures {
 
   // The Linux PID of this process. Useful for punching through perf-top information.
   uint32_t ProcessPID {};
-  // FEAT_LRCPC3 (vector and pair acquire/release forms). Detected and recorded only: no
-  // code path reads it (see Addressing.cpp), and it lies outside the hashed first eight
-  // bytes, so neither code generation nor the code-cache bucket depends on it.
-  uint32_t SupportsLRCPC3 : 1 {};
-  uint32_t pad2 : 31 {};
+
 };
 } // namespace FEXCore

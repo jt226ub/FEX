@@ -769,6 +769,7 @@ static void TestErrors(void) {
     {"VECTORTSOSPLIT", "03", "mask with a leading zero"},
     {"TSOBARRIERMERGE", "yes", "boolean spelt yes"},
     {"VECTORTSOPREFETCH", "7", "prefetch distance not a multiple of 8"},
+    {"VECTORTSOPREFETCH", "2", "prefetch value neither 1 nor a multiple of 8"},
     {"VECTORTSOPREFETCH", "4104", "prefetch distance above 4096"},
     {"VECTORTSOPREFETCH", "-8", "negative prefetch distance"},
     {"VECTORTSOLRCPC3", "2", "boolean that is not 0 or 1"},
@@ -796,7 +797,7 @@ static void TestErrors(void) {
   /* After all those failures, a good configuration still works. */
   fexmac_option Good[] = {{"SMCCHECKS", "full"}, {"MaxInst", "0x100"}, {"MULTIBLOCK", "0"}, {"HOSTFEATURES", "disablesve,disablefrintts"},
                           {"HostFeatures", "off"},
-                          {"VECTORTSOSPLIT", "3"}, {"TSOBarrierMerge", "0"}, {"VECTORTSOPREFETCH", "4096"},
+                          {"VECTORTSOSPLIT", "3"}, {"TSOBarrierMerge", "0"}, {"VECTORTSOPREFETCH", "4096"}, {"VECTORTSOPREFETCH", "1"},
                           {"VectorTSOPrefetch", "0x100"}, {"VECTORTSOLRCPC3", "1"}};
   fexmac_config_init(&Config);
   Config.options = Good;

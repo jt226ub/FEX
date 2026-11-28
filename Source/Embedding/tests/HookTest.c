@@ -842,7 +842,8 @@ static void TestMisalignedBlocksSignals(void) {
 #define MAP_FAILED_TEXT(MiB) "Couldn't make a " MiB " MiB code buffer: couldn't allocate the executable (MAP_JIT) memory (errno 12)"
 /* The RCPC levels the host features record must be what the kernel reports
  * (hw.optional.arm.FEAT_LRCPC*; a name the kernel does not know counts as absent). LRCPC3
- * is detection only (no code uses it); this is where its value is shown. */
+ * is used only by the option VECTORTSOLRCPC3 (off by default; vector-lrcpc3-code below);
+ * this is where its detected value is shown. */
 static int SysctlFlag(const char* Name, int* Present) {
   int32_t Value = 0;
   size_t Size = sizeof(Value);

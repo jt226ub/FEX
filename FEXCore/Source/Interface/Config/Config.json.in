@@ -646,12 +646,13 @@
         "Default": "0",
         "AffectsCodeGen": "true",
         "Desc": [
-          "When vector TSO emulation is enabled: 0 (default) off; otherwise a distance in bytes (a multiple of 8, at",
-          "most 4096). Before each vector store's barrier, emit a prefetch-for-store (PRFM PSTL1KEEP) of the address",
-          "that many bytes beyond the store's own. A prefetch is a hint: it is not a memory access for ordering, never",
-          "faults, and changes no result. On the fast cores of Apple's M-series chips a barrier waits for every earlier",
-          "store whose cache line is not yet owned, so a store stream with one barrier per store runs at the speed of",
-          "one cache miss per store; the prefetch fetches the line ahead of the store. Round 3, task A2."
+          "When vector TSO emulation is enabled: 0 (default) off; 1, before each vector store's barrier, a",
+          "prefetch-for-store (PRFM PSTL1KEEP) of the store's own address; a multiple of 8 from 8 to 4096, of the",
+          "address that many bytes beyond it (for measurement only: it can take another thread's cache line).",
+          "A prefetch is a hint: it is not a memory access for ordering, never faults, and changes no result.",
+          "On the fast cores of the M6, ordered vector stores that fill consecutive cache lines from a loop",
+          "advancing less than a line per iteration stall at every barrier once the data is not in L1; touching",
+          "the line first avoids it. The cause is not established. Round 3, task A2."
         ]
       },
       "VectorTSOLRCPC3": {

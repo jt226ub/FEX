@@ -15,6 +15,7 @@
 // --break N flips bit N of every expected word: the run must then fail (shows the
 // comparison can fail). Exit status 0 if every word matches.
 #include <CodeEmitter/Emitter.h>
+#include <FEXCore/Core/HostFeatures.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -101,5 +102,20 @@ int main(int argc, char** argv) {
     }
   }
   printf("%zu encodings, %d wrong%s\n", Cases.size(), Failures, Break >= 0 ? " (--break: expected to fail)" : "");
+
+  // The code cache's machine bucket (HostFeatures::HashForCaching) must tell a host with
+  // FEAT_LRCPC3 from one without, since VECTORTSOLRCPC3 emits FEAT_LRCPC3 code; and a host
+  // without it must hash as before the field moved into the hashed word.
+  {
+    FEXCore::HostFeatures Without {}, With {};
+    Without.SupportsRCPC = With.SupportsRCPC = 1;
+    With.SupportsLRCPC3 = 1;
+    const uint64_t HW = Without.HashForCaching().HostFeaturesHash, HL = With.HashForCaching().HostFeaturesHash;
+    const bool Differs = HW != HL;
+    const bool Unchanged = HW == (1ULL << 9); // only SupportsRCPC ([9]) set
+    printf("%s cache hash with and without FEAT_LRCPC3: 0x%016llx, 0x%016llx\n", Differs && Unchanged ? "ok  " : "FAIL",
+           (unsigned long long)HW, (unsigned long long)HL);
+    Failures += Differs && Unchanged ? 0 : 1;
+  }
   return Failures ? 1 : 0;
 }
