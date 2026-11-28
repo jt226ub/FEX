@@ -11,6 +11,8 @@ off. Standalone, macOS only, not linked against FEX. Round 2, task E1.
 clang -O2 -mcpu=apple-m1 -o OrderingCostProbe Source/Tools/OrderingCostProbe/Main.c
 ./OrderingCostProbe --qos both            # performance cores, then efficiency cores
 ./OrderingCostProbe --cpumap              # which CPU numbers belong to which core type
+./OrderingCostProbe --cpumap --qos utility --spinners 2 --spinner-qos interactive
+./OrderingCostProbe --cpumap --qos background --join   # creator blocked in pthread_join
 ./OrderingCostProbe --list                # the kernels
 ```
 
@@ -35,5 +37,15 @@ with `--cpumap` and with `sysctl hw.perflevel0 hw.perflevel1`. A background thre
 the performance cores whenever the thread that started it waited in `pthread_join`
 (priority is lent to the joined thread); the tool therefore waits by polling. Running the
 whole process with `taskpolicy -b` also keeps it on the efficiency cores.
+
+`--cpumap` (extended in round 3 for the M6's three core types) prints, per QoS class and
+CPU number, the calibration clock and the latency of a random pointer chase over 48K and
+112K: only a core with a 128K L1 data cache (the M6's Super cores) keeps the 112K chase at
+L1 latency, which tells Super from Performance cores when their clocks are equal (under
+load both run at about 4.5 GHz). `--spinners N --spinner-qos CLASS` starts N busy threads
+first; `--join` makes the creating thread block in `pthread_join` instead of polling. It
+also reports what `thread_policy_set(THREAD_AFFINITY_POLICY)` returns (46,
+KERN_NOT_SUPPORTED, on the M6). The M6 map and how to reach each type:
+`round1-work/r3-reports/M6-core-map.md` (umbrella round 3 report, task A).
 
 Timings depend on the machine's load; the tool prints the load average at start and end.

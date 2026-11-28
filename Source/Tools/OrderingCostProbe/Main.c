@@ -925,8 +925,26 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  // --spinners also applies here: with --qos utility --spinners 2 --spinner-qos interactive
+  // the kernels run on the M6's Performance cores (the spinners take the Super cores).
+  pthread_t Spin[64];
+  const int NSpin = MapSpinners > 64 ? 64 : MapSpinners;
+  for (int k = 0; k < NSpin; ++k) {
+    pthread_attr_t A;
+    pthread_attr_init(&A);
+    pthread_attr_set_qos_class_np(&A, QosByName(MapSpinQos), 0);
+    pthread_create(&Spin[k], &A, Spinner, NULL);
+    pthread_attr_destroy(&A);
+  }
+  if (NSpin) {
+    printf("%d spinner thread(s) at %s QoS\n", NSpin, MapSpinQos);
+  }
   for (int r = 0; r < NRuns; ++r) {
     RunOn(RunAll, &Runs[r]);
+  }
+  SpinStop = 1;
+  for (int k = 0; k < NSpin; ++k) {
+    pthread_join(Spin[k], NULL);
   }
   PrintLoad("at end");
   return 0;
