@@ -841,6 +841,13 @@ bool DiskCache::MayUseCache(uint64_t GuestRIP, uint64_t GuestSize, std::span<con
   if (CTX->ForceTSOIntersects(GuestRIP, GuestRIP + GuestSize) || CTX->HasCustomIRHandlerAt(GuestRIP)) {
     return false;
   }
+  // A translation made while no host-call point lay in its guest code runs on through an
+  // address that is now one (or is the point itself): not usable. One made with a point
+  // in its range cannot exist (the frontend stops before it), and one that ends at or
+  // branches to a point does not depend on whether it is still registered.
+  if (CTX->SyscallHandler->HostCallInRange(GuestRIP, GuestRIP + std::max<uint64_t>(GuestSize, 1))) {
+    return false;
+  }
   for (uint64_t Entry : EntryPoints) {
     if (CTX->HasCustomIRHandlerAt(Entry)) {
       return false;

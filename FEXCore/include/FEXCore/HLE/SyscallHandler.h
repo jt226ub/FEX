@@ -46,5 +46,25 @@ public:
   }
 
   virtual void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {}
+
+  // Host-call points (the macOS embedding library). A host-call point is a guest address
+  // whose translation is a call to a host function followed by a return to the guest,
+  // whatever bytes (if any) are mapped there. HostCallAt returns the non-zero value the
+  // translation passes to that function (see HostCallThunkName), or 0 for an ordinary
+  // address. The frontend ends a block before a host-call point, never follows a branch
+  // into one, and the code cache refuses a translation whose guest code spans one
+  // (HostCallInRange: any point in [Begin, End)). Both are called with the core's code
+  // invalidation lock held (shared), and the answers only change with it held exclusively.
+  virtual uint64_t HostCallAt(uint64_t Address) {
+    return 0;
+  }
+  virtual bool HostCallInRange(uint64_t Begin, uint64_t End) {
+    return false;
+  }
 };
+
+// The thunk name (IR Thunk op) under which a host-call point's translation calls the
+// frontend's host-call entry: the ThunkHandler of a frontend with host-call points
+// resolves exactly this name. Its argument is HostCallAt's value.
+inline constexpr uint8_t HostCallThunkName[32] = {'f', 'e', 'x', 'm', 'a', 'c', ' ', 'h', 'o', 's', 't', ' ', 'c', 'a', 'l', 'l'};
 } // namespace FEXCore::HLE

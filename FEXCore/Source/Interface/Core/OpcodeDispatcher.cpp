@@ -62,6 +62,12 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
 }
 
 void OpDispatchBuilder::ThunkOp(OpcodeArgs) {
+#ifdef __APPLE__
+  // 0F 3F is FEX's private thunk opcode; on x86 it is undefined (#UD). The macOS
+  // embedding library has no guest-side thunks: its thunk handler resolves only the name
+  // host-call points use (HostCallBlock), and guest bytes must never reach it.
+  UnimplementedOp(Op);
+#else
   const auto GPRSize = GetGPROpSize();
   uint8_t* sha256 = (uint8_t*)(Op->PC + 2);
 
@@ -78,7 +84,36 @@ void OpDispatchBuilder::ThunkOp(OpcodeArgs) {
   // Store the new RIP
   ExitFunction(NewRIP, BranchHint::Return);
   BlockSetRIP = true;
+#endif
 }
+
+#ifdef __APPLE__
+// A host-call point: the frontend's host-call entry is called with every guest register in
+// the frame (the Thunk op spills them and fills them again afterwards), then the guest
+// returns as `ret` does, through the call/return stack. The entry may also leave the
+// dispatcher instead of returning (fexmac's stop and "continue from the state" actions).
+// The guest opcode marker makes a stop at this block's entry report rip = the point.
+void OpDispatchBuilder::HostCallBlock(uint64_t RIP, uint64_t Token) {
+  fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks> Blocks(1);
+  Blocks[0].Entry = RIP;
+  Blocks[0].IsEntryPoint = true;
+  BeginFunction(RIP, &Blocks, 1, CTX->Config.Is64BitMode, false);
+  SetNewBlockIfChanged(RIP);
+  StartNewBlock();
+  _GuestOpcode(0);
+  SHA256Sum Name;
+  memcpy(Name.data, FEXCore::HLE::HostCallThunkName, sizeof(Name.data));
+  Thunk(Constant(Token), Name);
+
+  const auto GPRSize = GetGPROpSize();
+  Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+  Ref NewRIP = Pop(GPRSize, SP);
+  StoreGPRRegister(X86State::REG_RSP, SP);
+  ExitFunction(NewRIP, BranchHint::Return);
+  BlockSetRIP = true;
+  Finalize();
+}
+#endif
 
 void OpDispatchBuilder::LEAOp(OpcodeArgs) {
   // LEA specifically ignores segment prefixes

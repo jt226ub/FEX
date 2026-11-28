@@ -1,0 +1,1973 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Host-call points, guest calls and nesting (fexmac.h, "Host calls and guest calls"),
+ * tested with small hand-assembled x86-64 guest programs. Built twice: fexmac_hostcall_test
+ * links the standalone archive like an outside program; with HOSTCALL_HOOKS it also links
+ * the test-only build for the subtests that read the call/return stack.
+ */
+#include "TestSupport.h"
+
+#include <inttypes.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef HOSTCALL_HOOKS
+#include "fexmac_testing.h"
+#endif
+
+/* Throws a C++ exception (HostCallThrow.cpp). */
+void HostCallTestThrow(void);
+
+enum { R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
+
+/* ---- A small x86-64 assembler ---- */
+
+struct Asm {
+  uint8_t* Base;
+  size_t At;
+};
+
+static uint64_t Here(const struct Asm* A) {
+  return (uint64_t)(uintptr_t)(A->Base + A->At);
+}
+static void B(struct Asm* A, uint8_t Byte) {
+  A->Base[A->At++] = Byte;
+}
+static void Bytes(struct Asm* A, const char* Hex) {
+  /* "48 89 c3" */
+  while (*Hex) {
+    while (*Hex == ' ') {
+      ++Hex;
+    }
+    if (!*Hex) {
+      break;
+    }
+    B(A, (uint8_t)strtoul(Hex, (char**)&Hex, 16));
+  }
+}
+static void D32(struct Asm* A, uint32_t V) {
+  memcpy(A->Base + A->At, &V, 4);
+  A->At += 4;
+}
+static void D64(struct Asm* A, uint64_t V) {
+  memcpy(A->Base + A->At, &V, 8);
+  A->At += 8;
+}
+/* mov r64, imm64 */
+static void MovImm(struct Asm* A, int Reg, uint64_t Value) {
+  B(A, (uint8_t)(0x48 | (Reg >= 8 ? 1 : 0)));
+  B(A, (uint8_t)(0xB8 + (Reg & 7)));
+  D64(A, Value);
+}
+/* mov dst, src (64-bit registers) */
+static void MovReg(struct Asm* A, int Dst, int Src) {
+  B(A, (uint8_t)(0x48 | (Src >= 8 ? 4 : 0) | (Dst >= 8 ? 1 : 0)));
+  B(A, 0x89);
+  B(A, (uint8_t)(0xC0 | ((Src & 7) << 3) | (Dst & 7)));
+}
+/* movq xmmN, r64 */
+static void MovqToXmm(struct Asm* A, int Xmm, int Reg) {
+  B(A, 0x66);
+  B(A, (uint8_t)(0x48 | (Xmm >= 8 ? 4 : 0) | (Reg >= 8 ? 1 : 0)));
+  B(A, 0x0F);
+  B(A, 0x6E);
+  B(A, (uint8_t)(0xC0 | ((Xmm & 7) << 3) | (Reg & 7)));
+}
+/* movq r64, xmmN */
+static void MovqFromXmm(struct Asm* A, int Reg, int Xmm) {
+  B(A, 0x66);
+  B(A, (uint8_t)(0x48 | (Xmm >= 8 ? 4 : 0) | (Reg >= 8 ? 1 : 0)));
+  B(A, 0x0F);
+  B(A, 0x7E);
+  B(A, (uint8_t)(0xC0 | ((Xmm & 7) << 3) | (Reg & 7)));
+}
+static void Push(struct Asm* A, int Reg) {
+  if (Reg >= 8) {
+    B(A, 0x41);
+  }
+  B(A, (uint8_t)(0x50 + (Reg & 7)));
+}
+static void Pop(struct Asm* A, int Reg) {
+  if (Reg >= 8) {
+    B(A, 0x41);
+  }
+  B(A, (uint8_t)(0x58 + (Reg & 7)));
+}
+/* call/jmp rel32 to an absolute target */
+static void CallTo(struct Asm* A, uint64_t Target) {
+  B(A, 0xE8);
+  D32(A, (uint32_t)(Target - (Here(A) + 4)));
+}
+static void JmpTo(struct Asm* A, uint64_t Target) {
+  B(A, 0xE9);
+  D32(A, (uint32_t)(Target - (Here(A) + 4)));
+}
+/* call/jmp r64 */
+static void CallReg(struct Asm* A, int Reg) {
+  if (Reg >= 8) {
+    B(A, 0x41);
+  }
+  B(A, 0xFF);
+  B(A, (uint8_t)(0xD0 | (Reg & 7)));
+}
+static void JmpReg(struct Asm* A, int Reg) {
+  if (Reg >= 8) {
+    B(A, 0x41);
+  }
+  B(A, 0xFF);
+  B(A, (uint8_t)(0xE0 | (Reg & 7)));
+}
+/* call [rip + disp32] at an absolute slot address */
+static void CallSlot(struct Asm* A, uint64_t Slot) {
+  B(A, 0xFF);
+  B(A, 0x15);
+  D32(A, (uint32_t)(Slot - (Here(A) + 4)));
+}
+static void Ret(struct Asm* A) {
+  B(A, 0xC3);
+}
+static void Hlt(struct Asm* A) {
+  B(A, 0xF4);
+}
+static void Syscall(struct Asm* A) {
+  B(A, 0x0F);
+  B(A, 0x05);
+}
+/* add dst, src */
+static void AddReg(struct Asm* A, int Dst, int Src) {
+  B(A, (uint8_t)(0x48 | (Src >= 8 ? 4 : 0) | (Dst >= 8 ? 1 : 0)));
+  B(A, 0x01);
+  B(A, (uint8_t)(0xC0 | ((Src & 7) << 3) | (Dst & 7)));
+}
+/* sub rsp, imm8 / add rsp, imm8 */
+static void SubRsp(struct Asm* A, uint8_t V) {
+  Bytes(A, "48 83 ec");
+  B(A, V);
+}
+static void AddRsp(struct Asm* A, uint8_t V) {
+  Bytes(A, "48 83 c4");
+  B(A, V);
+}
+/* dec rcx; jnz back to Target (rel32) */
+static void LoopRcx(struct Asm* A, uint64_t Target) {
+  Bytes(A, "48 ff c9 0f 85");
+  D32(A, (uint32_t)(Target - (Here(A) + 4)));
+}
+
+/* ---- Memory for a test ---- */
+
+struct Mem {
+  uint8_t* Code;  /* 64K executable */
+  uint8_t* Data;  /* 64K data */
+  uint8_t* Stack; /* 256K */
+  uint64_t StackTop;
+  uint8_t* Hole;  /* 64K reserved, inaccessible: host-call points nobody maps */
+};
+
+static struct Mem MapMem(void) {
+  struct Mem M;
+  M.Code = MapGuestMemory(0x10000);
+  M.Data = MapGuestMemory(0x10000);
+  M.Stack = MapGuestMemory(0x40000);
+  M.StackTop = (uint64_t)(uintptr_t)M.Stack + 0x40000 - 0x100;
+  M.Hole = mmap(NULL, 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  memset(M.Code, 0xCC, 0x10000); /* int3 everywhere not written */
+  return M;
+}
+
+/* The test writes its programs with host stores, so code is registered writable too
+ * (self-modifying-code detection then write-protects what is translated). A destroyed
+ * context may leave pages write-protected (round 3 defect A4, fixed on another branch):
+ * the test makes its memory writable again before writing a new program. */
+static void Writable(const struct Mem* M) {
+  mprotect(M->Code, 0x10000, PROT_READ | PROT_WRITE);
+  mprotect(M->Data, 0x10000, PROT_READ | PROT_WRITE);
+  mprotect(M->Stack, 0x40000, PROT_READ | PROT_WRITE);
+}
+
+static void RegisterMem(fexmac_context* Context, const struct Mem* M) {
+  CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)M->Code, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK,
+              "map code");
+  CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)M->Data, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "map data");
+  CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)M->Stack, 0x40000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "map stack");
+}
+
+static fexmac_stop RunFrom(fexmac_thread* Thread, uint64_t Rip, uint64_t Rsp) {
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = Rip;
+  S.gpr[RSP] = Rsp;
+  SetState(Thread, &S);
+  return Run(Thread);
+}
+
+static const char* StopName(fexmac_stop_reason R) {
+  switch (R) {
+  case FEXMAC_STOP_NONE: return "none";
+  case FEXMAC_STOP_SYSCALL: return "syscall";
+  case FEXMAC_STOP_HALT: return "halt";
+  case FEXMAC_STOP_GUEST_FAULT: return "guest fault";
+  case FEXMAC_STOP_UNSUPPORTED_INSTRUCTION: return "unsupported";
+  case FEXMAC_STOP_REQUESTED: return "requested";
+  case FEXMAC_STOP_HOST_CALL: return "host call";
+  case FEXMAC_STOP_RETURNED: return "returned";
+  case FEXMAC_STOP_GUEST_UNWOUND: return "guest unwound";
+  case FEXMAC_STOP_HOST_UNWOUND: return "host unwound";
+  }
+  return "?";
+}
+
+/* ---- The ABI at a host-call point ---- */
+
+struct AbiRecord {
+  int Calls;
+  int Problems;
+  uint64_t ReturnAddress;
+  uint64_t Point;
+  uint64_t Rsp;
+  uint64_t Args[6];
+  uint64_t Rax;
+  uint64_t Xmm[8][2];
+  uint64_t Stack7, Stack8;
+  uint32_t Index;
+  uint32_t StructSize;
+  uint64_t StateRip, StateRsp, StateRbx;
+  fexmac_result StateResult;
+};
+
+static fexmac_host_call_action AbiHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct AbiRecord* R = UserData;
+  ++R->Calls;
+  R->StructSize = Call->struct_size;
+  R->Point = Call->address;
+  R->Rsp = Call->rsp;
+  memcpy(&R->ReturnAddress, (void*)(uintptr_t)Call->rsp, 8);
+  memcpy(&R->Stack7, (void*)(uintptr_t)(Call->rsp + 8), 8);
+  memcpy(&R->Stack8, (void*)(uintptr_t)(Call->rsp + 16), 8);
+  memcpy(R->Args, Call->args, sizeof(R->Args));
+  R->Rax = Call->rax;
+  memcpy(R->Xmm, Call->xmm, sizeof(R->Xmm));
+  R->Index = Call->index;
+  fexmac_x86_state S;
+  fexmac_x86_state_init(&S);
+  R->StateResult = fexmac_thread_get_state(Thread, &S);
+  R->StateRip = S.rip;
+  R->StateRsp = S.gpr[RSP];
+  R->StateRbx = S.gpr[RBX];
+  Call->rax = 0x1111222233334444ull + Call->args[0];
+  Call->rdx = 0x5555666677778888ull;
+  Call->xmm[0][0] = 0xAAAA;
+  Call->xmm[0][1] = 0xBBBB;
+  Call->xmm[1][0] = 0xCCCC;
+  Call->xmm[1][1] = 0xDDDD;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+enum Transfer { ViaCall, ViaJump, ViaSlot, ViaCallReg, ViaJumpReg, ViaFallThrough, ViaReturn, TransferCount };
+static const char* TransferNames[] = {"call rel32", "jmp rel32 (tail call)", "call [rip+slot]", "call r11", "jmp r11", "running on into it", "ret to it"};
+
+enum Placement { InHole, InCodeBytes, InData, PlacementCount };
+static const char* PlacementNames[] = {"unmapped", "executable memory holding int3", "non-executable data"};
+
+/* Sets every argument register, al, xmm0-7 and two stack arguments, reaches the point by
+ * the given transfer, then moves the results to callee-saved registers and halts. */
+static uint64_t WriteAbiProgram(struct Asm* A, uint64_t Point, enum Transfer T, uint64_t Slot, uint64_t* AfterCall, uint64_t* FallStart) {
+  const uint64_t Start = Here(A);
+  MovImm(A, RBX, 0xB0B0B0B0B0B0B0B0ull);
+  MovImm(A, RBP, 0xB1B1B1B1B1B1B1B1ull);
+  MovImm(A, R12, 0xC2C2C2C2C2C2C2C2ull);
+  MovImm(A, R13, 0xC3C3C3C3C3C3C3C3ull);
+  MovImm(A, R14, 0xC4C4C4C4C4C4C4C4ull);
+  MovImm(A, R15, 0xC5C5C5C5C5C5C5C5ull);
+  for (int i = 0; i < 8; ++i) {
+    MovImm(A, RAX, 0x100ull + (uint64_t)i);
+    MovqToXmm(A, i, RAX);
+  }
+  /* Two stack arguments (seventh and eighth), keeping rsp 16-aligned before the call. */
+  MovImm(A, RAX, 0x88);
+  Push(A, RAX);
+  MovImm(A, RAX, 0x77);
+  Push(A, RAX);
+  MovImm(A, RDI, 0x11);
+  MovImm(A, RSI, 0x22);
+  MovImm(A, RDX, 0x33);
+  MovImm(A, RCX, 0x44);
+  MovImm(A, R8, 0x55);
+  MovImm(A, R9, 0x66);
+  MovImm(A, R11, Point);
+  MovImm(A, RAX, 5); /* al: vector registers used */
+  switch (T) {
+  case ViaCall: CallTo(A, Point); break;
+  case ViaSlot: CallSlot(A, Slot); break;
+  case ViaCallReg: CallReg(A, R11); break;
+  case ViaJump:
+  case ViaJumpReg:
+  case ViaFallThrough:
+  case ViaReturn: {
+    /* Push the return address by hand: lea r10, [rip + after]; push r10. */
+    const size_t At = A->At;
+    Bytes(A, "4c 8d 15");
+    D32(A, 0);
+    Push(A, R10);
+    if (T == ViaJump) {
+      JmpTo(A, Point);
+    } else if (T == ViaJumpReg) {
+      JmpReg(A, R11);
+    } else if (T == ViaReturn) {
+      Push(A, R11);
+      Ret(A);
+    } else {
+      JmpTo(A, *FallStart);
+    }
+    const uint32_t Disp = (uint32_t)(Here(A) - (uint64_t)(uintptr_t)(A->Base + At + 7));
+    memcpy(A->Base + At + 3, &Disp, 4);
+    break;
+  }
+  default: break;
+  }
+  *AfterCall = Here(A);
+  AddRsp(A, 16);
+  MovReg(A, RBX, RAX);
+  MovReg(A, RBP, RDX);
+  MovqFromXmm(A, R12, 0);
+  MovqFromXmm(A, R13, 1);
+  Hlt(A);
+  return Start;
+}
+
+static void TestAbi(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  for (int Registered = 0; Registered < 2; ++Registered) {
+    for (int P = 0; P < PlacementCount; ++P) {
+      for (int T = 0; T < TransferCount; ++T) {
+        if (T == ViaFallThrough && P != InCodeBytes) {
+          continue; /* running on into it needs executable bytes before it */
+        }
+        Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+        if (Registered) {
+          RegisterMem(Context, &M);
+        }
+        memset(M.Code, 0xCC, 0x10000);
+        struct Asm A = {M.Code, 0};
+        uint64_t Point;
+        uint64_t FallStart = 0;
+        if (P == InHole) {
+          Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+        } else if (P == InData) {
+          Point = (uint64_t)(uintptr_t)M.Data + 0x400;
+          memset(M.Data + 0x400, 0xCC, 16);
+        } else {
+          /* nop; nop; then the point: int3 bytes that must never run. */
+          Point = (uint64_t)(uintptr_t)M.Code + 0x8002;
+          FallStart = Point - 2;
+          M.Code[0x8000] = 0x90;
+          M.Code[0x8001] = 0x90;
+        }
+        const uint64_t Slot = (uint64_t)(uintptr_t)M.Code + 0x9000;
+        memcpy(M.Code + 0x9000, &Point, 8);
+        uint64_t After = 0;
+        const uint64_t Start = WriteAbiProgram(&A, Point, (enum Transfer)T, Slot, &After, &FallStart);
+
+        struct AbiRecord R;
+        memset(&R, 0, sizeof(R));
+        CheckResult(fexmac_host_call_add(Context, Point, AbiHost, &R), FEXMAC_OK, "register the point");
+        fexmac_thread* Thread = NULL;
+        fexmac_thread_create(Context, &Thread);
+        const fexmac_stop Stop = RunFrom(Thread, Start, M.StackTop);
+        const fexmac_x86_state S = GetState(Thread);
+        printf("  -- %s, %s, memory %s\n", TransferNames[T], PlacementNames[P], Registered ? "registered" : "not registered");
+        Check(Stop.reason == FEXMAC_STOP_HALT && S.rip == After + 4 + 3 + 3 + 5 + 5, "ran to the hlt (stop %s at %#" PRIx64 ")", StopName(Stop.reason),
+              Stop.instruction_address);
+        Check(R.Calls == 1, "host function called once (%d)", R.Calls);
+        Check(R.StructSize == sizeof(fexmac_host_call) && R.Point == Point && R.Index == 0, "record size, point and index");
+        Check(R.Args[0] == 0x11 && R.Args[1] == 0x22 && R.Args[2] == 0x33 && R.Args[3] == 0x44 && R.Args[4] == 0x55 && R.Args[5] == 0x66,
+              "six integer arguments");
+        Check((R.Rax & 0xFF) == 5, "al = 5 (vector registers of a variadic call)");
+        int XmmOk = 1;
+        for (int i = 0; i < 8; ++i) {
+          XmmOk &= R.Xmm[i][0] == 0x100ull + (uint64_t)i && R.Xmm[i][1] == 0;
+        }
+        Check(XmmOk, "xmm0 to xmm7");
+        Check(R.ReturnAddress == After && R.Rsp == M.StackTop - 24, "return address at rsp (%#" PRIx64 ", expected %#" PRIx64 ")", R.ReturnAddress, After);
+        Check(R.Stack7 == 0x77 && R.Stack8 == 0x88, "stack arguments at rsp + 8 and + 16");
+        Check(R.StateResult == FEXMAC_OK && R.StateRip == Point && R.StateRsp == R.Rsp && R.StateRbx == 0xB0B0B0B0B0B0B0B0ull,
+              "get_state from the host function: rip is the point, rsp and rbx as at the point");
+        Check(S.gpr[RBX] == 0x1111222233334444ull + 0x11 && S.gpr[RBP] == 0x5555666677778888ull && S.gpr[R12] == 0xAAAA && S.gpr[R13] == 0xCCCC,
+              "results in rax, rdx, xmm0, xmm1 (%#" PRIx64 " %#" PRIx64 " %#" PRIx64 " %#" PRIx64 ")", S.gpr[RBX], S.gpr[RBP], S.gpr[R12],
+              S.gpr[R13]);
+        Check(S.xmm[0][1] == 0xBBBB && S.xmm[1][1] == 0xDDDD, "upper halves of xmm0 and xmm1");
+        Check(S.gpr[R14] == 0xC4C4C4C4C4C4C4C4ull && S.gpr[R15] == 0xC5C5C5C5C5C5C5C5ull && S.gpr[RSP] == M.StackTop,
+              "callee-saved registers and rsp after the return");
+        Check((S.rflags & 0x400) == 0, "direction flag clear");
+        fexmac_thread_destroy(Thread);
+        fexmac_context_destroy(Context);
+      }
+    }
+  }
+}
+
+/* ---- Many calls, ranges, options ---- */
+
+static fexmac_host_call_action AddHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  Call->rax = Call->args[0] + Call->args[1] + Call->index;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+/* rbx = sum over rcx iterations of point(rbx, 1) through a table of points. */
+static uint64_t WriteLoop(struct Asm* A, uint64_t Slot) {
+  const uint64_t Start = Here(A);
+  const uint64_t Top = Here(A);
+  MovReg(A, RDI, RBX);
+  MovImm(A, RSI, 1);
+  Push(A, RCX);
+  SubRsp(A, 8);
+  CallSlot(A, Slot);
+  AddRsp(A, 8);
+  Pop(A, RCX);
+  MovReg(A, RBX, RAX);
+  LoopRcx(A, Top);
+  Hlt(A);
+  return Start;
+}
+
+static void RunLoopWithOptions(const fexmac_option* Options, size_t Count, const char* Name) {
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContextWithOptions(Options, Count, NULL, NULL);
+  RegisterMem(Context, &M);
+  /* 1000 points 16 bytes apart in executable memory, as an import stub table. */
+  const uint64_t Table = (uint64_t)(uintptr_t)M.Code + 0x4000;
+  CheckResult(fexmac_host_call_add_range(Context, Table, 16, 1000, AddHost, NULL), FEXMAC_OK, "register 1000 points");
+  const uint64_t Slot = (uint64_t)(uintptr_t)M.Code + 0x9000;
+  const uint64_t Target = Table + 16 * 7;
+  memcpy(M.Code + 0x9000, &Target, 8);
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = WriteLoop(&A, Slot);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_x86_state S = GetState(Thread);
+  S.gpr[RBX] = 0;
+  S.gpr[RCX] = 100000;
+  SetState(Thread, &S);
+  const fexmac_stop Stop = RunFrom(Thread, Start, M.StackTop);
+  S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[RBX] == 100000ull * 8, "%s: 100000 calls through a table, index 7 (rbx %" PRIu64 ")", Name,
+        S.gpr[RBX]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+static void TestLoops(void) {
+  fexmac_install_fault_handlers();
+  RunLoopWithOptions(NULL, 0, "defaults");
+  const fexmac_option Multi[] = {{"MULTIBLOCK", "1"}};
+  RunLoopWithOptions(Multi, 1, "multiblock");
+  const fexmac_option NoMulti[] = {{"MULTIBLOCK", "0"}};
+  RunLoopWithOptions(NoMulti, 1, "no multiblock");
+  const fexmac_option Deferred[] = {{"TSOENABLED", "1"}, {"TSODEFERRED", "1"}};
+  RunLoopWithOptions(Deferred, 2, "TSODEFERRED");
+  const fexmac_option Best[] = {{"TSOENABLED", "1"},      {"VECTORTSOENABLED", "1"}, {"MEMCPYSETTSOENABLED", "1"}, {"VECTORTSOSPLIT", "3"},
+                                {"TSOBARRIERMERGE", "1"}, {"MEMCPYSETTSOWIDE", "1"}, {"VECTORTSOPREFETCH", "1"}};
+  RunLoopWithOptions(Best, 7, "best full ordering");
+  const fexmac_option Smc[] = {{"SMCCHECKS", "full"}};
+  RunLoopWithOptions(Smc, 1, "SMCCHECKS full");
+}
+
+/* ---- Registration and removal while code is translated ---- */
+
+static void TestRegisterTranslated(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  for (int Multiblock = 0; Multiblock < 2; ++Multiblock) {
+    const fexmac_option Options[] = {{"MULTIBLOCK", Multiblock ? "1" : "0"}};
+    Writable(&M);
+  fexmac_context* Context = CreateContextWithOptions(Options, 1, NULL, NULL);
+    RegisterMem(Context, &M);
+    memset(M.Code, 0xCC, 0x10000);
+    /* main: call f; hlt.   f: mov eax, 1; X: mov eax, 2 (wait: X is reached by running
+     * on); ret. With X a point, f returns what the host function gives. */
+    struct Asm A = {M.Code, 0};
+    MovImm(&A, RAX, 0);
+    const uint64_t CallSite = Here(&A);
+    CallTo(&A, (uint64_t)(uintptr_t)M.Code + 0x100);
+    Hlt(&A);
+    A.At = 0x100;
+    Bytes(&A, "b8 01 00 00 00"); /* mov eax, 1 */
+    const uint64_t X = Here(&A);
+    Bytes(&A, "83 c0 10"); /* add eax, 16 */
+    Ret(&A);
+    (void)CallSite;
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(Context, &Thread);
+    fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 17, "%s: guest code at the address runs before registration (rax %" PRIu64 ")",
+          Multiblock ? "multiblock" : "single blocks", GetState(Thread).gpr[RAX]);
+    CheckResult(fexmac_host_call_add(Context, X, AddHost, NULL), FEXMAC_OK, "register the address inside the translated block");
+    fexmac_x86_state S = GetState(Thread);
+    S.gpr[RDI] = 40;
+    S.gpr[RSI] = 2;
+    SetState(Thread, &S);
+    Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 42, "after registration running on into it calls the host (rax %" PRIu64 ")",
+          GetState(Thread).gpr[RAX]);
+    CheckResult(fexmac_host_call_remove(Context, X), FEXMAC_OK, "remove the point");
+    CheckResult(fexmac_host_call_remove(Context, X), FEXMAC_ERROR_INVALID_ARGUMENT, "remove it again");
+    Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 17, "after removal the guest code runs again (rax %" PRIu64 ")",
+          GetState(Thread).gpr[RAX]);
+    CheckResult(fexmac_host_call_add(Context, X, AddHost, NULL), FEXMAC_OK, "register it again");
+    S = GetState(Thread);
+    S.gpr[RDI] = 40;
+    S.gpr[RSI] = 3;
+    SetState(Thread, &S);
+    Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 43, "registered again: the host again (rax %" PRIu64 ")", GetState(Thread).gpr[RAX]);
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
+static void TestRegistrationRules(void) {
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  CheckResult(fexmac_host_call_add(Context, 0, AddHost, NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "address 0");
+  CheckResult(fexmac_host_call_add(Context, 1ull << 47, AddHost, NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "address 2^47");
+  CheckResult(fexmac_host_call_add(Context, 0x200000000ull, NULL, NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "no function");
+  CheckResult(fexmac_host_call_add_range(Context, 0x200000000ull, 16, 100, AddHost, NULL), FEXMAC_OK, "range");
+  CheckResult(fexmac_host_call_add(Context, 0x200000000ull + 16 * 50, AddHost, NULL), FEXMAC_ERROR_BUSY, "a point of the range");
+  CheckResult(fexmac_host_call_add(Context, 0x200000000ull + 8, AddHost, NULL), FEXMAC_ERROR_BUSY, "between points of the range");
+  CheckResult(fexmac_host_call_add_range(Context, 0x200000000ull - 0x100, 16, 100, AddHost, NULL), FEXMAC_ERROR_BUSY, "overlapping range");
+  CheckResult(fexmac_host_call_add(Context, 0x200000000ull + 16 * 100, AddHost, NULL), FEXMAC_OK, "just after the range");
+  CheckResult(fexmac_host_call_remove(Context, 0x200000000ull + 16), FEXMAC_ERROR_INVALID_ARGUMENT, "remove by a point that is not the first");
+  CheckResult(fexmac_host_call_remove(Context, 0x200000000ull), FEXMAC_OK, "remove the range");
+  CheckResult(fexmac_host_call_add(Context, 0x200000000ull + 16 * 50, AddHost, NULL), FEXMAC_OK, "a point where the range was");
+  CheckResult(fexmac_host_call_add_range(Context, 0x300000000ull, 0, 2, AddHost, NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "stride 0");
+  CheckResult(fexmac_host_call_add_range(Context, (1ull << 47) - 16, 16, 2, AddHost, NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "range past 2^47");
+  fexmac_context_destroy(Context);
+}
+
+/* ---- Actions: stop, jump; exact faults around the call ---- */
+
+static fexmac_host_call_action StopHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  Call->rax = 99;
+  return FEXMAC_HOST_CALL_STOP;
+}
+
+static uint64_t JumpTarget;
+static fexmac_host_call_action JumpHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Call;
+  (void)UserData;
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = JumpTarget;
+  S.gpr[RAX] = 7;
+  S.gpr[RSP] += 8;
+  SetState(Thread, &S);
+  return FEXMAC_HOST_CALL_JUMP;
+}
+
+static void TestActions(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P1 = (uint64_t)(uintptr_t)M.Hole + 0x10, P2 = P1 + 0x10, P3 = P1 + 0x20;
+  fexmac_host_call_add(Context, P1, StopHost, NULL);
+  fexmac_host_call_add(Context, P2, JumpHost, NULL);
+  fexmac_host_call_add(Context, P3, AddHost, NULL);
+  struct Asm A = {M.Code, 0};
+  CallTo(&A, P1);
+  const uint64_t AfterStop = Here(&A);
+  MovReg(&A, RBX, RAX);
+  CallTo(&A, P2);
+  Hlt(&A); /* skipped by the jump */
+  JumpTarget = Here(&A);
+  MovReg(&A, R12, RAX);
+  /* A load from unmapped memory right after a host call: exact fault. */
+  MovImm(&A, RDI, 1);
+  MovImm(&A, RSI, 2);
+  CallTo(&A, P3);
+  const uint64_t Faulting = Here(&A);
+  MovImm(&A, RCX, (uint64_t)(uintptr_t)M.Hole);
+  const uint64_t Load = Here(&A);
+  Bytes(&A, "48 8b 01"); /* mov rax, [rcx] */
+  Hlt(&A);
+  (void)Faulting;
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  fexmac_x86_state S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HOST_CALL && Stop.instruction_address == P1, "STOP: run returns FEXMAC_STOP_HOST_CALL naming the point (%s)",
+        StopName(Stop.reason));
+  Check(S.rip == AfterStop && S.gpr[RAX] == 99 && S.gpr[RSP] == M.StackTop, "the return was made and the result is in rax");
+  Stop = Run(Thread);
+  S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == Load && Stop.fault_address == (uint64_t)(uintptr_t)M.Hole,
+        "JUMP continued at the state set, and a fault after a host call is exact (%s at %#" PRIx64 ")", StopName(Stop.reason),
+        Stop.instruction_address);
+  Check(S.gpr[RBX] == 99 && S.gpr[R12] == 7 && S.gpr[RAX] == 3 && S.rip == Load, "state at the fault: results of all three calls, rip at the load");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* A fault before the call (the push of the return address into unmapped stack). */
+static void TestFaultAtCall(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct AbiRecord R;
+  memset(&R, 0, sizeof(R));
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x10;
+  fexmac_host_call_add(Context, P, AbiHost, &R);
+  struct Asm A = {M.Code, 0};
+  CallTo(&A, P);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  const uint64_t BadStack = (uint64_t)(uintptr_t)M.Hole + 0x8000;
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, BadStack);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == (uint64_t)(uintptr_t)M.Code && Stop.fault_address == BadStack - 8 &&
+          R.Calls == 0,
+        "a call whose push faults stops at the call with the fault address, the host function is not called (%s, %#" PRIx64 ")",
+        StopName(Stop.reason), Stop.fault_address);
+  Check(GetState(Thread).gpr[RSP] == BadStack, "rsp as before the call");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ---- Guest calls ---- */
+
+/* f(a..h) = a + 2b + 3c + 4d + 5e + 6f + 7g + 8h (g and h on the stack); rdx = rdi;
+ * xmm0 = xmm0 + xmm1 as integers; clobbers rcx, rsi, r8-r11 and xmm2. */
+static uint64_t WriteSum8(struct Asm* A) {
+  const uint64_t F = Here(A);
+  MovReg(A, RAX, RDI);
+  Bytes(A, "48 8d 04 70"); /* lea rax, [rax + rsi*2] */
+  Bytes(A, "48 6b d2 03"); /* imul rdx, rdx, 3 */
+  AddReg(A, RAX, RDX);
+  Bytes(A, "48 c1 e1 02"); /* shl rcx, 2 */
+  AddReg(A, RAX, RCX);
+  Bytes(A, "4d 6b c0 05"); /* imul r8, r8, 5 */
+  AddReg(A, RAX, R8);
+  Bytes(A, "4d 6b c9 06"); /* imul r9, r9, 6 */
+  AddReg(A, RAX, R9);
+  Bytes(A, "4c 8b 54 24 08"); /* mov r10, [rsp+8] */
+  Bytes(A, "4d 6b d2 07");    /* imul r10, r10, 7 */
+  AddReg(A, RAX, R10);
+  Bytes(A, "4c 8b 5c 24 10"); /* mov r11, [rsp+16] */
+  Bytes(A, "49 c1 e3 03");    /* shl r11, 3 */
+  AddReg(A, RAX, R11);
+  MovReg(A, RDX, RDI);
+  Bytes(A, "66 0f d4 c1"); /* paddq xmm0, xmm1 */
+  Bytes(A, "66 0f ef d2"); /* pxor xmm2, xmm2 */
+  /* the stack must be 16-aligned + 8 here: report rsp & 15 in xmm1 */
+  MovReg(A, R10, RSP);
+  Bytes(A, "49 83 e2 0f"); /* and r10, 15 */
+  MovqToXmm(A, 1, R10);
+  Ret(A);
+  return F;
+}
+
+static void FillSumCall(fexmac_guest_call* C, uint64_t F, const uint64_t* StackArgs) {
+  fexmac_guest_call_init(C);
+  C->function = F;
+  for (int i = 0; i < 6; ++i) {
+    C->args[i] = (uint64_t)(i + 1);
+  }
+  C->xmm[0][0] = 1000;
+  C->xmm[1][0] = 234;
+  C->stack_args = StackArgs;
+  C->stack_arg_count = 2;
+}
+static const uint64_t SumStack[2] = {7, 8};
+static const uint64_t SumExpected = 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64;
+
+static void TestCallTop(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  for (int Registered = 0; Registered < 2; ++Registered) {
+    Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+    if (Registered) {
+      RegisterMem(Context, &M);
+    }
+    struct Asm A = {M.Code, 0};
+    const uint64_t F = WriteSum8(&A);
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(Context, &Thread);
+    fexmac_x86_state Before = GetState(Thread);
+    Before.gpr[RSP] = M.StackTop - 0x1000 + 8; /* misaligned on purpose */
+    Before.gpr[RBX] = 0xBB;
+    Before.gpr[RCX] = 0xCC;
+    Before.rip = 0x1234;
+    Before.mxcsr = 0x1F80;
+    SetState(Thread, &Before);
+    Before = GetState(Thread);
+    fexmac_guest_call C;
+    FillSumCall(&C, F, SumStack);
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_OK, "call a guest function");
+    Check(Stop.reason == FEXMAC_STOP_RETURNED && Stop.instruction_address == F, "%s: stop reason RETURNED (%s)", Registered ? "registered" : "unregistered",
+          StopName(Stop.reason));
+    Check(C.rax == SumExpected && C.rdx == 1 && C.xmm_result[0][0] == 1234, "results rax %" PRIu64 ", rdx %" PRIu64 ", xmm0 %" PRIu64, C.rax, C.rdx,
+          C.xmm_result[0][0]);
+    Check(C.xmm_result[1][0] == 8, "rsp + 8 was 16-aligned at the function's entry (rsp & 15 = %" PRIu64 ")", C.xmm_result[1][0]);
+    const fexmac_x86_state After = GetState(Thread);
+    Check(memcmp(&Before, &After, sizeof(Before)) == 0, "the whole state is as before the call");
+    Check(fexmac_thread_call_depth(Thread) == 0, "no call in progress afterwards");
+    /* call->stack */
+    FillSumCall(&C, F, SumStack);
+    C.stack = M.StackTop - 0x2000;
+    CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_OK, "call on a given stack");
+    Check(Stop.reason == FEXMAC_STOP_RETURNED && C.rax == SumExpected, "and it returned");
+    if (Registered) {
+      FillSumCall(&C, F, SumStack);
+      C.stack = (uint64_t)(uintptr_t)M.Hole + 0x8000;
+      CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_ERROR_INVALID_ARGUMENT, "a stack in memory not registered as writable is refused");
+      Check(fexmac_thread_call_depth(Thread) == 0, "nothing pending after the refusal");
+    }
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
+struct ForeignCall {
+  fexmac_context* Context;
+  uint64_t F;
+  uint64_t Stack;
+  int Ok;
+};
+
+static void* ForeignThreadMain(void* Arg) {
+  struct ForeignCall* FC = Arg;
+  fexmac_thread* Thread = NULL;
+  if (fexmac_thread_create(FC->Context, &Thread) != FEXMAC_OK) {
+    return NULL;
+  }
+  fexmac_guest_call C;
+  FillSumCall(&C, FC->F, SumStack);
+  C.stack = FC->Stack;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  FC->Ok = fexmac_thread_call(Thread, &C, &Stop) == FEXMAC_OK && Stop.reason == FEXMAC_STOP_RETURNED && C.rax == SumExpected;
+  fexmac_thread_destroy(Thread);
+  return NULL;
+}
+
+/* G3: a host thread that never ran guest code. */
+static void TestCallForeignThread(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  struct ForeignCall FC = {Context, WriteSum8(&A), M.StackTop - 0x1000, 0};
+  pthread_t T;
+  pthread_create(&T, NULL, ForeignThreadMain, &FC);
+  pthread_join(T, NULL);
+  Check(FC.Ok, "a new host thread creates a guest thread and calls a guest function");
+  fexmac_context_destroy(Context);
+}
+
+static int PendingSyscalls;
+static fexmac_syscall_action PendingSyscall(fexmac_thread* Thread, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  ++PendingSyscalls;
+  return FEXMAC_SYSCALL_STOP;
+}
+
+/* A guest call that stops before it returns: continue it, or abandon it. */
+static void TestCallPending(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(PendingSyscall, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t F = Here(&A);
+  MovImm(&A, RAX, 60);
+  Syscall(&A);
+  MovImm(&A, RAX, 5);
+  Ret(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_x86_state Before = GetState(Thread);
+  Before.gpr[RSP] = M.StackTop;
+  Before.gpr[RBX] = 77;
+  SetState(Thread, &Before);
+  Before = GetState(Thread);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = F;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_OK, "call");
+  Check(Stop.reason == FEXMAC_STOP_SYSCALL && fexmac_thread_call_depth(Thread) == 1, "stopped at the system call, call pending (%s)", StopName(Stop.reason));
+  Check(GetState(Thread).gpr[RAX] == 60, "state is the guest's at the stop");
+  Stop = Run(Thread);
+  Check(Stop.reason == FEXMAC_STOP_RETURNED && C.rax == 5 && fexmac_thread_call_depth(Thread) == 0, "run continues the call to its return (%s, rax %" PRIu64 ")",
+        StopName(Stop.reason), C.rax);
+  fexmac_x86_state After = GetState(Thread);
+  Check(memcmp(&Before, &After, sizeof(Before)) == 0, "state as before the call");
+  CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_OK, "call again");
+  Check(Stop.reason == FEXMAC_STOP_SYSCALL, "stopped again");
+  CheckResult(fexmac_thread_call_abandon(Thread), FEXMAC_OK, "abandon it");
+  After = GetState(Thread);
+  Check(memcmp(&Before, &After, sizeof(Before)) == 0 && fexmac_thread_call_depth(Thread) == 0, "abandoned: state as before the call");
+  CheckResult(fexmac_thread_call_abandon(Thread), FEXMAC_ERROR_INVALID_ARGUMENT, "nothing left to abandon");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ---- Nesting ---- */
+
+struct Nest {
+  fexmac_context* Context;
+  uint64_t Comparator; /* guest: rax = rdi - rsi */
+  uint64_t Recurse;    /* guest: calls the recursion point with rdi - 1 and returns its rax + 1 */
+  uint64_t Faulting;   /* guest: loads from Hole */
+  uint64_t Spin;       /* guest: loops for ever */
+  uint64_t Unwind;     /* guest: longjmp-like: rsp = rdi, jmp rsi */
+  uint64_t BadReturn;  /* guest: returns with rsp off by 8 */
+  uint64_t DoSyscall;  /* guest: syscall then ret */
+  uint64_t Hole;
+  int Calls;
+  int Problems;
+  uint64_t DepthReached;
+  uintptr_t HostStackAt[FEXMAC_CALL_DEPTH_LIMIT + 2];
+  fexmac_result DeepResult;
+  fexmac_stop LastStop;
+  int Mode;
+};
+
+static fexmac_host_call_action CompareTwiceHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  ++N->Calls;
+  uint64_t Sum = 0;
+  for (int i = 0; i < 2; ++i) {
+    fexmac_guest_call C;
+    fexmac_guest_call_init(&C);
+    C.function = N->Comparator;
+    C.args[0] = Call->args[0] * 10;
+    C.args[1] = (uint64_t)i;
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    if (fexmac_thread_call(Thread, &C, &Stop) != FEXMAC_OK || Stop.reason != FEXMAC_STOP_RETURNED) {
+      ++N->Problems;
+    }
+    Sum += C.rax;
+  }
+  Call->rax = Sum;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static fexmac_host_call_action LeafHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  (void)Thread;
+  ++N->Calls;
+  Call->rax = Call->args[0] + 1000;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+/* depth k: call Recurse(k) which reaches this again with k - 1 */
+static fexmac_host_call_action RecurseHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  volatile char Marker;
+  const uint32_t Depth = fexmac_thread_call_depth(Thread);
+  if (Depth <= FEXMAC_CALL_DEPTH_LIMIT) {
+    N->HostStackAt[Depth] = (uintptr_t)&Marker;
+  }
+  if (Depth > N->DepthReached) {
+    N->DepthReached = Depth;
+  }
+  if (Call->args[0] == 0) {
+    Call->rax = 0;
+    return FEXMAC_HOST_CALL_RETURN;
+  }
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = N->Recurse;
+  C.args[0] = Call->args[0] - 1;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  const fexmac_result Result = fexmac_thread_call(Thread, &C, &Stop);
+  if (Result == FEXMAC_ERROR_TOO_DEEP) {
+    N->DeepResult = Result;
+    Call->rax = 0;
+    return FEXMAC_HOST_CALL_RETURN;
+  }
+  if (Result != FEXMAC_OK || Stop.reason != FEXMAC_STOP_RETURNED) {
+    ++N->Problems;
+  }
+  Call->rax = C.rax + 1;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void WriteNestGuests(struct Asm* A, struct Nest* N, uint64_t RecursePoint, uint64_t LeafPoint) {
+  N->Comparator = Here(A);
+  MovReg(A, RAX, RDI);
+  Bytes(A, "48 29 f0"); /* sub rax, rsi */
+  /* and a leaf host call: rax += leaf(0) - 1000 */
+  Push(A, RAX);
+  MovImm(A, RDI, 0);
+  CallTo(A, LeafPoint);
+  Bytes(A, "48 2d e8 03 00 00"); /* sub rax, 1000 */
+  Pop(A, RCX);
+  AddReg(A, RAX, RCX);
+  Ret(A);
+
+  N->Recurse = Here(A);
+  SubRsp(A, 8);
+  CallTo(A, RecursePoint);
+  AddRsp(A, 8);
+  Ret(A);
+
+  N->Faulting = Here(A);
+  MovImm(A, RCX, N->Hole);
+  Bytes(A, "48 8b 01"); /* mov rax, [rcx] */
+  Ret(A);
+
+  N->Spin = Here(A);
+  JmpTo(A, N->Spin);
+
+  N->Unwind = Here(A);
+  MovReg(A, RSP, RDI);
+  JmpReg(A, RSI);
+
+  N->BadReturn = Here(A);
+  Pop(A, RCX);
+  Push(A, RCX);
+  Push(A, RCX);
+  Ret(A);
+
+  N->DoSyscall = Here(A);
+  MovImm(A, RAX, 39);
+  Syscall(A);
+  Ret(A);
+}
+
+static void TestNestBasic(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t Compare = N.Hole + 0x100, Leaf = N.Hole + 0x110, RecursePoint = N.Hole + 0x120;
+  fexmac_host_call_add(N.Context, Compare, CompareTwiceHost, &N);
+  fexmac_host_call_add(N.Context, Leaf, LeafHost, &N);
+  fexmac_host_call_add(N.Context, RecursePoint, RecurseHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, RecursePoint, Leaf);
+  A.At = 0;
+  MovImm(&A, RBX, 0x5151);
+  MovImm(&A, RDI, 3);
+  CallTo(&A, Compare);
+  MovReg(&A, R12, RAX);
+  MovImm(&A, RDI, 4);
+  CallTo(&A, Compare);
+  MovReg(&A, R13, RAX);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  const fexmac_x86_state S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HALT, "nested calls: ran to hlt (%s)", StopName(Stop.reason));
+  /* compare(3) = (30-0) + (30-1) = 59; compare(4) = 79 */
+  Check(S.gpr[R12] == 59 && S.gpr[R13] == 79 && S.gpr[RBX] == 0x5151 && N.Problems == 0,
+        "host function called the guest comparator twice, which made host calls itself (%" PRIu64 ", %" PRIu64 ")", S.gpr[R12], S.gpr[R13]);
+  Check(N.Calls == 2 + 4, "2 outer and 4 leaf host calls (%d)", N.Calls);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+static void TestNestDepth(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t Leaf = N.Hole + 0x110, RecursePoint = N.Hole + 0x120;
+  fexmac_host_call_add(N.Context, Leaf, LeafHost, &N);
+  fexmac_host_call_add(N.Context, RecursePoint, RecurseHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, RecursePoint, Leaf);
+  A.At = 0;
+  CallTo(&A, RecursePoint);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  fexmac_x86_state S = GetState(Thread);
+  S.gpr[RDI] = FEXMAC_CALL_DEPTH_LIMIT;
+  SetState(Thread, &S);
+  fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[RAX] == FEXMAC_CALL_DEPTH_LIMIT && N.DepthReached == FEXMAC_CALL_DEPTH_LIMIT && N.Problems == 0 &&
+          N.DeepResult == FEXMAC_OK,
+        "%d nested guest calls (the limit) work: rax %" PRIu64 ", depth %" PRIu64, FEXMAC_CALL_DEPTH_LIMIT, S.gpr[RAX], N.DepthReached);
+  const uintptr_t PerLevel = (N.HostStackAt[1] - N.HostStackAt[FEXMAC_CALL_DEPTH_LIMIT]) / (FEXMAC_CALL_DEPTH_LIMIT - 1);
+  printf("  host stack per nesting level: %zu bytes (this test's host function included)\n", (size_t)PerLevel);
+  Shared[1] = (uint32_t)PerLevel;
+  Check(PerLevel > 0 && PerLevel < 16384, "host stack per level measured: %zu bytes", (size_t)PerLevel);
+  memset(&N.HostStackAt, 0, sizeof(N.HostStackAt));
+  N.DepthReached = 0;
+  S.gpr[RDI] = FEXMAC_CALL_DEPTH_LIMIT + 1;
+  SetState(Thread, &S);
+  Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HALT && N.DeepResult == FEXMAC_ERROR_TOO_DEEP && N.DepthReached == FEXMAC_CALL_DEPTH_LIMIT && N.Problems == 0,
+        "one more is refused with FEXMAC_ERROR_TOO_DEEP and everything else still works (depth %" PRIu64 ", %s)", N.DepthReached,
+        fexmac_result_string(N.DeepResult));
+  Check(fexmac_thread_call_depth(Thread) == 0, "no call left in progress");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+/* A fault inside a nested call: abandon it, or fix it and continue. */
+static fexmac_host_call_action FaultingCallHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = N->Faulting;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_thread_call(Thread, &C, &Stop);
+  N->LastStop = Stop;
+  if (Stop.reason != FEXMAC_STOP_GUEST_FAULT || fexmac_thread_call_depth(Thread) != 1) {
+    ++N->Problems;
+  }
+  if (Call->args[0] == 0) {
+    if (fexmac_thread_call_abandon(Thread) != FEXMAC_OK) {
+      ++N->Problems;
+    }
+    Call->rax = 0xDEAD;
+  } else if (Call->args[0] == 1) {
+    /* Skip the load (3 bytes), as a guest signal handler might, and continue. */
+    fexmac_x86_state S = GetState(Thread);
+    S.rip += 3;
+    S.gpr[RAX] = 0xF1;
+    SetState(Thread, &S);
+    if (fexmac_thread_run(Thread, &Stop) != FEXMAC_OK || Stop.reason != FEXMAC_STOP_RETURNED || C.rax != 0xF1) {
+      ++N->Problems;
+    }
+    Call->rax = C.rax;
+  } else {
+    /* Leave it pending: abandoned when this returns. */
+    Call->rax = 0xAB;
+  }
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestNestFault(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t P = N.Hole + 0x100;
+  fexmac_host_call_add(N.Context, P, FaultingCallHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, P, P);
+  A.At = 0;
+  MovImm(&A, RBX, 0x77);
+  MovImm(&A, RDI, 0);
+  CallTo(&A, P);
+  MovReg(&A, R12, RAX);
+  MovImm(&A, RDI, 1);
+  CallTo(&A, P);
+  MovReg(&A, R13, RAX);
+  MovImm(&A, RDI, 2);
+  CallTo(&A, P);
+  MovReg(&A, R14, RAX);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  const fexmac_x86_state S = GetState(Thread);
+  Check(N.LastStop.fault_address == N.Hole && N.LastStop.instruction_address == N.Faulting + 10, "the nested call's stop record names the fault");
+  Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[R12] == 0xDEAD && S.gpr[R13] == 0xF1 && S.gpr[R14] == 0xAB && S.gpr[RBX] == 0x77 && N.Problems == 0,
+        "abandoned, continued after a fix, and left pending (abandoned on return): the outer level never saw the fault (%s, problems %d)",
+        StopName(Stop.reason), N.Problems);
+  Check(S.gpr[RSP] == M.StackTop, "rsp right after all three");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+/* Stop requests during the host function and during the nested call. */
+struct Requester {
+  fexmac_thread* Thread;
+  volatile int Go;
+};
+static void* RequestLater(void* Arg) {
+  struct Requester* R = Arg;
+  while (!R->Go) {
+    usleep(1000);
+  }
+  usleep(20000);
+  fexmac_thread_request_stop(R->Thread);
+  return NULL;
+}
+static struct Requester Req;
+
+static fexmac_host_call_action StopRequestHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  if (Call->args[0] == 0) {
+    /* During the host function: answered after it returns. */
+    fexmac_thread_request_stop(Thread);
+    Call->rax = 1;
+    return FEXMAC_HOST_CALL_RETURN;
+  }
+  /* During a nested call that never returns: answered by that call. */
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = N->Spin;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  Req.Go = 1;
+  fexmac_thread_call(Thread, &C, &Stop);
+  N->LastStop = Stop;
+  if (Stop.reason != FEXMAC_STOP_REQUESTED) {
+    ++N->Problems;
+  }
+  fexmac_thread_call_abandon(Thread);
+  Call->rax = 2;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestNestStopRequest(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t P = N.Hole + 0x100;
+  fexmac_host_call_add(N.Context, P, StopRequestHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, P, P);
+  A.At = 0;
+  MovImm(&A, RDI, 0);
+  CallTo(&A, P);
+  MovReg(&A, R12, RAX);
+  const uint64_t Second = Here(&A);
+  MovImm(&A, RDI, 1);
+  CallTo(&A, P);
+  MovReg(&A, R13, RAX);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  Req.Thread = Thread;
+  Req.Go = 0;
+  pthread_t T;
+  pthread_create(&T, NULL, RequestLater, &Req);
+  fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  fexmac_x86_state S = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_REQUESTED && S.gpr[RAX] == 1 && S.gpr[RSP] == M.StackTop,
+        "a request made during the host function is answered after its return (%s at %#" PRIx64 ", rax %" PRIu64 ")", StopName(Stop.reason),
+        Stop.instruction_address, S.gpr[RAX]);
+  Check(Stop.instruction_address > (uint64_t)(uintptr_t)M.Code && Stop.instruction_address <= Second, "at or before the next call (%#" PRIx64 ")",
+        Stop.instruction_address - (uint64_t)(uintptr_t)M.Code);
+  Stop = Run(Thread);
+  S = GetState(Thread);
+  pthread_join(T, NULL);
+  Check(Stop.reason == FEXMAC_STOP_HALT && N.LastStop.reason == FEXMAC_STOP_REQUESTED && S.gpr[R13] == 2 && N.Problems == 0,
+        "a request during a nested call is answered by that call; the outer run continues (%s, nested %s)", StopName(Stop.reason),
+        StopName(N.LastStop.reason));
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+/* The system call callback from nested guest code. */
+static uint32_t SyscallDepth;
+static fexmac_syscall_action NestedSyscall(fexmac_thread* Thread, void* UserData) {
+  (void)UserData;
+  SyscallDepth = fexmac_thread_call_depth(Thread);
+  fexmac_x86_state S = GetState(Thread);
+  S.gpr[RAX] = 4242;
+  SetState(Thread, &S);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = S.rip;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  if (fexmac_thread_call(Thread, &C, &Stop) != FEXMAC_ERROR_BUSY) {
+    SyscallDepth = 999;
+  }
+  return FEXMAC_SYSCALL_RESUME;
+}
+static fexmac_host_call_action SyscallingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = N->DoSyscall;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_thread_call(Thread, &C, &Stop);
+  Call->rax = Stop.reason == FEXMAC_STOP_RETURNED ? C.rax : 0;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestNestSyscall(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NestedSyscall, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t P = N.Hole + 0x100;
+  fexmac_host_call_add(N.Context, P, SyscallingHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, P, P);
+  A.At = 0;
+  CallTo(&A, P);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 4242 && SyscallDepth == 1,
+        "the system call callback runs for nested guest code (depth %u), and may not make guest calls itself", SyscallDepth);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+/* ---- Unwinding ---- */
+
+static fexmac_host_call_action UnwindingCallHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  if (Call->args[0] == 0) {
+    /* The nested guest function "longjmps" to the outer guest frame (rsp above the call's
+     * frame) at a label that makes another host call. */
+    C.function = N->Unwind;
+    C.args[0] = Call->rsp + 16; /* above the outer return address, which stays intact */
+    C.args[1] = Call->args[1];
+  } else {
+    C.function = N->BadReturn;
+  }
+  const fexmac_result Result = fexmac_thread_call(Thread, &C, &Stop);
+  N->LastStop = Stop;
+  printf("  nested call: %s, stop %s at %#llx\n", fexmac_result_string(Result), StopName(Stop.reason), (unsigned long long)Stop.instruction_address);
+  fexmac_thread_call_abandon(Thread);
+  Call->rax = Stop.reason;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action NeverHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  (void)Thread;
+  (void)Call;
+  ++N->Problems;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestUnwindGuest(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  const uint64_t P = N.Hole + 0x100, Q = N.Hole + 0x200;
+  fexmac_host_call_add(N.Context, P, UnwindingCallHost, &N);
+  fexmac_host_call_add(N.Context, Q, NeverHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, P, P);
+  A.At = 0;
+  const size_t LeaAt = A.At;
+  Bytes(&A, "48 8d 35"); /* lea rsi, [rip + landing] */
+  D32(&A, 0);
+  MovImm(&A, RDI, 0);
+  CallTo(&A, P);
+  MovReg(&A, R12, RAX);
+  MovImm(&A, RDI, 1);
+  CallTo(&A, P);
+  MovReg(&A, R13, RAX);
+  Hlt(&A);
+  const uint64_t Landing = Here(&A);
+  const uint32_t Disp = (uint32_t)(Landing - ((uint64_t)(uintptr_t)M.Code + LeaAt + 7));
+  memcpy(M.Code + LeaAt + 3, &Disp, 4);
+  CallTo(&A, Q); /* the next host call, made after the unwinding */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  const fexmac_x86_state S = GetState(Thread);
+  Check(S.gpr[R12] == FEXMAC_STOP_GUEST_UNWOUND && N.Problems == 0,
+        "a guest longjmp out of a nested call is stopped at its next host call, before it is made (%s)", StopName((fexmac_stop_reason)S.gpr[R12]));
+  Check(S.gpr[R13] == FEXMAC_STOP_GUEST_UNWOUND, "a return to the library's address from the wrong frame too (%s)", StopName((fexmac_stop_reason)S.gpr[R13]));
+  Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[RSP] == M.StackTop, "the outer level is intact after abandoning both");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+
+/* Host code leaving a host function without returning. */
+static sigjmp_buf OuterJump, InnerJump;
+static int UnwindMode;
+static fexmac_host_call_action JumpingLeafHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)Call;
+  (void)UserData;
+  if (UnwindMode == 0) {
+    siglongjmp(InnerJump, 1); /* to the outer host function, skipping the nested call */
+  } else if (UnwindMode == 1) {
+    siglongjmp(OuterJump, 1); /* out of fexmac_thread_run altogether */
+  } else {
+    HostCallTestThrow();
+  }
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action CatchingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Nest* N = UserData;
+  if (sigsetjmp(InnerJump, 0) == 0) {
+    fexmac_guest_call C;
+    fexmac_guest_call_init(&C);
+    C.function = N->Comparator; /* makes a leaf host call, which jumps */
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    fexmac_thread_call(Thread, &C, &Stop);
+    ++N->Problems; /* not reached */
+  }
+  if (N->Mode == 1) {
+    /* A new call after the jump: reported, nothing run. */
+    fexmac_guest_call C;
+    fexmac_guest_call_init(&C);
+    C.function = N->Comparator;
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    const fexmac_result R = fexmac_thread_call(Thread, &C, &Stop);
+    N->LastStop = Stop;
+    if (R != FEXMAC_OK || Stop.reason != FEXMAC_STOP_HOST_UNWOUND) {
+      ++N->Problems;
+    }
+  }
+  Call->rax = 1;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestUnwindHost(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  for (int Case = 0; Case < 4; ++Case) {
+    struct Nest N;
+    memset(&N, 0, sizeof(N));
+    N.Hole = (uint64_t)(uintptr_t)M.Hole;
+    Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+    RegisterMem(N.Context, &M);
+    const uint64_t Outer = N.Hole + 0x100, Leaf = N.Hole + 0x110;
+    fexmac_host_call_add(N.Context, Outer, CatchingHost, &N);
+    fexmac_host_call_add(N.Context, Leaf, JumpingLeafHost, &N);
+    struct Asm A = {M.Code, 0x1000};
+    WriteNestGuests(&A, &N, Leaf, Leaf);
+    A.At = 0;
+    MovImm(&A, RBX, 0x99);
+    CallTo(&A, Case == 2 || Case == 3 ? Leaf : Outer);
+    Hlt(&A);
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(N.Context, &Thread);
+    fexmac_x86_state S = GetState(Thread);
+    S.rip = (uint64_t)(uintptr_t)M.Code;
+    S.gpr[RSP] = M.StackTop;
+    SetState(Thread, &S);
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    if (Case == 0 || Case == 1) {
+      UnwindMode = 0;
+      N.Mode = Case;
+      fexmac_thread_run(Thread, &Stop);
+      S = GetState(Thread);
+      Check(Stop.reason == FEXMAC_STOP_HOST_UNWOUND && Stop.instruction_address == Outer && S.rip == Outer && S.gpr[RBX] == 0x99 && N.Problems == 0,
+            "%s: a longjmp from a nested host function to the outer one is reported when the outer returns (%s, rip at the point %d)",
+            Case == 0 ? "return after the jump" : "a call after the jump", StopName(Stop.reason), S.rip == Outer);
+      Check(fexmac_thread_call_depth(Thread) == 0, "the skipped nested call is gone");
+    } else if (Case == 2) {
+      UnwindMode = 1;
+      if (sigsetjmp(OuterJump, 0) == 0) {
+        fexmac_thread_run(Thread, &Stop);
+        Check(0, "a jump out of the run returned instead");
+      }
+      fexmac_stop_init(&Stop);
+      CheckResult(fexmac_thread_run(Thread, &Stop), FEXMAC_OK, "the next run after a jump out of a host function");
+      Check(Stop.reason == FEXMAC_STOP_HOST_UNWOUND, "is reported with nothing run (%s)", StopName(Stop.reason));
+      S = GetState(Thread);
+      Check(S.rip == Leaf && S.gpr[RSP] == M.StackTop - 8, "state at the point whose function was left");
+      fexmac_host_call_remove(N.Context, Leaf);
+      fexmac_host_call_add(N.Context, Leaf, LeafHost, &N);
+      Stop = Run(Thread);
+      Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 1000, "and the thread runs normally afterwards (%s)", StopName(Stop.reason));
+    } else {
+      UnwindMode = 2;
+      fexmac_thread_run(Thread, &Stop);
+      S = GetState(Thread);
+      Check(Stop.reason == FEXMAC_STOP_HOST_UNWOUND && S.rip == Leaf, "a C++ exception out of a host function is caught and reported (%s)",
+            StopName(Stop.reason));
+    }
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(N.Context);
+  }
+}
+
+/* A fault in a host function: the embedder's handler, chained, leaves it by siglongjmp
+ * back into the host function; fexmac's state is intact. */
+static sigjmp_buf HostFaultJump;
+static struct sigaction PreviousSegv, PreviousBus;
+static void HostFaultHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Info;
+  (void)Context;
+  (void)Signal;
+  siglongjmp(HostFaultJump, 1);
+}
+static fexmac_host_call_action FaultingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  if (sigsetjmp(HostFaultJump, 1) == 0) {
+    volatile uint64_t* Bad = (volatile uint64_t*)(uintptr_t)Call->args[0];
+    Call->rax = *Bad;
+  } else {
+    Call->rax = 0xFA;
+  }
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestHostFault(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = HostFaultHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, &PreviousSegv);
+  sigaction(SIGBUS, &Action, &PreviousBus);
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, FaultingHost, NULL);
+  struct Asm A = {M.Code, 0};
+  MovImm(&A, RDI, (uint64_t)(uintptr_t)M.Hole); /* the host function reads this */
+  CallTo(&A, P);
+  MovReg(&A, RBX, RAX);
+  MovImm(&A, RCX, (uint64_t)(uintptr_t)M.Hole);
+  const uint64_t Load = Here(&A);
+  Bytes(&A, "48 8b 01"); /* and then the guest faults: still the library's */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(GetState(Thread).gpr[RBX] == 0xFA, "the host function's own fault went to the embedder's handler, which recovered");
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == Load, "a guest fault after it is still reported exactly (%s)",
+        StopName(Stop.reason));
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* No handler of the embedder's: a host function's fault kills the process as without the
+ * library, with no fexmac claim. */
+static void TestHostFaultUnhandled(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, FaultingHost, NULL);
+  struct Asm A = {M.Code, 0};
+  MovImm(&A, RDI, 8); /* a null-page read in the host function */
+  CallTo(&A, P);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  /* FaultingHost's sigsetjmp is not reached by a handler: the default action kills. */
+  RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+}
+
+/* ---- The floating-point mode ---- */
+
+static volatile double FPA = 1.0, FPB = 3.0, FPTiny = 2.2250738585072014e-308, FPHalf = 0.5;
+static double HostDivide(void) {
+  return FPA / FPB;
+}
+static double HostDenormal(void) {
+  return FPTiny * FPHalf; /* a denormal result: 0 with flush-to-zero */
+}
+static uint64_t Bits(double D) {
+  uint64_t U;
+  memcpy(&U, &D, 8);
+  return U;
+}
+static uint64_t HostFPCR(void) {
+  uint64_t V;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(V));
+  return V;
+}
+static void SetHostFPCR(uint64_t V) {
+  __asm__ volatile("msr fpcr, %0" ::"r"(V));
+}
+
+struct FPRecord {
+  uint64_t Divide, Denormal, FPCR;
+  uint64_t AfterNestedFPCR;
+  uint64_t NestedResult;
+  struct Nest* N;
+};
+static fexmac_host_call_action FPHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct FPRecord* R = UserData;
+  R->FPCR = HostFPCR();
+  R->Divide = Bits(HostDivide());
+  R->Denormal = Bits(HostDenormal());
+  if (Call->args[0]) {
+    /* A nested guest call: guest mode inside (the guest's MXCSR at the point), the host
+     * function's own FPCR afterwards, even one it set itself. */
+    const uint64_t Own = R->FPCR | (1ull << 22); /* round up */
+    SetHostFPCR(Own);
+    fexmac_guest_call C;
+    fexmac_guest_call_init(&C);
+    C.function = Call->args[0];
+    fexmac_stop Stop;
+    fexmac_stop_init(&Stop);
+    fexmac_thread_call(Thread, &C, &Stop);
+    R->NestedResult = C.rax;
+    R->AfterNestedFPCR = HostFPCR();
+    SetHostFPCR(R->FPCR);
+  }
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestFPMode(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  const uint64_t Expected = Bits(HostDivide()), ExpectedDenormal = Bits(HostDenormal());
+  const uint64_t HostMode = HostFPCR();
+  /* Guest: rax = 1.0 / 3.0 under its MXCSR (divsd), as bits. */
+  for (int Mode = 0; Mode < 6; ++Mode) {
+    /* RC 0..3, then FZ, then DAZ */
+    const uint32_t Mxcsr = Mode < 4 ? 0x1F80u | ((uint32_t)Mode << 13) : Mode == 4 ? 0x1F80u | 0x8000u : 0x1F80u | 0x40u;
+    Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+    RegisterMem(Context, &M);
+    struct FPRecord R;
+    memset(&R, 0, sizeof(R));
+    const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+    fexmac_host_call_add(Context, P, FPHost, &R);
+    struct Asm A = {M.Code, 0x1000};
+    const uint64_t GuestDivide = Here(&A);
+    MovImm(&A, RAX, Bits(1.0));
+    MovqToXmm(&A, 0, RAX);
+    MovImm(&A, RAX, Bits(3.0));
+    MovqToXmm(&A, 1, RAX);
+    Bytes(&A, "f2 0f 5e c1"); /* divsd xmm0, xmm1 */
+    MovqFromXmm(&A, RAX, 0);
+    Ret(&A);
+    A.At = 0;
+    /* ldmxcsr from memory */
+    MovImm(&A, RAX, Mxcsr);
+    Push(&A, RAX);
+    Bytes(&A, "0f ae 14 24"); /* ldmxcsr [rsp] */
+    Pop(&A, RAX);
+    MovImm(&A, RDI, 0);
+    SubRsp(&A, 8);
+    CallTo(&A, P);
+    MovImm(&A, RDI, GuestDivide);
+    CallTo(&A, P);
+    AddRsp(&A, 8);
+    CallTo(&A, GuestDivide); /* the guest's own mode after the host calls */
+    MovReg(&A, RBX, RAX);
+    Bytes(&A, "48 83 ec 08 0f ae 1c 24 8b 0c 24 48 83 c4 08"); /* sub rsp,8; stmxcsr [rsp]; mov ecx,[rsp]; add rsp,8 */
+    Hlt(&A);
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(Context, &Thread);
+    const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    const fexmac_x86_state S = GetState(Thread);
+    /* The guest's 1/3 under its rounding mode, computed natively for comparison. */
+    uint64_t GuestExpected = Expected;
+    if (Mode < 4) {
+      static const uint64_t RMode[4] = {0, 2, 1, 3};
+      SetHostFPCR(HostMode | (RMode[Mode] << 22));
+      GuestExpected = Bits(HostDivide());
+      SetHostFPCR(HostMode);
+    }
+    Check(Stop.reason == FEXMAC_STOP_HALT, "MXCSR %#x: ran (%s)", Mxcsr, StopName(Stop.reason));
+    Check(R.FPCR == HostMode && R.Divide == Expected && R.Denormal == ExpectedDenormal,
+          "host function runs in the host's mode (FPCR %#" PRIx64 ", host %#" PRIx64 "; 1/3 %s; denormal %s)", R.FPCR, HostMode,
+          R.Divide == Expected ? "right" : "WRONG", R.Denormal == ExpectedDenormal ? "kept" : "FLUSHED");
+    Check(R.NestedResult == GuestExpected, "a nested guest call runs in the guest's mode");
+    Check(R.AfterNestedFPCR == (HostMode | (1ull << 22)), "after it the host function has its own FPCR back (%#" PRIx64 ")", R.AfterNestedFPCR);
+    Check(S.gpr[RBX] == GuestExpected && (S.gpr[RCX] & 0xFFFF) == Mxcsr && S.mxcsr == Mxcsr, "the guest's mode is back after the host calls (MXCSR %#" PRIx64 ")",
+          S.gpr[RCX]);
+    Check(HostFPCR() == HostMode, "and the host's after the run");
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
+/* ---- The code cache ---- */
+
+/* Memory at fixed addresses so that the cache's keys match across processes. */
+#define CACHE_CODE 0x7000000000ull
+#define CACHE_STACK 0x7000100000ull
+#define CACHE_HOLE 0x7000200000ull
+
+static void WriteCacheProgram(uint8_t* Code) {
+  memset(Code, 0xCC, 0x10000);
+  struct Asm A = {Code, 0};
+  /* A loop calling f 1000 times; f falls through into a point at +0x105 when it is one. */
+  MovImm(&A, RCX, 1000);
+  MovImm(&A, RBX, 0);
+  const uint64_t Top = Here(&A);
+  Push(&A, RCX);
+  MovImm(&A, RDI, 3);
+  MovImm(&A, RSI, 4);
+  CallTo(&A, CACHE_CODE + 0x100);
+  Pop(&A, RCX);
+  AddReg(&A, RBX, RAX);
+  CallTo(&A, CACHE_HOLE + 0x10); /* a point in unmapped memory */
+  AddReg(&A, RBX, RAX);
+  LoopRcx(&A, Top);
+  Hlt(&A);
+  A.At = 0x100;
+  Bytes(&A, "b8 01 00 00 00"); /* mov eax, 1 */
+  Bytes(&A, "83 c0 10");       /* +0x105: add eax, 16 */
+  Ret(&A);
+}
+
+static int RunCachePhase(const char* Dir, int InsidePoint) {
+  uint8_t* Code = mmap((void*)CACHE_CODE, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  uint8_t* Stack = mmap((void*)CACHE_STACK, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (Code == MAP_FAILED || Stack == MAP_FAILED) {
+    return 100;
+  }
+  WriteCacheProgram(Code);
+  fexmac_install_fault_handlers();
+  fexmac_config Config;
+  fexmac_config_init(&Config);
+  Config.code_cache_enabled = 1;
+  Config.code_cache_directory = Dir;
+  fexmac_context* Context = NULL;
+  if (fexmac_context_create(&Config, &Context) != FEXMAC_OK) {
+    return 101;
+  }
+  fexmac_memory_map(Context, CACHE_CODE, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(Context, CACHE_STACK, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_host_call_add(Context, CACHE_HOLE + 0x10, AddHost, NULL);
+  if (InsidePoint) {
+    fexmac_host_call_add(Context, CACHE_CODE + 0x105, AddHost, NULL);
+  }
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = CACHE_CODE;
+  S.gpr[RSP] = CACHE_STACK + 0x8000;
+  SetState(Thread, &S);
+  const fexmac_stop Stop = Run(Thread);
+  S = GetState(Thread);
+  fexmac_translation_counters C;
+  fexmac_translation_counters_init(&C);
+  fexmac_context_get_counters(Context, &C);
+  fexmac_context_flush_cache(Context);
+  printf("  phase (point inside f: %d): stop %s, rbx %" PRIu64 ", compiled %" PRIu64 ", loaded %" PRIu64 "\n", InsidePoint, StopName(Stop.reason),
+         S.gpr[RBX], C.blocks_compiled, C.blocks_loaded);
+  const uint64_t ExpectedRbx = InsidePoint ? 1000ull * (7 + 3 + 4) : 1000ull * (17 + 3 + 4);
+  /* The host call at CACHE_HOLE gets rdi 3, rsi 4 too (left by the guest): +7 a round. */
+  int Bad = Stop.reason != FEXMAC_STOP_HALT || S.gpr[RBX] != ExpectedRbx;
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+  /* exit code: bit 0 wrong result; the counters in the rest */
+  return Bad | (C.blocks_loaded > 0 ? 2 : 0) | (C.blocks_compiled > 0 ? 4 : 0);
+}
+
+static int Phase(const char* Dir, int InsidePoint) {
+  fflush(stdout);
+  const pid_t Child = fork();
+  if (Child == 0) {
+    _exit(RunCachePhase(Dir, InsidePoint));
+  }
+  int Status = 0;
+  waitpid(Child, &Status, 0);
+  return WIFEXITED(Status) ? WEXITSTATUS(Status) : 200;
+}
+
+static void TestCache(void) {
+  char Dir[160];
+  MakeTestTempDir(Dir, sizeof(Dir), "hostcall-cache");
+  int R = Phase(Dir, 0);
+  Check((R & 1) == 0 && (R & 4), "first process: right result, translations compiled (%d)", R);
+  R = Phase(Dir, 0);
+  Check((R & 1) == 0 && (R & 2), "second process: right result with translations loaded from the cache, host calls still made (%d)", R);
+  R = Phase(Dir, 1);
+  Check((R & 1) == 0, "third process: a point registered inside cached code is honoured (the cached block is not used) (%d)", R);
+  R = Phase(Dir, 1);
+  Check((R & 1) == 0 && (R & 2), "fourth: with the point registered, translations made that way are cached and loaded (%d)", R);
+  R = Phase(Dir, 0);
+  Check((R & 1) == 0, "fifth: without it again, blocks that end at the address run its guest code (%d)", R);
+}
+
+/* ---- Self-modifying code around a host call ---- */
+
+static uint8_t* SmcTarget;
+static fexmac_context* SmcContext;
+static fexmac_host_call_action PatchingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  /* Rewrite the instruction right after the call: mov eax, imm32 with a new value. */
+  const uint64_t At = (uint64_t)(uintptr_t)SmcTarget;
+  fexmac_memory_write_begin_ex(SmcContext, At & ~0xFFFull, 0x1000, FEXMAC_WRITE_FORCE, NULL);
+  const uint32_t New = 0x2222;
+  memcpy(SmcTarget + 1, &New, 4);
+  fexmac_memory_write_end(SmcContext, At & ~0xFFFull, 0x1000);
+  Call->rax = 0;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestSmc(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  SmcContext = CreateContext(NULL, NULL);
+  RegisterMem(SmcContext, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(SmcContext, P, PatchingHost, NULL);
+  struct Asm A = {M.Code, 0};
+  /* f: call P; mov eax, 0x1111; ret.  main: call f twice. */
+  const uint64_t F = Here(&A);
+  SubRsp(&A, 8);
+  CallTo(&A, P);
+  SmcTarget = M.Code + A.At;
+  Bytes(&A, "b8 11 11 00 00");
+  AddRsp(&A, 8);
+  Ret(&A);
+  const uint64_t Main = Here(&A);
+  CallTo(&A, F);
+  MovReg(&A, RBX, RAX);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(SmcContext, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, Main, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RBX] == 0x2222,
+        "the host function rewrote the instruction after the call; the guest returns into the new code (rbx %#" PRIx64 ")", GetState(Thread).gpr[RBX]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(SmcContext);
+}
+
+/* ---- Ordering deferred, and creating threads from a host function ---- */
+
+static fexmac_host_call_action SpawningHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)UserData;
+  fexmac_context* Context = fexmac_thread_context(Thread);
+  fexmac_thread* Other = NULL;
+  const fexmac_result A = fexmac_thread_create(Context, &Other);
+  const fexmac_result B = fexmac_context_mark_memory_shared(Context);
+  Call->rax = (A == FEXMAC_OK && B == FEXMAC_OK && !fexmac_context_ordering_deferred(Context)) ? 1 : 0;
+  printf("  create %s, mark shared %s, deferred %d\n", fexmac_result_string(A), fexmac_result_string(B), fexmac_context_ordering_deferred(Context));
+  fexmac_thread_destroy(Other);
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestOrderingDeferred(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  const fexmac_option Options[] = {{"TSOENABLED", "1"}, {"TSODEFERRED", "1"}};
+  Writable(&M);
+  fexmac_context* Context = CreateContextWithOptions(Options, 2, NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, SpawningHost, NULL);
+  struct Asm A = {M.Code, 0};
+  CallTo(&A, P);
+  MovReg(&A, RBX, RAX);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  Check(fexmac_context_ordering_deferred(Context) == 1, "ordering deferred at the start");
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RBX] == 1,
+        "a host function creates a thread and declares memory shared without waiting for itself; ordering is on afterwards");
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ---- 0F 3F (the core's private thunk opcode) is #UD ---- */
+
+static void TestThunkOpcode(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  struct Asm A = {M.Code, 0};
+  Bytes(&A, "0f 3f");
+  for (int i = 0; i < 32; ++i) {
+    B(&A, (uint8_t)i);
+  }
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.signal == SIGILL && Stop.trap_number == 6 && Stop.instruction_address == (uint64_t)(uintptr_t)M.Code,
+        "0F 3F raises #UD, as on x86 (%s, signal %d, trap %u)", StopName(Stop.reason), Stop.signal, Stop.trap_number);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ---- Refusals ---- */
+
+static fexmac_thread* OtherThread;
+static fexmac_result RefusalRun, RefusalCall, RefusalAbandon;
+static fexmac_host_call_action RefusingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Call;
+  (void)UserData;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  RefusalRun = fexmac_thread_run(Thread, &Stop);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = 0x1000;
+  RefusalCall = fexmac_thread_call(OtherThread, &C, &Stop);
+  RefusalAbandon = fexmac_thread_call_abandon(Thread);
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestRefusals(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, RefusingHost, NULL);
+  struct Asm A = {M.Code, 0};
+  CallTo(&A, P);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_thread_create(Context, &OtherThread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT, "ran");
+  CheckResult(RefusalRun, FEXMAC_ERROR_BUSY, "a host function running its own thread with no pending call");
+  CheckResult(RefusalCall, FEXMAC_ERROR_BUSY, "a host function calling into another thread");
+  CheckResult(RefusalAbandon, FEXMAC_ERROR_INVALID_ARGUMENT, "abandoning when the host function made no call");
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.struct_size = 3;
+  fexmac_stop S2;
+  fexmac_stop_init(&S2);
+  CheckResult(fexmac_thread_call(Thread, &C, &S2), FEXMAC_ERROR_INVALID_ARGUMENT, "a call record with a wrong size");
+  fexmac_thread_destroy(OtherThread);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+#ifdef HOSTCALL_HOOKS
+/* ---- The call/return stack after nested calls (test-only build) ---- */
+
+struct CallRetRecord {
+  struct Nest* N;
+  uint64_t Before, After;
+  fexmac_thread* Thread;
+};
+static fexmac_host_call_action CallRetHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct CallRetRecord* R = UserData;
+  R->Before = fexmac_testing_callret_sp(Thread);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = R->N->Recurse; /* a guest function making a leaf call */
+  C.args[0] = 0;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_thread_call(Thread, &C, &Stop);
+  R->After = fexmac_testing_callret_sp(Thread);
+  Call->rax = 5;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestCallRetAfterNesting(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  struct Nest N;
+  memset(&N, 0, sizeof(N));
+  N.Hole = (uint64_t)(uintptr_t)M.Hole;
+  Writable(&M);
+  N.Context = CreateContext(NULL, NULL);
+  RegisterMem(N.Context, &M);
+  struct CallRetRecord R = {&N, 0, 0, NULL};
+  const uint64_t P = N.Hole + 0x100, Leaf = N.Hole + 0x110;
+  fexmac_host_call_add(N.Context, P, CallRetHost, &R);
+  fexmac_host_call_add(N.Context, Leaf, RecurseHost, &N);
+  struct Asm A = {M.Code, 0x1000};
+  WriteNestGuests(&A, &N, Leaf, Leaf);
+  A.At = 0;
+  CallTo(&A, P);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(N.Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 5, "ran");
+  Check(R.Before != 0 && R.Before == R.After, "the call/return stack pointer is the same after a nested call as before it (%#" PRIx64 " / %#" PRIx64 ")",
+        R.Before, R.After);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(N.Context);
+}
+#endif
+
+static const struct Subtest Subtests[] = {
+  {"hc-abi", TestAbi, 0, NULL, NULL, 0},
+  {"hc-loops-options", TestLoops, 0, NULL, NULL, 0},
+  {"hc-register-translated", TestRegisterTranslated, 0, NULL, NULL, 0},
+  {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
+  {"hc-actions-exact-faults", TestActions, 0, NULL, NULL, 0},
+  {"hc-fault-at-call", TestFaultAtCall, 0, NULL, NULL, 0},
+  {"hc-fp-mode", TestFPMode, 0, NULL, NULL, 0},
+  {"hc-cache", TestCache, 0, NULL, NULL, 0},
+  {"hc-smc", TestSmc, 0, NULL, NULL, 0},
+  {"hc-ordering-deferred", TestOrderingDeferred, 0, NULL, NULL, 0},
+  {"hc-thunk-opcode-ud", TestThunkOpcode, 0, NULL, NULL, 0},
+  {"hc-host-fault-recovered", TestHostFault, 0, NULL, NULL, 0},
+  {"hc-host-fault-unhandled", TestHostFaultUnhandled, -1, NULL, "fexmac:", 0},
+  {"tc-top", TestCallTop, 0, NULL, NULL, 0},
+  {"tc-foreign-host-thread", TestCallForeignThread, 0, NULL, NULL, 0},
+  {"tc-pending", TestCallPending, 0, NULL, NULL, 0},
+  {"tc-refusals", TestRefusals, 0, NULL, NULL, 0},
+  {"nest-basic", TestNestBasic, 0, NULL, NULL, 0},
+  {"nest-depth", TestNestDepth, 0, NULL, NULL, 0},
+  {"nest-fault", TestNestFault, 0, NULL, NULL, 0},
+  {"nest-stop-request", TestNestStopRequest, 0, NULL, NULL, 0},
+  {"nest-syscall", TestNestSyscall, 0, NULL, NULL, 0},
+  {"unwind-guest", TestUnwindGuest, 0, NULL, NULL, 0},
+  {"unwind-host", TestUnwindHost, 0, NULL, NULL, 0},
+#ifdef HOSTCALL_HOOKS
+  {"nest-callret", TestCallRetAfterNesting, 0, NULL, NULL, 0},
+#endif
+};
+
+int main(int argc, char** argv) {
+  return RunSubtests(argc, argv, Subtests, sizeof(Subtests) / sizeof(Subtests[0]), 120);
+}

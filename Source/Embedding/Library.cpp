@@ -359,7 +359,7 @@ namespace {
     if (!Thread->Running) {
       return true;
     }
-    return Thread->InCallback && GetCurrentThread() == Thread;
+    return (Thread->InCallback || Thread->InHost.load(std::memory_order_relaxed)) && GetCurrentThread() == Thread;
   }
 
   // The core keeps a private stack of return addresses so that guest `call` and `ret`
@@ -475,7 +475,9 @@ namespace {
         if (!LiveThreads.contains(Thread)) {
           continue;
         }
-        if (Thread->Running && !Thread->InCallback) {
+        // A thread in a host function (InHost, changed under this lock while ordering is
+        // deferred) is in host code like one in its system call callback.
+        if (Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed)) {
           if (Break & BreakOrderingNoWait) {
             continue;
           }
@@ -626,6 +628,9 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
                              bool* Unenforced = nullptr);
 fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Size, bool Begin, uint32_t Flags = 0,
                          uint64_t* FirstUnwritable = nullptr);
+bool GuestLeftCall(fexmac_thread* Thread, uint64_t RSP);
+bool SetUpHostCalls(fexmac_context* Context);
+void TearDownHostCalls(fexmac_context* Context);
 
 void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
   auto* Thread = static_cast<fexmac_thread*>(Frame->Thread->FrontendPtr);
@@ -635,6 +640,14 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
   // there because a `syscall` may carry prefixes (48 0F 05 is three bytes). Done before
   // the callback, so it sees the same rip as the guest's rcx.
   const uint64_t InstructionAddress = Frame->State.rip;
+  // Inside a guest call, guest code that has left the call's frame is stopped here,
+  // before the callback (fexmac.h, "Unwinding").
+  if (GuestLeftCall(Thread, Frame->State.gregs[FEXCore::X86State::REG_RSP])) {
+    LeaveGuestFPMode(Thread);
+    Thread->PendingStop = fexmac_stop {.struct_size = sizeof(fexmac_stop), .reason = FEXMAC_STOP_GUEST_UNWOUND, .instruction_address = InstructionAddress};
+    Frame->InSyscallInfo = 0;
+    LeaveDispatcher(Thread, Frame);
+  }
   Frame->State.rip = Frame->State.gregs[FEXCore::X86State::REG_RCX];
 
   // The system call ended the block (the core's Syscall op does not return to it) and the
@@ -698,6 +711,8 @@ void CallTestMarkHook(uint64_t Start, uint64_t Length) {
 
 using namespace fexmac;
 
+#include "HostCall.inl"
+
 extern "C" {
 
 const char* fexmac_result_string(fexmac_result result) {
@@ -712,6 +727,7 @@ const char* fexmac_result_string(fexmac_result result) {
   case FEXMAC_ERROR_UNSUPPORTED: return "not supported";
   case FEXMAC_ERROR_INTERNAL: return "internal error";
   case FEXMAC_DONE_UNENFORCED: return "done, but the host page keeps the unmapped guest pages accessible";
+  case FEXMAC_ERROR_TOO_DEEP: return "too many guest calls in progress on the thread";
   }
   return "unknown result";
 }
@@ -847,7 +863,14 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
   Context->Syscalls = fextl::make_unique<fexmac::SyscallHandler>(Context);
   Context->CTX->SetSignalDelegator(Context->Delegator.get());
   Context->CTX->SetSyscallHandler(Context->Syscalls.get());
+  // Before InitCore: the thunk handler (host-call points) is part of what the core is
+  // set up with.
+  if (!SetUpHostCalls(Context)) {
+    delete Context;
+    return Fail(FEXMAC_ERROR_OUT_OF_MEMORY, true);
+  }
   if (!Context->CTX->InitCore()) {
+    TearDownHostCalls(Context);
     delete Context;
     return Fail(FEXMAC_ERROR_INIT_FAILED, true);
   }
@@ -905,6 +928,7 @@ fexmac_result fexmac_context_destroy(fexmac_context* context) {
   }
   context->DeadThreads.clear();
   context->CTX.reset();
+  TearDownHostCalls(context);
   context->Syscalls.reset();
   context->Delegator.reset();
   delete[] context->Descriptors;
@@ -1009,7 +1033,7 @@ fexmac_result fexmac_context_mark_memory_shared(fexmac_context* context) {
   // the only way here is a signal handler that interrupted the guest code: that thread
   // would be counted by the switch and then wait for itself (round 2 review). Refused
   // before any lock. Running and InCallback are written by this host thread itself.
-  if (auto* Current = GetCurrentThread(); Current && Current->Running && !Current->InCallback) {
+  if (auto* Current = GetCurrentThread(); Current && Current->Running && !Current->InCallback && !Current->InHost.load(std::memory_order_relaxed)) {
     return FEXMAC_ERROR_BUSY;
   }
   ContextUse Use {context};
@@ -1202,6 +1226,8 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
     // threads for ever in one context grows by that much each time.
     Context->DeadThreads.push_back(thread);
   }
+  thread->Levels.clear();
+  thread->Levels.shrink_to_fit();
   if (thread->CallRetAllocation) {
     ::munmap(thread->CallRetAllocation, thread->CallRetAllocationSize);
     thread->CallRetAllocation = nullptr;
@@ -1277,31 +1303,85 @@ fexmac_result fexmac_thread_set_state(fexmac_thread* thread, const fexmac_x86_st
   return FEXMAC_OK;
 }
 
-fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
-  if (InLogCallback) {
-    return FEXMAC_ERROR_BUSY;
+} // extern "C"
+
+namespace fexmac {
+namespace {
+  void ReturnStop(fexmac_stop* Out, const fexmac_stop& Stop) {
+    if (Out) {
+      const uint32_t Size = Out->struct_size;
+      *Out = Stop;
+      Out->struct_size = Size;
+    }
   }
-  if (stop && !KnownSize(stop)) {
-    return FEXMAC_ERROR_INVALID_ARGUMENT;
-  }
+} // namespace
+
+// fexmac_thread_run (Call null) and fexmac_thread_call. From inside a host function of the
+// thread itself, a call nests and a run continues the innermost pending call that host
+// function made (HostCall.inl); otherwise both run the thread on this host thread.
+fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_call* Call) {
+  bool Inside = false;
   {
     std::lock_guard Lock {RegistryMutex};
     if (!thread || !LiveThreads.contains(thread)) {
       return FEXMAC_ERROR_INVALID_HANDLE;
     }
     // Running any guest thread from inside a system call callback would nest
-    // dispatchers on one host stack.
-    if (thread->Running || InCallbackOnThisHostThread()) {
+    // dispatchers on one host stack; so would running another thread from a host function.
+    auto* Current = GetCurrentThread();
+    if (InCallbackOnThisHostThread() || (Current && Current != thread)) {
       return FEXMAC_ERROR_BUSY;
     }
-    thread->Running = true;
+    if (thread->Running) {
+      if (Current != thread || !pthread_equal(thread->RunHost, pthread_self())) {
+        return FEXMAC_ERROR_BUSY;
+      }
+      Inside = true;
+    } else {
+      thread->Running = true;
+    }
   }
+
+  if (Inside) {
+    // A host function of this thread, or host code a jump took out of one.
+    if (RepairSkipped(thread, HostStackPosition())) {
+      ReturnStop(stop, MakeStop(FEXMAC_STOP_HOST_UNWOUND, thread->Thread->CurrentFrame->State.rip));
+      return FEXMAC_OK;
+    }
+    if (!thread->InHost.load(std::memory_order_relaxed) || !thread->HostFrameCount) {
+      return FEXMAC_ERROR_BUSY;
+    }
+    if (Call) {
+      if (const auto Result = SetUpCall(thread, Call, true); Result != FEXMAC_OK) {
+        return Result;
+      }
+    } else if (thread->Levels.size() <= thread->HostFrames[thread->HostFrameCount - 1].Levels) {
+      // No pending call of this host function to continue.
+      return FEXMAC_ERROR_BUSY;
+    }
+    const fexmac_stop Result = ExecuteNested(thread);
+    ReturnStop(stop, Result);
+    return Result.reason == FEXMAC_STOP_NONE ? FEXMAC_ERROR_INTERNAL : FEXMAC_OK;
+  }
+
   InitializeAllocatorForThisThread();
+  thread->RunHost = pthread_self();
+  thread->RunHostSP = HostStackPosition();
+  thread->HostFrameCount = 0;
 
   // Faults are only claimed for the thread this host thread is running.
   auto* Previous = GetCurrentThread();
   SetCurrentThread(thread);
   thread->PendingStop = {};
+  if (Call) {
+    if (const auto Result = SetUpCall(thread, Call, false); Result != FEXMAC_OK) {
+      SetCurrentThread(Previous);
+      std::lock_guard Lock {RegistryMutex};
+      thread->Running = false;
+      thread->RunHost = {};
+      return Result;
+    }
+  }
   // Marked by an ordering switch that came between this run being entered and now: it has
   // run nothing yet. Then no guest code until every thread that may still be running
   // code made without ordering has left it (Ordering deferred while single-threaded).
@@ -1328,6 +1408,13 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
                                        .reason = FEXMAC_STOP_REQUESTED,
                                        .instruction_address = thread->Thread->CurrentFrame->State.rip};
   } else {
+    // A guest call (just set up, or pending and continued now) runs in this dispatcher.
+    if (!thread->Levels.empty()) {
+      auto& Level = thread->Levels.back();
+      Level.Active = true;
+      Level.HostSP = thread->RunHostSP;
+      Level.SavedReturningStackLocation = thread->Thread->CurrentFrame->ReturningStackLocation;
+    }
     // The guest's floating-point mode from the first block; the host's again after the
     // run, however it ended (EnterGuestFPMode in Internal.h).
     EnterGuestFPMode(thread);
@@ -1336,6 +1423,12 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
     // The run can end (a guest fault, a stop) before a store to write-protected code
     // that was being single-stepped reached the next block.
     FinishCodeWrite(thread);
+    if (!thread->Levels.empty()) {
+      thread->Levels.back().Active = false;
+      if (thread->PendingStop.reason == FEXMAC_STOP_RETURNED) {
+        PopLevel(thread);
+      }
+    }
   }
 
   SetCurrentThread(Previous);
@@ -1348,14 +1441,24 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
       thread->Context->OrderingAcksAtExit.fetch_add(1, std::memory_order_relaxed);
     }
     thread->Running = false;
+    thread->RunHost = {};
   }
 
-  if (stop) {
-    const uint32_t Size = stop->struct_size;
-    *stop = Result;
-    stop->struct_size = Size;
-  }
+  ReturnStop(stop, Result);
   return Result.reason == FEXMAC_STOP_NONE ? FEXMAC_ERROR_INTERNAL : FEXMAC_OK;
+}
+} // namespace fexmac
+
+extern "C" {
+
+fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
+  if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  if (stop && !KnownSize(stop)) {
+    return FEXMAC_ERROR_INVALID_ARGUMENT;
+  }
+  return RunOrCall(thread, stop, nullptr);
 }
 
 fexmac_result fexmac_thread_request_stop(fexmac_thread* thread) {
@@ -1630,6 +1733,10 @@ fexmac_result fexmac_testing_ordering_state(fexmac_context* context, uint32_t* e
 
 void fexmac_testing_break_ordering_switch(uint32_t flags) {
   TestBreakOrdering.store(flags);
+}
+
+uint64_t fexmac_testing_callret_sp(fexmac_thread* thread) {
+  return thread ? thread->Thread->CurrentFrame->State.callret_sp : 0;
 }
 
 void fexmac_testing_set_mark_executable_hook(void (*hook)(uint64_t start, uint64_t length, void* user_data), void* user_data) {

@@ -1218,6 +1218,12 @@ void Decoder::BranchTargetInMultiblockRange() {
       return;
     }
 
+#ifdef __APPLE__
+    // A host-call point after the call is reached by the return, as its own translation.
+    if (CTX->SyscallHandler->HostCallAt(InstEnd)) {
+      return;
+    }
+#endif
     AddBranchTarget(InstEnd);
     BlockInfo.EntryPoints.emplace(InstEnd);
     return;
@@ -1337,6 +1343,13 @@ bool Decoder::InstCanContinue() const {
   if (DecodeInst->PC + DecodeInst->InstSize == NextBlockStartAddress) {
     return false;
   }
+#ifdef __APPLE__
+  // Running on into a host-call point is reaching it: the block ends before it and exits
+  // to it, like a branch. An instruction that only overlaps one runs normally.
+  if (CTX->SyscallHandler->HostCallAt(DecodeInst->PC + DecodeInst->InstSize)) {
+    return false;
+  }
+#endif
 
   if (!(DecodeInst->TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END | FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP))) {
     return true;
@@ -1369,6 +1382,12 @@ void Decoder::AddBranchTarget(uint64_t Target) {
   if (VisitedBlocks.contains(Target)) {
     return;
   }
+#ifdef __APPLE__
+  // Never decoded as part of this unit: a branch to a host-call point leaves it.
+  if (CTX->SyscallHandler->HostCallAt(Target)) {
+    return;
+  }
+#endif
 
   auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
                                       [](const auto& a, uint64_t Address) { return a.Entry < Address; });

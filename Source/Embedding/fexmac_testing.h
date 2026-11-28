@@ -104,6 +104,10 @@ FEXMAC_EXPORT fexmac_result fexmac_testing_ordering_state(fexmac_context* contex
 #define FEXMAC_TESTING_ORDERING_KEEP_CALLRET 4u
 FEXMAC_EXPORT void fexmac_testing_break_ordering_switch(uint32_t flags);
 
+/* The thread's call/return stack pointer as the frame holds it (meaningful while the
+ * thread is stopped or in a host function, where translated code has written it back). */
+FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
+
 #ifdef __cplusplus
 }
 #endif

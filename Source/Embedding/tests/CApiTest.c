@@ -326,7 +326,7 @@ static void TestABI(void) {
   CheckResult(fexmac_context_get_counters(Context, &Counters), FEXMAC_ERROR_INVALID_ARGUMENT, "counters of an unknown (larger) size");
   fexmac_translation_counters_init(&Counters);
   CheckResult(fexmac_context_get_counters(Context, &Counters), FEXMAC_OK, "counters of the known size");
-  Check(fexmac_version() == ((2u << 16) | 1u) && FEXMAC_VERSION_MAJOR == 2, "version 2.1 (2.0 was the first with struct_size)");
+  Check(fexmac_version() == ((2u << 16) | 3u) && FEXMAC_VERSION_MAJOR == 2, "version 2.3 (2.0 was the first with struct_size)");
 
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);

@@ -12,6 +12,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
@@ -21,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <shared_mutex>
 #include <utility>
 
@@ -49,6 +51,10 @@ public:
   // The core reports each guest page it starts translating code from. With SMCCHECKS
   // mtrack and registered memory, the library write-protects the page. Memory.cpp.
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+
+  // Host-call points (HostCall.cpp).
+  uint64_t HostCallAt(uint64_t Address) override;
+  bool HostCallInRange(uint64_t Begin, uint64_t End) override;
 
   // File-backed cache keys (by file and offset) would come from the embedder's file
   // mappings; fexmac has none, so the cache keys guest code by its bytes.
@@ -166,6 +172,82 @@ private:
   std::atomic<bool> TrackingFlag {};
 };
 
+// ---- Host-call points and guest calls (HostCall.cpp) ----
+//
+// A registered point's translation calls HostCallEntry with a HostCallSite (made when the
+// point is first translated, kept until the context is destroyed, so translated code may
+// hold its address). Its Binding is the registration in force (null after removal); a
+// binding is never freed before the context, so a thread that read one may use it.
+struct HostCallBinding {
+  fexmac_host_fn Fn;
+  void* UserData;
+  uint32_t Index;
+};
+struct HostCallSite {
+  uint64_t Address;
+  std::atomic<HostCallBinding*> Binding {};
+  // The library's own return address for guest calls (fexmac_thread_call).
+  bool ReturnPoint {};
+};
+
+class HostCallRegistry {
+public:
+  ~HostCallRegistry();
+  // The core's questions (HLE::SyscallHandler). Any thread, under the core's invalidation
+  // lock (shared) or none.
+  uint64_t TokenAt(uint64_t Address);
+  bool AnyInRange(uint64_t Begin, uint64_t End);
+  bool Any() const {
+    return AnyFlag.load(std::memory_order_acquire);
+  }
+  // Changes, under the core's invalidation lock held exclusively.
+  fexmac_result Add(uint64_t First, uint64_t Stride, uint64_t Count, fexmac_host_fn Fn, void* UserData, uint64_t* SpanEnd);
+  fexmac_result Remove(uint64_t First, uint64_t* SpanEnd);
+  void SetReturnPoint(uint64_t Address);
+
+private:
+  struct Range {
+    uint64_t Stride;
+    uint64_t Count;
+    fexmac_host_fn Fn;
+    void* UserData;
+    HostCallBinding* Single; // the binding of a one-point registration
+  };
+  bool Lookup(uint64_t Address, const Range** Found, uint32_t* Index) const;
+  std::shared_mutex Mutex;
+  std::map<uint64_t, Range> Ranges;   // by first point; spans never overlap
+  std::map<uint64_t, HostCallSite*> Sites;
+  fextl::vector<HostCallBinding*> Bindings;
+  uint64_t ReturnAddress {};
+  std::atomic<bool> AnyFlag {};
+};
+
+// What the core calls a host-call point's translation through (HLE::HostCallThunkName).
+class HostCallThunks final : public FEXCore::ThunkHandler, public FEXCore::Allocator::FEXAllocOperators {
+public:
+  FEXCore::ThunkedFunction* LookupThunk(const FEXCore::IR::SHA256Sum& Name) override;
+};
+
+// One guest call in progress (fexmac_thread_call): what it puts back when it ends.
+struct GuestCallLevel {
+  // The CPUState (as bytes: no alignment needed for the copy).
+  uint8_t Saved[sizeof(FEXCore::Core::CPUState)];
+  uint64_t SavedReturningStackLocation;
+  uint64_t SavedGuestFPCR;
+  // rsp at the function's first instruction (where the return address was pushed).
+  uint64_t EntryRSP;
+  fexmac_guest_call* Call;
+  bool Nested;
+  // Its dispatcher is on the host stack (not pending), from this host stack position.
+  bool Active;
+  bool UnwindCheck;
+  uintptr_t HostSP;
+};
+// One host function in progress.
+struct HostCallFrame {
+  uintptr_t HostSP;
+  uint32_t Levels; // guest calls in progress when it was entered
+};
 } // namespace fexmac
 
 struct fexmac_context {
@@ -227,6 +309,12 @@ struct fexmac_context {
   std::atomic<uint64_t> OrderingAcksAtExit {};
   std::atomic<uint64_t> OrderingAcksAtStart {};
   std::atomic<uint64_t> OrderingWaits {};
+
+  // Host-call points (HostCall.cpp) and the reserved page whose first address is the
+  // return address of guest calls.
+  fexmac::HostCallRegistry HostCalls;
+  fextl::unique_ptr<fexmac::HostCallThunks> Thunks;
+  void* ReturnPage {};
 };
 
 struct fexmac_thread {
@@ -287,6 +375,20 @@ struct fexmac_thread {
   uint64_t GuestFPCR {};
   uint64_t HostFPCR {};
   std::atomic<bool> InGuestFPMode {};
+
+  // Host calls and guest calls (HostCall.cpp). Touched by the host thread running the
+  // thread; InHost (a host function of the thread runs, outside any nested guest call)
+  // is also read under the registry lock by state access and the ordering switch.
+  std::atomic<bool> InHost {};
+  // InHost was set under the registry lock (ordering was deferred at the host call).
+  bool InHostLocked {};
+  fextl::vector<fexmac::GuestCallLevel> Levels;
+  uint32_t HostFrameCount {};
+  fexmac::HostCallFrame HostFrames[FEXMAC_CALL_DEPTH_LIMIT + 1] {};
+  // The host thread inside fexmac_thread_run or a top-level fexmac_thread_call for it, and
+  // its stack position there (for noticing a jump out of a host function).
+  pthread_t RunHost {};
+  uintptr_t RunHostSP {};
 };
 
 namespace fexmac {

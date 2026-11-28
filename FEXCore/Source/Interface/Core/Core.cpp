@@ -571,7 +571,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
 
-  if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
+#ifdef __APPLE__
+  // A host-call point is translated as the call, whatever is mapped there.
+  if (const uint64_t HostCallToken = SyscallHandler->HostCallAt(GuestRIP)) {
+    TotalInstructions = 1;
+    TotalInstructionsLength = 1;
+    Thread->OpDispatcher->HostCallBlock(GuestRIP, HostCallToken);
+    HasCustomIR = true;
+  }
+#endif
+
+  if (!HasCustomIR && HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
     auto Handler = CustomIRHandlers.find(GuestRIP);
     if (Handler != CustomIRHandlers.end()) {
@@ -1128,10 +1138,19 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
 
+#ifdef __APPLE__
+  // A host-call point's translation is not looked up in or stored to the code cache (it
+  // has no guest bytes; GenerateIR makes it). The answer cannot change before this
+  // compile ends: registration takes the invalidation lock exclusively.
+  const bool HostCallPoint = SyscallHandler->HostCallAt(GuestRIP) != 0;
+#else
+  constexpr bool HostCallPoint = false;
+#endif
+
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
-  {
+  if (!HostCallPoint) {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
     if (Hit && !DiskCache.IsValidating()) {
@@ -1229,7 +1248,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   fextl::vector<uint64_t> CodePages;
 
-  if (NeedsAddGuestCodeRanges) {
+  if (HostCallPoint) {
+    // Listed under the guest page of the point, so that invalidating the point (its
+    // registration changing) discards it; the page is not marked as holding code.
+    CodePages.push_back(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK);
+  } else if (NeedsAddGuestCodeRanges) {
     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
     // contain code, inform the frontend so it can setup SMC detection.
     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();

@@ -15,6 +15,7 @@
 #    fexmac_*, for an embedder that signs it and itself with the same Team ID.
 
 set(FEXMAC_SRCS Library.cpp Options.cpp Faults.cpp Memory.cpp)
+set_source_files_properties(Library.cpp PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/HostCall.inl")
 set(FEXMAC_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/exports.txt")
 
 function(fexmac_setup Target)
@@ -126,3 +127,19 @@ target_compile_options(fexmac_syscall_bench PRIVATE -Wall -Wextra -Werror)
 add_dependencies(fexmac_syscall_bench fexmac_bundle)
 target_link_libraries(fexmac_syscall_bench PRIVATE "${FEXMAC_BUNDLE}" c++)
 set_property(TARGET fexmac_syscall_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
+# Host-call points, guest calls and nesting (round 4, task B). fexmac_hostcall_test links
+# like an outside program; fexmac_hostcall_hook_test adds the subtests that need the
+# test-only build. HostCallThrow.cpp throws a C++ exception from a host function.
+foreach(HostCallTarget fexmac_hostcall_test fexmac_hostcall_hook_test)
+  add_executable(${HostCallTarget} tests/HostCallTest.c tests/HostCallThrow.cpp tests/TestSupport.c)
+  set_target_properties(${HostCallTarget} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+  target_include_directories(${HostCallTarget} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(${HostCallTarget} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wshadow -Werror -pedantic>)
+  target_link_libraries(${HostCallTarget} PRIVATE Threads::Threads)
+endforeach()
+add_dependencies(fexmac_hostcall_test fexmac_bundle)
+target_link_libraries(fexmac_hostcall_test PRIVATE "${FEXMAC_BUNDLE}" c++)
+set_property(TARGET fexmac_hostcall_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+target_compile_definitions(fexmac_hostcall_hook_test PRIVATE HOSTCALL_HOOKS=1)
+target_link_libraries(fexmac_hostcall_hook_test PRIVATE fexmac_testing)

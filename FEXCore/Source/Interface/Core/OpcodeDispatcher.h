@@ -376,6 +376,10 @@ public:
   void INTOp(OpcodeArgs);
   void SyscallOp(OpcodeArgs, bool IsSyscallInst);
   void ThunkOp(OpcodeArgs);
+#ifdef __APPLE__
+  // The whole translation of a host-call point (HLE::SyscallHandler::HostCallAt).
+  void HostCallBlock(uint64_t RIP, uint64_t Token);
+#endif
   void LEAOp(OpcodeArgs);
   void NOPOp(OpcodeArgs);
   void RETOp(OpcodeArgs);
