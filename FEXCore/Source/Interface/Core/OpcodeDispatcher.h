@@ -1704,7 +1704,17 @@ private:
 
   [[nodiscard]]
   static bool IsNonTSOReg(MemoryAccessType Access, uint8_t Reg) {
+#ifdef __APPLE__
+    // macOS port (round 4, task A1): accesses with RSP as base are ordered like any other.
+    // Upstream treats them as thread-local and leaves them plain, but another thread can
+    // read or write an object on this thread's stack (completion flags, results handed
+    // back), and x86 orders those accesses too (FEXCoreOrderingTest MP-rsp-*).
+    (void)Access;
+    (void)Reg;
+    return false;
+#else
     return Access == MemoryAccessType::DEFAULT && Reg == X86State::REG_RSP;
+#endif
   }
 
   AddressMode DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, MemoryAccessType AccessType, bool IsLoad);
@@ -2820,7 +2830,47 @@ private:
     return _StoreMemPairAutoTSO(RegClass::FPR, Size, A, Value1, Value2, Align);
   }
 
-  Ref Pop(IR::OpSize Size, Ref SP_RMW) {
+#ifdef __APPLE__
+  // macOS port (round 4, task A1): with scalar ordering on (TSOENABLED, or force-TSO
+  // metadata; not while TSODEFERRED still has it off), the stack accesses of push, pop,
+  // call, ret, enter, leave, pushf, popf and the rest are ordered: a pop is an acquire
+  // load (ldapur; nop slot) followed by the stack pointer update, a push a release store
+  // (nop slot; stlur) at the old stack pointer minus the size, followed by the update.
+  // These are the ordinary LoadMemTSO/StoreMemTSO forms, so the misaligned-access handler
+  // back-patches them like any scalar access, and a fault leaves rsp as before the
+  // instruction. A store needs release ordering (every earlier load and store visible
+  // before it) and a load acquire ordering (before every later access); neither plain
+  // form, nor the pre/post-indexed str/ldr (and the stp/ldp pairs the register allocator
+  // fuses), gives that.
+  bool StackAccessesOrdered() const {
+    return IsTSOEnabled(RegClass::GPR);
+  }
+  Ref PopOrdered(IR::OpSize Size, Ref& SP) {
+    const auto GPRSize = GetGPROpSize();
+    Ref Value = _LoadMemAutoTSO(RegClass::GPR, Size, AddressMode {.Base = SP, .AddrSize = GPRSize, .NonTSO = false});
+    SP = Add(GPRSize, SP, IR::OpSizeToSize(Size));
+    return Value;
+  }
+  Ref PushOrdered(IR::OpSize Size, Ref Value, Ref OldSP) {
+    const auto GPRSize = GetGPROpSize();
+    const int64_t N = IR::OpSizeToSize(Size);
+    if (GPRSize == OpSize::i64Bit) {
+      _StoreMemAutoTSO(RegClass::GPR, Size, AddressMode {.Base = OldSP, .Offset = -N, .AddrSize = GPRSize, .NonTSO = false}, Value);
+      return Sub(GPRSize, OldSP, N);
+    }
+    Ref NewSP = Sub(GPRSize, OldSP, N);
+    _StoreMemAutoTSO(RegClass::GPR, Size, AddressMode {.Base = NewSP, .AddrSize = GPRSize, .NonTSO = false}, Value);
+    return NewSP;
+  }
+#endif
+
+  // Pops into a value, updating SP_RMW (a stack pointer from _RMWHandle) in place.
+  Ref Pop(IR::OpSize Size, Ref& SP_RMW) {
+#ifdef __APPLE__
+    if (StackAccessesOrdered()) {
+      return PopOrdered(Size, SP_RMW);
+    }
+#endif
     Ref Value = _AllocateGPR(false);
     _Pop(Size, SP_RMW, Value);
     return Value;
@@ -2828,13 +2878,21 @@ private:
 
   Ref Pop(IR::OpSize Size) {
     Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
-    Ref Value = _AllocateGPR(false);
-
-    _Pop(Size, SP, Value);
+    Ref Value = Pop(Size, SP);
 
     // Store the new stack pointer
     StoreGPRRegister(X86State::REG_RSP, SP);
     return Value;
+  }
+
+  // Pushes onto the stack at OldSP; returns the new stack pointer.
+  Ref PushValue(IR::OpSize Size, Ref Value, Ref OldSP) {
+#ifdef __APPLE__
+    if (StackAccessesOrdered()) {
+      return PushOrdered(Size, Value, OldSP);
+    }
+#endif
+    return _Push(GetGPROpSize(), Size, Value, OldSP);
   }
 
   Ref VZeroExtendOperand(OpSize Size, X86Tables::DecodedOperand Op, Ref Value) {
@@ -2846,7 +2904,7 @@ private:
 
   void Push(IR::OpSize Size, Ref Value) {
     auto OldSP = LoadGPRRegister(X86State::REG_RSP);
-    auto NewSP = _Push(GetGPROpSize(), Size, Value, OldSP);
+    auto NewSP = PushValue(Size, Value, OldSP);
     StoreGPRRegister(X86State::REG_RSP, NewSP);
     FlushRegisterCache();
   }

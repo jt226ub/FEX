@@ -54,8 +54,15 @@ void OpDispatchBuilder::MOVVectorNTOp(OpcodeArgs, bool IsAVX) {
 
   if (Op->Dest.IsGPR() && Size >= OpSize::i128Bit) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
+#ifdef __APPLE__
+    // macOS port (round 4, task A1): an ordinary vector load, ordered under
+    // VECTORTSOENABLED. On write-back memory x86 orders movntdqa like any load (the
+    // non-temporal hint changes only caching); ldnp was never ordered.
+    Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags, {.Align = OpSize::i8Bit});
+#else
     Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
     auto Src = _VLoadNonTemporal(Size, SrcAddr, 0);
+#endif
 
     if (IsAVX) {
       StoreResultFPR(Op, Src, OpSize::i8Bit, MemoryAccessType::STREAM);

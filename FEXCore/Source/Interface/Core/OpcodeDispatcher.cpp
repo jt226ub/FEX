@@ -427,7 +427,8 @@ void OpDispatchBuilder::POPOp(OpcodeArgs) {
   if (!Op->Dest.IsGPR() && !X86Tables::OperandUsesGPR(Op->Dest, X86State::REG_RSP)) {
     const auto Size = OpSizeFromSrc(Op);
     Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
-    Ref Loaded = _LoadMemGPR(Size, OldSP, Size);
+    // Ordered with scalar ordering on (round 4, task A1).
+    Ref Loaded = _LoadMemGPRAutoTSO(Size, OldSP, Size);
     StoreResultGPR(Op, Loaded);
     StoreGPRRegister(X86State::REG_RSP, Add(OpSize::i64Bit, OldSP, IR::OpSizeToSize(Size)));
     return;
@@ -501,14 +502,15 @@ void OpDispatchBuilder::LEAVEOp(OpcodeArgs) {
   // instruction (macOS embedding library: restartable guest faults).
   {
     Ref RBP = LoadGPRRegister(X86State::REG_RBP);
-    Ref Loaded = _LoadMemGPR(OperandSize, RBP, OperandSize);
+    // Ordered with scalar ordering on (round 4, task A1).
+    Ref Loaded = _LoadMemGPRAutoTSO(OperandSize, RBP, OperandSize);
     StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, RBP, IR::OpSizeToSize(OperandSize)), GPRSize);
     StoreGPRRegister(X86State::REG_RBP, Loaded, OperandSize);
     return;
   }
 #endif
   // First we move RBP in to RSP and then behave effectively like a pop
-  auto SP = _RMWHandle(LoadGPRRegister(X86State::REG_RBP));
+  Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RBP));
   auto NewGPR = Pop(OperandSize, SP);
 
   // Store the new stack pointer
@@ -3127,7 +3129,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
 
   const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
     auto OldSP = LoadGPRRegister(X86State::REG_RSP);
-    auto NewSP = _Push(GPRSize, Size, Src, OldSP);
+    auto NewSP = this->PushValue(Size, Src, OldSP);
 
     // Store the new stack pointer
     StoreGPRRegister(X86State::REG_RSP, NewSP);
@@ -3141,7 +3143,12 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   if (Level > 0) {
     for (uint8_t i = 1; i < Level; ++i) {
       auto MemLoc = Sub(GPRSize, OldBP, i * IR::OpSizeToSize(OperandSize));
+#ifdef __APPLE__
+      // Ordered with scalar ordering on, like the pushes around it (round 4, task A1).
+      auto Mem = _LoadMemGPRAutoTSO(OperandSize, MemLoc, OperandSize);
+#else
       auto Mem = _LoadMemGPR(OperandSize, MemLoc, OperandSize);
+#endif
       NewSP = PushValue(OperandSize, Mem);
     }
     NewSP = PushValue(OperandSize, temp_RBP);

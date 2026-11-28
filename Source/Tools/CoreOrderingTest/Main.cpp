@@ -2473,6 +2473,143 @@ std::vector<LitmusTest> MakeTests() {
     return t;
   };
   T.push_back(Unaligned("MP-split16", "message passing, data and flag cross a 16-byte boundary", D, D.X + 12, D.Y + 28));
+  // The same with the stack instructions (round 4, task A1): a push, pop, call or ret
+  // whose 8 bytes cross 16 takes the alignment fault and is back-patched like any scalar
+  // access (rsp misaligned is legal x86), concurrently on several threads.
+  {
+    auto t = MP("MP-push-split16", "message passing, data and flag pushed across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.MovImm(RAX, FULL);
+        A.Lea(RSP, RBX, D.X + 12 + 8);
+        A.PushReg(RAX);
+        A.Lea(RSP, RBX, D.Y + 28 + 8);
+        A.PushReg(RAX);
+        A.Mov(RSP, RDI);
+      } else {
+        A.Load(RAX, RBX, D.Y + 28);
+        A.Load(RDX, RBX, D.X + 12);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = MP("MP-pop-split16", "message passing, flag and data popped across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X + 12, RAX);
+        A.Store(RBX, D.Y + 28, RAX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.Y + 28);
+        A.PopReg(RAX);
+        A.Lea(RSP, RBX, D.X + 12);
+        A.PopReg(RDX);
+        A.Mov(RSP, RDI);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = MP("MP-call-split16", "message passing, two calls push data and flag across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.X + 12 + 8);
+        const size_t C1 = A.CallFwd();
+        A.Hlt();
+        A.Bind(C1);
+        A.Lea(RSP, RBX, D.Y + 28 + 8);
+        const size_t C2 = A.CallFwd();
+        A.Hlt();
+        A.Bind(C2);
+        A.Mov(RSP, RDI);
+      } else {
+        A.Load(RAX, RBX, D.Y + 28);
+        A.Load(RDX, RBX, D.X + 12);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return (R1[0] ? 2 : 0) * 3 + (R1[1] ? 2 : 0);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    // As MP-ret, with the flag (the return address) across 16 bytes.
+    constexpr int32_t F = D.Y + 28;
+    constexpr int32_t Z = D.Y + 128;
+    auto Fix = std::make_shared<std::pair<size_t, size_t>>();
+    auto t = MP("MP-ret-split16", "message passing, reader returns through a flag across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X, F & ~7, (F & ~7) + 8, Z};
+    t.Pre = [=](Asm& A, int Role) {
+      if (Role == 1) {
+        WarmData(A, Role, D.X);
+        Fix->first = A.LeaRipFwd(RAX);
+        A.Store(RBX, F, RAX);
+        Fix->second = A.LeaRipFwd(RAX);
+        A.Store(RBX, Z, RAX);
+      }
+    };
+    t.Body = [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Load(RCX, RBX, Z);
+        A.StoreImm(RBX, D.X, 1);
+        A.Store(RBX, F, RCX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, F);
+        A.Ret();
+        A.Bind(Fix->first);
+        A.MovImm(RAX, 0);
+        const size_t J = A.JmpFwd();
+        A.Bind(Fix->second);
+        A.MovImm(RAX, 1);
+        A.Bind(J);
+        A.Mov(RSP, RDI);
+        A.Load(RDX, RBX, D.X);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], 1) * 3 + State(R1[1], 1);
+    };
+    t.Off = Expect::Either; // like MP-ret, rare even with emulation off
+    t.PatchedPerRun = 2;    // the ret and the writer's flag store (and the reader's two stores before the barrier)
+    T.push_back(std::move(t));
+  }
   T.push_back(Unaligned("MP-splitline", "message passing, data and flag cross a 128-byte cache line", D, D.X + 124, D.Y + 124));
   {
     // Slots of 32K: the data straddles a 16K host page boundary, the flag a 4K guest one.

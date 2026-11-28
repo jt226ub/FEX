@@ -43,7 +43,10 @@ namespace {
   //    (a return to rip 0 matched an empty entry and branched to host address 0).
   //    With vector ordering, a barrier before fxsave/xsave/fnsave/fnstenv's stores and
   //    after fxrstor/xrstor/frstor/fldenv's loads.
-  constexpr uint32_t PortCacheRevision = 7;
+  // 8: round 4 task A1: with scalar ordering, stack accesses (RSP as base; push, pop,
+  //    call, ret, enter, leave) are acquire loads and release stores; with vector ordering,
+  //    vector accesses through RSP and movntdqa/vmovntdqa loads are ordered too.
+  constexpr uint32_t PortCacheRevision = 8;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
