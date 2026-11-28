@@ -96,6 +96,9 @@ LITERAL_KERNELS = [k for k in ALL_KERNELS if k not in THREAD_KERNELS]
 TSO_ALL = {"TSOENABLED": "1", "VECTORTSOENABLED": "1", "MEMCPYSETTSOENABLED": "1"}
 BASE = {"MAXINST": "500", "MULTIBLOCK": "1"}
 ANY = None  # an allowance: any checksum
+# An allowance for --copy-bytes runs: the kernel reports no recorded checksum (UNRECORDED),
+# and its value must be the same in every build and launch instead.
+SIZED = "sized"
 # The x87 checksum with X87REDUCEDPRECISION=1 (deterministic; recorded from this port).
 X87_REDUCED = {"quick": "7961f3e8d7c11f74", "full": "656e7da3b860426c"}
 
@@ -147,6 +150,12 @@ CONFIGS["tso_on_deferred"] = ({**BASE, **TSO_ALL, "TSODEFERRED": "1"}, {}, "all 
 # The round 2 set and the deferred ordering together.
 CONFIGS["tso_on_r2_deferred"] = ({**CONFIGS["tso_on_r2"][0], "TSODEFERRED": "1"}, {},
                                  "as tso_on_r2, with TSODEFERRED (no ordering until the second guest thread)")
+# Round 3 (task A2): a prefetch-for-store 256 bytes ahead of each ordered vector store
+# (VECTORTSOPREFETCH), alone and with the round 2 set.
+CONFIGS["tso_on_pf256"] = ({**BASE, **TSO_ALL, "VECTORTSOPREFETCH": "256"}, {},
+                           "as tso_on, with a prefetch-for-store 256 bytes ahead of each vector store (VECTORTSOPREFETCH=256)")
+CONFIGS["tso_on_r2_pf256"] = ({**CONFIGS["tso_on_r2"][0], "VECTORTSOPREFETCH": "256"}, {},
+                              "as tso_on_r2, with VECTORTSOPREFETCH=256")
 # One command for the whole round 2 table.
 E2_CONFIGS = ["tso_on", "tso_on_fp64", "tso_on_merge", "tso_on_fp64_merge", "tso_on_wide", "tso_on_r2", "tso_on_deferred",
               "tso_on_r2_deferred", "tso_scalar", "tso_off"]
@@ -169,13 +178,14 @@ def run(cmd, **kw):
     subprocess.run(cmd, check=True, **kw)
 
 
-def build(out):
+def build(out, defines=()):
+    """defines: extra -D flags for kernels.c in every build (--copy-bytes)."""
     os.makedirs(out, exist_ok=True)
     k = os.path.join(SRC, "kernels.c")
     obj_k = os.path.join(out, "kernels-x86_64.o")
     obj_g = os.path.join(out, "platform_guest.o")
     guest = os.path.join(out, "bench-guest.macho")
-    run(["clang", *X86_TARGET, *CFLAGS, "-c", k, "-o", obj_k])
+    run(["clang", *X86_TARGET, *CFLAGS, *defines, "-c", k, "-o", obj_k])
     run(["clang", *X86_TARGET, *CFLAGS, "-c", os.path.join(SRC, "platform_guest.c"), "-o", obj_g])
     run(["clang", *X86_TARGET, "-nostdlib", "-static", "-e", "_bench_entry", "-Wl,-image_base," + GUEST_BASE, "-Wl,-no_pie",
          obj_k, obj_g, "-o", guest])
@@ -189,7 +199,7 @@ def build(out):
     for arch, target in (("x86_64", X86_TARGET), ("arm64", ARM_TARGET)):
         obj = os.path.join(out, f"kernels-{arch}-native.o")
         exe = os.path.join(out, f"bench-{arch}")
-        run(["clang", *target, *CFLAGS, "-c", k, "-o", obj])
+        run(["clang", *target, *CFLAGS, *defines, "-c", k, "-o", obj])
         # The platform file is ordinary hosted C (libc, pthreads).
         run(["clang", *target, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", obj, os.path.join(SRC, "platform_native.c"),
              "-o", exe])
@@ -464,7 +474,11 @@ def check_run(label, r, want, allowed, size, problems, literal=False):
             continue
         if v != "ok":
             wrong += 1
-        if k in allowed:
+        if k in allowed and allowed[k] is SIZED:
+            ok[k] = v == "UNRECORDED"
+            if not ok[k]:
+                problems.append(f"{label}: {k} {v} (a --copy-bytes build records no checksum)")
+        elif k in allowed:
             a = allowed[k]
             ok[k] = v == "ok" if a is ANY else sums.get(k) == a[size]
             if a is not ANY and not ok[k]:
@@ -495,7 +509,7 @@ def main():
     ap.add_argument("--launches", type=int, default=5)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--only", default="", help="comma-separated kernel names")
-    ap.add_argument("--configs", default="", help="comma-separated: " + ",".join(CONFIGS) + "; or e2 for " + ",".join(E2_CONFIGS))
+    ap.add_argument("--configs", default="", help="comma-separated: " + ",".join(CONFIGS) + "; e2 (alone or in the list) stands for " + ",".join(E2_CONFIGS))
     ap.add_argument("--qos", choices=["default", "background"], default="default",
                     help="background runs every build under taskpolicy -b (background QoS, which macOS keeps on the "
                     "efficiency cores of an M-series chip)")
@@ -509,6 +523,10 @@ def main():
                     help="only sample the machine's load for this long and say whether --final would accept it")
     ap.add_argument("--measure-load-own", default="", metavar="COMMAND",
                     help="with --measure-load: run this command as the script's own child meanwhile (it must not count)")
+    ap.add_argument("--copy-bytes", type=int, default=0, metavar="N",
+                    help="a separate measurement: copy_loop with an N-byte working set (a multiple of 4096) instead of 1 MiB, "
+                    "built with -DBENCH_COPY_LOOP_BYTES=N; needs --only copy_loop; its checksum is compared between the builds, "
+                    "not with the recorded one; no startup, contract or literal-mode runs")
     ap.add_argument("--write-docs", action="store_true", help=f"replace the generated block in {os.path.relpath(DOC, ROOT)}")
     args = ap.parse_args()
     if args.measure_load:
@@ -518,14 +536,16 @@ def main():
     if not args.loader:
         ap.error("--loader is required")
 
+    if args.copy_bytes and (args.copy_bytes % 4096 or args.only != "copy_loop" or args.write_docs or args.final or args.quick):
+        sys.exit("--copy-bytes needs a multiple of 4096 and --only copy_loop, and does not go with --write-docs, --final or --quick")
     only = [k for k in args.only.split(",") if k] if args.only else []
     unknown = [k for k in only if k not in ALL_KERNELS]
     if unknown or (args.only and not only):
         sys.exit(f"unknown kernel name(s) in --only: {unknown or args.only}; known: {','.join(ALL_KERNELS)}")
     want = [k for k in ALL_KERNELS if not only or k in only]
     configs = [c for c in (args.configs.split(",") if args.configs else (QUICK_CONFIGS if args.quick else DEFAULT_CONFIGS)) if c]
-    if configs == ["e2"]:
-        configs = list(E2_CONFIGS)
+    # "e2" stands for the round 2 table's configurations, alone or with others after it.
+    configs = [x for c in configs for x in (E2_CONFIGS if c == "e2" else [c])]
     for c in configs:
         if c not in CONFIGS:
             sys.exit(f"unknown configuration {c}")
@@ -535,7 +555,7 @@ def main():
     timeout = args.timeout or (120 if args.quick else 300)
 
     out = os.path.abspath(args.out)
-    guest, natives = build(out)
+    guest, natives = build(out, [f"-DBENCH_COPY_LOOP_BYTES={args.copy_bytes}"] if args.copy_bytes else [])
     loader = os.path.abspath(args.loader)
     if args.hardened:
         hardened = os.path.join(out, "FEXCoreBench-hardened")
@@ -568,11 +588,12 @@ def main():
 
     # label: (command builder taking the program arguments, allowances)
     qos = ["taskpolicy", "-b"] if args.qos == "background" else []
-    builds = [("native-arm64", lambda a: [*qos, natives["arm64"], *a], {})]
+    sized = {"copy_loop": SIZED} if args.copy_bytes else {}
+    builds = [("native-arm64", lambda a: [*qos, natives["arm64"], *a], dict(sized))]
     if have_rosetta:
-        builds.append(("rosetta", lambda a: [*qos, "arch", "-x86_64", natives["x86_64"], *a], {}))
+        builds.append(("rosetta", lambda a: [*qos, "arch", "-x86_64", natives["x86_64"], *a], dict(sized)))
     for c in configs:
-        builds.append((f"fex:{c}", (lambda c: lambda a: [*qos, *fex_cmd(c, a)])(c), CONFIGS[c][1]))
+        builds.append((f"fex:{c}", (lambda c: lambda a: [*qos, *fex_cmd(c, a)])(c), {**CONFIGS[c][1], **sized}))
     labels = [b[0] for b in builds]
 
     sampler = LoadSampler()
@@ -586,17 +607,18 @@ def main():
     probe_labels = [l for l in labels if not l.startswith("fex:") or l == f"fex:{STARTUP_CONFIG}"]
     startup = {l: {"first_launch": None, "later": []} for l in probe_labels}
     for label, cmd_for, _ in builds:
-        if label in startup:
+        if label in startup and not args.copy_bytes:
             r = execute(cmd_for(probe_args), timeout)
             check_run(f"{label} (startup probe)", r, ["calls"], {}, "quick", problems)
             startup[label]["first_launch"] = r["first_result_s"]
 
-    check_contract(loader, natives["contract"], 60, problems)
+    if not args.copy_bytes:
+        check_contract(loader, natives["contract"], 60, problems)
 
     lit_size = ["--quick"] if args.quick else []
     literal_runs = {}
     for label, cmd_for, _ in builds:
-        if label == "native-arm64" or label in (f"fex:{STARTUP_CONFIG}", "fex:tso_off"):
+        if not args.copy_bytes and (label == "native-arm64" or label in (f"fex:{STARTUP_CONFIG}", "fex:tso_off")):
             extra = ["--expect-kernels", str(len(LITERAL_KERNELS))] if label.startswith("fex:") else []
             r = execute(cmd_for(["--literal", *lit_size, *extra]), timeout)
             check_run(f"{label} (literal mode)", r, [], {}, size, problems, literal=True)
@@ -630,7 +652,7 @@ def main():
             bad = sorted(k for k, v in r["ok"].items() if not v)
             print(f"{label} launch {i + 1}: exit {r['exit']}, {len(r['ok'])} kernels" +
                   (f", wrong (allowed): {', '.join(bad)}" if bad else ""), flush=True)
-        if not args.quick:
+        if not args.quick and not args.copy_bytes:
             for label, cmd_for, _ in builds:
                 if label in startup:
                     p = execute(cmd_for(probe_args), timeout)
@@ -644,7 +666,7 @@ def main():
         allowed = next(b[2] for b in builds if b[0] == label)
         for r in results[label]:
             for k, s in r.get("sums", {}).items():
-                if k in allowed:
+                if k in allowed and allowed[k] is not SIZED:
                     continue
                 if k in X87_KERNELS:
                     if label != "native-arm64" and ref_x86.get(k) not in (None, s):
@@ -680,6 +702,7 @@ def main():
         "reps": reps,
         "hardened": args.hardened,
         "qos": args.qos,
+        "copy_bytes": args.copy_bytes,
         "guest_cpus": cpus,
         "cflags": CFLAGS,
         "configs": {c: {"options": CONFIGS[c][0], "what": CONFIGS[c][2]} for c in configs},
@@ -690,7 +713,7 @@ def main():
     slim = {l: [{k: r.get(k) for k in ("launch", "exit", "times", "sums", "verdicts", "ok", "counters", "first_result_s",
                                         "clock_ns", "stderr", "timed_out", "seconds", "cpus")}
                 for r in results[l]] for l in labels}
-    name = "results-quick" if args.quick else "results"
+    name = "results-quick" if args.quick else f"results-copy{args.copy_bytes}" if args.copy_bytes else "results"
     with open(os.path.join(out, name + ".json"), "w") as f:
         json.dump({"meta": meta, "literal": literal_runs, "startup": startup, "summary": summary, "results": slim}, f, indent=1)
     if summary:

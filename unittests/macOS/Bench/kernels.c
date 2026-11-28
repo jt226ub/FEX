@@ -468,8 +468,25 @@ start:
 /* ------------------------------------------------------------------------------- */
 
 #define COPY_BYTES (1u << 20)
-#define DST_BYTES (COPY_BYTES + 128)
-static uint8_t g_src[COPY_BYTES + 128] __attribute__((aligned(64)));
+/* copy_loop's working set. A separate measurement build (macos_bench.py --copy-bytes,
+ * round 3 task A1) defines BENCH_COPY_LOOP_BYTES to copy that many bytes per pass instead,
+ * with the pass count scaled so the bytes copied stay the same (600 MiB) and the
+ * destination checked about as often; its checksum is not the recorded one (it is
+ * compared between the builds instead). Without the definition every macro below has
+ * the value the recorded results were made with, and the object code is unchanged. */
+#ifdef BENCH_COPY_LOOP_BYTES
+#define COPY_LOOP_BYTES ((uint32_t)(BENCH_COPY_LOOP_BYTES))
+#define COPY_LOOP_ITERS (600u * COPY_BYTES / COPY_LOOP_BYTES > 0 ? 600u * COPY_BYTES / COPY_LOOP_BYTES : 1u)
+#define COPY_LOOP_CHECK_EVERY (COPY_BYTES / COPY_LOOP_BYTES > 0 ? COPY_BYTES / COPY_LOOP_BYTES : 1u)
+#define COPY_LOOP_EXPECT(Recorded) 0
+#else
+#define COPY_LOOP_BYTES COPY_BYTES
+#define COPY_LOOP_ITERS 600
+#define COPY_LOOP_EXPECT(Recorded) Recorded
+#endif
+#define COPY_BUF_BYTES (COPY_LOOP_BYTES > COPY_BYTES ? COPY_LOOP_BYTES : COPY_BYTES)
+#define DST_BYTES (COPY_BUF_BYTES + 128)
+static uint8_t g_src[COPY_BUF_BYTES + 128] __attribute__((aligned(64)));
 static uint8_t g_dst[DST_BYTES] __attribute__((aligned(64)));
 
 /* On x86-64 these are the string instructions the translator has to handle. arm64 has
@@ -559,7 +576,7 @@ static void fill_qwords(void* d, uint64_t v, size_t n) {
 static void setup_copy(int quick) {
   (void)quick;
   uint64_t s = 99;
-  for (uint32_t i = 0; i < COPY_BYTES + 128; ++i) {
+  for (uint32_t i = 0; i < COPY_BUF_BYTES + 128; ++i) {
     g_src[i] = (uint8_t)splitmix(&s);
   }
 }
@@ -622,7 +639,7 @@ static uint64_t run_rep_movs(int quick) {
 }
 
 static uint64_t run_copy_loop(int quick) {
-  const uint32_t iters = quick ? 4 : 600;
+  const uint32_t iters = quick ? 4 : COPY_LOOP_ITERS;
   uint64_t h = 0;
   reset_dst();
   uint64_t* d = (uint64_t*)g_dst;
@@ -630,11 +647,18 @@ static uint64_t run_copy_loop(int quick) {
   for (uint32_t k = 0; k < iters; ++k) {
     const uint64_t key = 0x0101010101010101ull * (uint64_t)(k + 1);
     /* Length varies so the vector loop's remainder is exercised too. */
-    const uint32_t n = COPY_BYTES / 8 - k % 3;
+    const uint32_t n = COPY_LOOP_BYTES / 8 - k % 3;
     for (uint32_t i = 0; i < n; ++i) {
       d[i] = s[i] ^ key;
     }
+#ifdef BENCH_COPY_LOOP_BYTES
+    /* iters is a multiple of COPY_LOOP_CHECK_EVERY: the last pass is checked. */
+    if ((k + 1) % COPY_LOOP_CHECK_EVERY == 0) {
+      h = check_dst(h);
+    }
+#else
     h = check_dst(h);
+#endif
   }
   return h;
 }
@@ -1252,7 +1276,7 @@ static const kernel_t g_kernels[] = {
   {"interp", 0, run_interp, 0xf10c7fe37629dfccull, 0x547d7b1b0381003full, 0},
   {"dfa", setup_text, run_dfa, 0xa42a6c91a4f0df58ull, 0x4d918429caa23301ull, 0},
   {"rep_movs", setup_copy, run_rep_movs, 0x9ae8eae483079990ull, 0x7042b482f76ea844ull, 0},
-  {"copy_loop", setup_copy, run_copy_loop, 0x2b1ee526b1c194b6ull, 0xcfed8850c512a070ull, 0},
+  {"copy_loop", setup_copy, run_copy_loop, COPY_LOOP_EXPECT(0x2b1ee526b1c194b6ull), COPY_LOOP_EXPECT(0xcfed8850c512a070ull), 0},
   {"ptr_chase", setup_chase, run_ptr_chase, 0x1a681542e0b02100ull, 0x466db1ae182be898ull, 0},
   {"matmul_f64", setup_matrix, run_matmul_scalar, 0x717a6b1320ae3985ull, 0xf3d00de256019b4aull, 0},
   {"matmul_f32x4", setup_vmatrix, run_matmul_vec4, 0x0e5cf52fdf6fa1d4ull, 0xdab31eba4e7977b5ull, 0},
