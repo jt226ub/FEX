@@ -601,6 +601,21 @@ def main():
     check("cache not used with MEMCPYSETTSOWIDE=1", wide["rc"] == 0 and same and wide.get("compiled", 0) > 0,
           "%s; with an empty cache: %s" % (summary(wide), summary(empty)))
 
+    # VECTORTSOPREFETCH (round 3, A2) with vector ordering on: a cache made with one value
+    # is used again with that value and not with another (1, the store's own address,
+    # against a distance of 256).
+    pf_base = {"FEX_TSOENABLED": "1", "FEX_VECTORTSOENABLED": "1", "FEX_VECTORTSOPREFETCH": "256"}
+    target = os.path.join(work, "vector-prefetch")
+    run(test_cmd, target, pf_base)
+    again = run(test_cmd, target, pf_base)
+    other = run(test_cmd, target, dict(pf_base, FEX_VECTORTSOPREFETCH="1"))
+    empty = run(test_cmd, os.path.join(work, "empty-vector-prefetch"), dict(pf_base, FEX_VECTORTSOPREFETCH="1"))
+    same = all(other.get(k) == empty.get(k) for k in ("compiled", "loaded", "queued"))
+    check("cache made with VECTORTSOPREFETCH=256 (vector ordering on) is used again with it",
+          again["rc"] == 0 and again.get("loaded", 0) > 0 and again.get("compiled") == 0, summary(again))
+    check("cache made with VECTORTSOPREFETCH=256 not used with VECTORTSOPREFETCH=1", other["rc"] == 0 and same and
+          other.get("compiled", 0) > 0, "%s; with an empty cache: %s" % (summary(other), summary(empty)))
+
     # The same database copied under the name another configuration uses.
     target = os.path.join(work, "transplant")
     run(test_cmd, target, {"FEX_TSOENABLED": "1"})

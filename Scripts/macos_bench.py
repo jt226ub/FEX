@@ -156,6 +156,11 @@ CONFIGS["tso_on_pf256"] = ({**BASE, **TSO_ALL, "VECTORTSOPREFETCH": "256"}, {},
                            "as tso_on, with a prefetch-for-store 256 bytes ahead of each vector store (VECTORTSOPREFETCH=256)")
 CONFIGS["tso_on_r2_pf256"] = ({**CONFIGS["tso_on_r2"][0], "VECTORTSOPREFETCH": "256"}, {},
                               "as tso_on_r2, with VECTORTSOPREFETCH=256")
+# The redesigned form (after the review): a prefetch-for-store of each vector store's own
+# address (VECTORTSOPREFETCH=1), which cannot take another thread's line.
+CONFIGS["tso_on_pfown"] = ({**BASE, **TSO_ALL, "VECTORTSOPREFETCH": "1"}, {},
+                           "as tso_on, with a prefetch-for-store of each vector store's own address (VECTORTSOPREFETCH=1)")
+CONFIGS["tso_on_r2_pfown"] = ({**CONFIGS["tso_on_r2"][0], "VECTORTSOPREFETCH": "1"}, {}, "as tso_on_r2, with VECTORTSOPREFETCH=1")
 # One command for the whole round 2 table.
 E2_CONFIGS = ["tso_on", "tso_on_fp64", "tso_on_merge", "tso_on_fp64_merge", "tso_on_wide", "tso_on_r2", "tso_on_deferred",
               "tso_on_r2_deferred", "tso_scalar", "tso_off"]
@@ -634,6 +639,7 @@ def main():
             check_run(f"{label} (filling the cache)", r, want, allowed, size, problems)
             print(f"{label}: cache filled; {r.get('counters')}", flush=True)
     results = {l: [] for l in labels}
+    tiers = cpu_tiers()
     for i in range(launches):
         order = builds[i % len(builds):] + builds[:i % len(builds)]
         for label, cmd_for, allowed in order:
@@ -650,7 +656,9 @@ def main():
                 problems.append(f"{label} launch {i + 1}: cold cache compiled {c['compiled']}, queued {c['queued']}")
             results[label].append(r)
             bad = sorted(k for k, v in r["ok"].items() if not v)
-            print(f"{label} launch {i + 1}: exit {r['exit']}, {len(r['ok'])} kernels" +
+            launch_cpus = f", guest threads on CPUs {','.join(map(str, r['cpus']))} ({tier_counts(r['cpus'], tiers)})" \
+                if r.get("cpus") else ""
+            print(f"{label} launch {i + 1}: exit {r['exit']}, {len(r['ok'])} kernels{launch_cpus}" +
                   (f", wrong (allowed): {', '.join(bad)}" if bad else ""), flush=True)
         if not args.quick and not args.copy_bytes:
             for label, cmd_for, _ in builds:
@@ -703,6 +711,9 @@ def main():
         "hardened": args.hardened,
         "qos": args.qos,
         "copy_bytes": args.copy_bytes,
+        "logical_cpus": sum(t["cpus"] for t in tiers) or os.cpu_count(),
+        "cpu_tiers": tiers,
+        "guest_cpus_per_launch": {l: [r.get("cpus", []) for r in results[l]] for l in labels if l.startswith("fex:")},
         "guest_cpus": cpus,
         "cflags": CFLAGS,
         "configs": {c: {"options": CONFIGS[c][0], "what": CONFIGS[c][2]} for c in configs},
@@ -766,15 +777,59 @@ def measure_load(args):
     return 0 if ok else 2
 
 
+def sysctl(name):
+    r = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def cpu_tiers():
+    """The core types in hw.perflevel order (0 is the fastest), each with its name, its
+    number of logical CPUs and the range of CPU numbers it takes. The CPU numbers are
+    assigned from the slowest type up on the machines measured (M4: Efficiency 0-5,
+    Performance 6-9; M6: Efficiency 0-5, Super 6-7, Performance 8-11). That order is an
+    observation (r3-reports/M6-core-map.md), not an interface."""
+    try:
+        n = int(sysctl("hw.nperflevels") or "0")
+    except ValueError:
+        n = 0
+    tiers = []
+    for i in range(n):
+        try:
+            tiers.append({"level": i, "name": sysctl(f"hw.perflevel{i}.name") or f"perflevel{i}",
+                          "cpus": int(sysctl(f"hw.perflevel{i}.logicalcpu") or "0")})
+        except ValueError:
+            pass
+    # CPU numbers: the slowest type first. On the M6 the Super cores (level 0) come before
+    # the Performance cores (level 1) in the numbering, after the Efficiency cores.
+    order = sorted(tiers, key=lambda t: -t["level"])
+    if len(order) == 3:
+        order = [order[0], order[2], order[1]]
+    first = 0
+    for t in order:
+        t["first"], first = first, first + t["cpus"]
+    return tiers
+
+
 def machine_name():
     try:
-        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-        p = subprocess.run(["sysctl", "-n", "hw.perflevel0.logicalcpu"], capture_output=True, text=True).stdout.strip()
-        e = subprocess.run(["sysctl", "-n", "hw.perflevel1.logicalcpu"], capture_output=True, text=True).stdout.strip()
-        mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip()) >> 30
-        return f"{chip}, {p} performance + {e} efficiency cores, {mem} GB"
+        chip = sysctl("machdep.cpu.brand_string")
+        mem = int(sysctl("hw.memsize")) >> 30
+        tiers = cpu_tiers()
+        if not tiers:
+            return f"{chip}, {mem} GB"
+        types = " + ".join(f"{t['cpus']} {t['name']}" for t in tiers)
+        return f"{chip}, {types} cores ({sum(t['cpus'] for t in tiers)} in all), {mem} GB"
     except (OSError, ValueError):
         return platform.machine()
+
+
+def tier_counts(cpus, tiers):
+    """How many of the CPU numbers in cpus belong to each core type, as text."""
+    parts = []
+    for t in sorted(tiers, key=lambda t: t["first"]):
+        n = sum(1 for c in cpus if t["first"] <= c < t["first"] + t["cpus"])
+        parts.append(f"{t['name']} {n}")
+    return ", ".join(parts)
 
 
 def summarise(results, labels, startup, want):
@@ -844,12 +899,16 @@ def markdown(meta, s, labels):
                  f"(at most {load.get('other_cores_max')}) during the run.")
     else:
         o.append(f"**PROVISIONAL** numbers: other work was loading the machine (other processes used "
-                 f"{load.get('other_cores_mean')} cores on average, at most {load.get('other_cores_max')}, of 10; "
+                 f"{load.get('other_cores_mean')} cores on average, at most {load.get('other_cores_max')}, of {meta.get('logical_cpus', 10)}; "
                  f"load average {load.get('loadavg_mean')} on average). They show the shape, not final values.")
     o += ["", f"{meta['machine']}, macOS {meta['macos']}, {meta['clang']}; commit `{meta['git']}`; "
           f"{meta['started']} to {meta['finished']}. {meta['launches']} launches per build and configuration, interleaved, "
           f"each with one warm-up and {meta['reps']} timed runs per kernel. Cells: median of the launch medians in ms "
           "[lowest-highest launch median]. Ratios are to Rosetta 2's median (below 1: faster than Rosetta 2).", ""]
+    if meta.get("cpu_tiers") and meta.get("guest_cpus"):
+        o.append("Where FEX's guest threads ran (CPU numbers seen at system calls, all launches; per core type): " +
+                 "; ".join(f"`{c}` {tier_counts(v, meta['cpu_tiers'])}" for c, v in meta["guest_cpus"].items()) + ".")
+        o.append("")
     o.append("FEX configurations (all with `MAXINST=500 MULTIBLOCK=1` unless stated):")
     o.append("")
     for c, v in meta["configs"].items():
@@ -993,7 +1052,7 @@ def summary_markdown(meta, s, labels):
     status = "**FINAL**" if meta["status"] == "FINAL" else "**PROVISIONAL**"
     o.append(f"{status} measurement of `{meta['git']}`, {meta['started']}: other processes kept "
              f"{load.get('other_cores_mean')} cores busy on average (at most {load.get('other_cores_max')}) of the "
-             f"machine's 10; load average {load.get('loadavg_mean')}." +
+             f"machine's {meta.get('logical_cpus', 10)}; load average {load.get('loadavg_mean')}." +
              ("" if meta["status"] == "FINAL" else " Provisional numbers show the shape, not final values."))
     o.append("")
     names = [("tso_on", "all ordering on (`tso_on`), like for like with Rosetta 2's hardware TSO"),

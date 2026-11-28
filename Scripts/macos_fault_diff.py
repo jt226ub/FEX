@@ -268,6 +268,31 @@ def assemble(src, d, tag="t"):
     raise RuntimeError("no .text")
 
 
+# Round 3 (task A, from the independent review): vector stores that fault on the
+# inaccessible or read-only test page (aligned, misaligned, crossing into it, 8/4/32-byte
+# forms), and stores that do not fault but whose VECTORTSOPREFETCH target lies on that page
+# (immediate offset, register index, large displacement, 32-byte, x87). They matter only with
+# --option VECTORTSOENABLED=1 --option VECTORTSOPREFETCH=...; a prefetch that faulted (or was
+# a real load) would make them differ. A build whose prefetch is an ldr fails them.
+CASES += [
+    ("pft-vstore-a-ro", "FAULT: movdqa [r15], xmm1\nhlt", 1),
+    ("pft-vstore-a-none", "FAULT: movdqa [r15], xmm1\nhlt", 0),
+    ("pft-vstore-mis-ro", "FAULT: movdqu [r15+7], xmm1\nhlt", 1),
+    ("pft-vstore-cross-none", "FAULT: movups [r14], xmm1\nhlt", 0),
+    ("pft-vstore-cross1-ro", "FAULT: movdqu [r15-1], xmm1\nhlt", 1),
+    ("pft-vstore-cross15-none", "FAULT: movdqu [r15-15], xmm1\nhlt", 0),
+    ("pft-movq-store-ro", "FAULT: movq [r15], xmm1\nhlt", 1),
+    ("pft-movss-cross-ro", "FAULT: movss [r15-2], xmm1\nhlt", 1),
+    ("pft-ystore-cross-none", "FAULT: vmovdqu [r15-16], ymm1\nhlt", 0),
+    ("pft-before-none", "movdqa [r15-16], xmm1\nmovups [r15-200], xmm2\nFAULT: mov rax, [r15]\nhlt", 0),
+    ("pft-before-ro", "movdqa [r15-16], xmm1\nmovups [r15-8+0-8], xmm2\nFAULT: mov [r15], rax\nhlt", 1),
+    ("pft-regidx-none", "mov rax, -16\nmovdqu [r15+rax], xmm1\nmov rcx, -2\nmovdqu [r15+rcx*8], xmm2\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("pft-ymm-before-none", "vmovdqu [r15-32], ymm1\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("pft-bigdisp-none", "lea rax, [r15-0x3000]\nmovdqu [rax+0x2ff0], xmm1\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("pft-x87-before-none", "fldpi\nfstp qword ptr [r15-8]\nFAULT: mov rbx, [r15]\nhlt", 0),
+]
+
+
 def run(tool, path, mb, tso, prot, resume=False, env=None):
     e = dict(os.environ)
     e.update(env or {})

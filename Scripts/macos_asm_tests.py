@@ -41,12 +41,14 @@ MODES = {
 # The four modes run by default. The modes after them are jit_500_tso with one of the round
 # 2 vector-ordering experiments on (VECTORTSOSPLIT, TSOBARRIERMERGE); run them with --modes.
 DEFAULT_MODES = list(MODES)
-# Round 3 (task A2): pf256 is the prefetch-for-store beside ordered vector stores
-# (VECTORTSOPREFETCH=256).
+# Round 3 (task A2): the prefetch-for-store beside ordered vector stores, of the store's own
+# address (pfown, VECTORTSOPREFETCH=1) and 256 bytes ahead (pf256).
 for _name, _extra in (("split", {"FEX_VECTORTSOSPLIT": "3"}), ("merge", {"FEX_TSOBARRIERMERGE": "1"}),
                       ("split_merge", {"FEX_VECTORTSOSPLIT": "3", "FEX_TSOBARRIERMERGE": "1"}),
                       ("pf256", {"FEX_VECTORTSOPREFETCH": "256"}),
-                      ("split_merge_pf256", {"FEX_VECTORTSOSPLIT": "3", "FEX_TSOBARRIERMERGE": "1", "FEX_VECTORTSOPREFETCH": "256"})):
+                      ("split_merge_pf256", {"FEX_VECTORTSOSPLIT": "3", "FEX_TSOBARRIERMERGE": "1", "FEX_VECTORTSOPREFETCH": "256"}),
+                      ("pfown", {"FEX_VECTORTSOPREFETCH": "1"}),
+                      ("split_merge_pfown", {"FEX_VECTORTSOSPLIT": "3", "FEX_TSOBARRIERMERGE": "1", "FEX_VECTORTSOPREFETCH": "1"})):
     MODES["jit_500_tso_" + _name] = {**MODES["jit_500_tso"], **_extra}
 # The self-modifying-code mode is stated: none for every test but the SelfModifyingCode
 # ones (full, or mtrack with --smc), so results do not follow fexmac's default (which
