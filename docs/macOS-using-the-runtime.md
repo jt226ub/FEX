@@ -104,3 +104,7 @@ Say which machine, macOS version and library version (`fexmac_version`), the opt
 use, the stop record if there is one, and the smallest guest code that shows it. Do not
 attach game files, firmware or keys, or more guest code than the few instructions
 involved. `CONTRIBUTING.md` says how a report becomes a test.
+
+Crash reports from the runtime are planned to be sent automatically by default, with a
+switch to turn them off. That is not built yet; `docs/macOS-maintenance-automation.md`
+describes it.
