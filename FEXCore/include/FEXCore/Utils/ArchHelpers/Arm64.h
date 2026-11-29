@@ -34,4 +34,14 @@ enum class UnalignedHandlerType {
 [[nodiscard]]
 FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
+
+#ifdef __APPLE__
+// Tests (fexmac_testing_set_block_placement): while Remainder is 0 to 112 (a multiple of
+// 16), every block the translator stores or loads from the code cache starts at an
+// address that is Remainder modulo 128 (the M6's cache-line size), so a test can put a
+// given instruction pair across a 128-byte line. -1 (the default) leaves placement alone.
+// Costs one relaxed load per stored block.
+FEX_DEFAULT_VISIBILITY void SetBlockPlacementForTesting(int Remainder);
+FEX_DEFAULT_VISIBILITY int GetBlockPlacementForTesting();
+#endif
 } // namespace FEXCore::ArchHelpers::Arm64

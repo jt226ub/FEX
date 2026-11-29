@@ -18,6 +18,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CPUID.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -1808,6 +1809,10 @@ fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, in
   }
   context->CTX->FailCodeBufferGuardsForTesting(count);
   return FEXMAC_OK;
+}
+
+void fexmac_testing_set_block_placement(int remainder) {
+  FEXCore::ArchHelpers::Arm64::SetBlockPlacementForTesting(remainder);
 }
 
 void fexmac_testing_code_buffer_use(fexmac_thread* thread, uint64_t* used, uint64_t* usable) {

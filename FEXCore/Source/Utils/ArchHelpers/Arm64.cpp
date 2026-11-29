@@ -2349,5 +2349,17 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   return std::nullopt;
 }
 
+#ifdef __APPLE__
+namespace {
+  std::atomic<int> BlockPlacementForTesting {-1};
+}
+void SetBlockPlacementForTesting(int Remainder) {
+  BlockPlacementForTesting.store(Remainder >= 0 && Remainder < 128 && Remainder % 16 == 0 ? Remainder : -1, std::memory_order_relaxed);
+}
+int GetBlockPlacementForTesting() {
+  return BlockPlacementForTesting.load(std::memory_order_relaxed);
+}
+#endif
+
 
 } // namespace FEXCore::ArchHelpers::Arm64

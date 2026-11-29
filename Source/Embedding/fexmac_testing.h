@@ -120,6 +120,11 @@ FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
  * the process started: only while ordering emulation is in effect. */
 FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest);
 
+/* Every block translated or loaded from the code cache from now on starts at an address
+ * that is `remainder` modulo 128 (0 to 112, a multiple of 16; -1 to stop), so that a test
+ * can place an instruction pair across a 128-byte line (fexmac_backpatch_test). */
+FEXMAC_EXPORT void fexmac_testing_set_block_placement(int remainder);
+
 #ifdef __cplusplus
 }
 #endif

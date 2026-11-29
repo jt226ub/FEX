@@ -271,3 +271,11 @@ if (FEXMAC_NASM)
   target_link_libraries(fexmac_example_first_embedder PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
   set_property(TARGET fexmac_example_first_embedder APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
 endif()
+
+# The misaligned back-patch (round 5, 1a): the translator-level cross-modification test
+# ("gap") and the stub tests. Linked against the fexmac_testing build.
+add_executable(fexmac_backpatch_test tests/BackPatchTest.c tests/TestSupport.c)
+set_target_properties(fexmac_backpatch_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_include_directories(fexmac_backpatch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_backpatch_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
+target_link_libraries(fexmac_backpatch_test PRIVATE fexmac_testing)
