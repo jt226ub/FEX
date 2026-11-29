@@ -229,6 +229,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void FailCodeBufferAllocationsForTesting(int Count) = 0;
 
   /**
+   * @brief Tests: the guard page mappings of the next Count code buffers fail (the
+   * kernel refuses them), as a real failure to place a guard would.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void FailCodeBufferGuardsForTesting(int Count) = 0;
+
+  /**
    * @brief Tests: the bytes used and usable in the code buffer the thread writes to, and
    * setting the bytes used (16-byte aligned, at most the usable size).
    */

@@ -246,6 +246,9 @@ public:
   void FailCodeBufferAllocationsForTesting(int Count) override {
     FailuresForTesting = Count;
   }
+  void FailCodeBufferGuardsForTesting(int Count) override {
+    GuardFailuresForTesting = Count;
+  }
   void GetCodeBufferUse(FEXCore::Core::InternalThreadState* Thread, uint64_t* Used, uint64_t* Usable) const override;
   void SetCodeBufferUsedForTesting(FEXCore::Core::InternalThreadState* Thread, uint64_t Used) override;
 #endif

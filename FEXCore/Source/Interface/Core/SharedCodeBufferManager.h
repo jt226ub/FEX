@@ -35,7 +35,9 @@ struct CodeBuffer {
 
 #ifdef __APPLE__
   // SimulateMapFailure (tests): behave as if mmap had failed with ENOMEM.
-  CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure = false);
+  // FailGuardForTesting (tests): the guard page's mmap is made at a misaligned address,
+  // so the kernel itself refuses it (EINVAL) and the real failure path runs.
+  CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure = false, bool FailGuardForTesting = false);
 #else
   CodeBuffer(size_t Size, bool ShouldBeNamed);
 #endif
@@ -175,6 +177,8 @@ public:
   bool TryAllocateFirst();
   // Tests: the next Count code buffer allocations fail, as if mmap had failed.
   int FailuresForTesting {};
+  // Tests: the next Count code buffers' guard page mappings fail (refused by the kernel).
+  int GuardFailuresForTesting {};
 #endif
 
 private:

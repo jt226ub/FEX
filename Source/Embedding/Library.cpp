@@ -1621,6 +1621,15 @@ fexmac_result fexmac_testing_fail_code_buffers(fexmac_context* context, int coun
   return FEXMAC_OK;
 }
 
+fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, int count) {
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  context->CTX->FailCodeBufferGuardsForTesting(count);
+  return FEXMAC_OK;
+}
+
 void fexmac_testing_code_buffer_use(fexmac_thread* thread, uint64_t* used, uint64_t* usable) {
   thread->Thread->CTX->GetCodeBufferUse(thread->Thread, used, usable);
 }

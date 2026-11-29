@@ -182,3 +182,9 @@ target_compile_options(fexmac_cache_identity_helper_static PRIVATE -Wall -Wextra
 target_link_libraries(fexmac_cache_identity_helper_static PRIVATE fexmac)
 add_dependencies(fexmac_library_test fexmac_cache_identity_helper_static)
 
+# The round 4 tests that need the test-only hooks (fexmac_testing build).
+add_executable(fexmac_library_hook_test tests/LibraryHookTest.c tests/TestSupport.c)
+set_target_properties(fexmac_library_hook_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_include_directories(fexmac_library_hook_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_library_hook_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
+target_link_libraries(fexmac_library_hook_test PRIVATE fexmac_testing)
