@@ -151,6 +151,20 @@ namespace {
     }
   }
 
+  // The child of a fork sometimes starts with its thread's MAP_JIT memory writable and not
+  // executable, although the forking thread had it executable: the first jump into
+  // translated code (the dispatcher) then dies with SIGBUS, an instruction-abort
+  // permission fault. Seen in about 1 child in 200 (fexmac_c_test cache-fork: 5 of 1,000)
+  // and reproduced without the library: a program that maps MAP_JIT code, forks and
+  // calls the code in the child loses 9 of 5,000 children, and none of 5,000 when the
+  // child first calls pthread_jit_write_protect_np(1) (round 4, A7). macOS documents no
+  // fork rule for this per-thread state, so the library sets it in every child: from a
+  // pthread_atfork child handler (registered with the first context) and in
+  // fexmac_after_fork. Async-signal-safe (it is a per-thread register write).
+  void ProtectJITInForkChild() {
+    pthread_jit_write_protect_np(1);
+  }
+
   bool InCallbackOnThisHostThread() {
     auto* Current = GetCurrentThread();
     return Current && Current->InCallback;
@@ -829,6 +843,9 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
 
   InstallLogging(config->log, config->log_user_data);
   InitializeAllocatorForThisThread();
+  // Every fork child, with or without fexmac_before_fork/_after_fork (ProtectJITInForkChild).
+  static pthread_once_t AtForkOnce = PTHREAD_ONCE_INIT;
+  pthread_once(&AtForkOnce, [] { pthread_atfork(nullptr, nullptr, ProtectJITInForkChild); });
 
   // Library defaults first, so the embedder's options override them.
   ParsedOptions Parsed {
@@ -1170,6 +1187,10 @@ fexmac_result fexmac_before_fork(fexmac_context* context) {
 fexmac_result fexmac_after_fork(fexmac_context* context, int child) {
   if (!context || context != ForkingContext.load()) {
     return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  if (child) {
+    // See ProtectJITInForkChild (also run by the atfork handler; harmless twice).
+    ProtectJITInForkChild();
   }
   context->CTX->UnlockAfterFork(nullptr, child != 0);
   context->Memory.Mutex.unlock();

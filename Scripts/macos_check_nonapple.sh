@@ -17,25 +17,36 @@ OV="$(mktemp -d)"
 TMPS=()
 cleanup() { rm -rf "$OV"; rm -f "${TMPS[@]}"; }
 trap cleanup EXIT INT TERM
-mkdir -p "$OV/FEXCore/Core" "$OV/Interface/Core/JIT" "$OV/Interface/Core/X86Tables"
-strip_apple "$ROOT/FEXCore/include/FEXCore/Core/CoreState.h" "$OV/FEXCore/Core/CoreState.h"
-strip_apple "$ROOT/FEXCore/Source/Interface/Core/JIT/JITClass.h" "$OV/Interface/Core/JIT/JITClass.h"
-strip_apple "$ROOT/FEXCore/Source/Interface/Core/OpcodeDispatcher.h" "$OV/Interface/Core/OpcodeDispatcher.h"
-strip_apple "$ROOT/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h" "$OV/Interface/Core/X86Tables/X86Tables.h"
-R="$ROOT/FEXCore/Source/Interface/Core"
+mkdir -p "$OV/FEXCore/Core" "$OV/FEXCore/HLE" "$OV/Interface/Core/JIT" "$OV/Interface/Core/X86Tables" "$OV/Interface/Context"
+# Public headers the port changes (angle includes).
+for h in Core/CoreState.h Core/CPUID.h Core/HostFeatures.h Core/Context.h HLE/SyscallHandler.h; do
+  strip_apple "$ROOT/FEXCore/include/FEXCore/$h" "$OV/FEXCore/$h"
+done
+# Internal headers the port changes (quoted includes, rewritten below to reach the overlay).
+INTERNAL=(Interface/Core/JIT/JITClass.h Interface/Core/OpcodeDispatcher.h Interface/Core/X86Tables/X86Tables.h Interface/Core/Frontend.h
+  Interface/Core/DiskCache.h Interface/Core/SharedCodeBufferManager.h Interface/Core/CPUID.h Interface/Context/Context.h)
+REWRITE=()
+for h in "${INTERNAL[@]}"; do
+  strip_apple "$ROOT/FEXCore/Source/$h" "$OV/$h"
+  REWRITE+=(-e "s|#include \"$h\"|#include <$h>|")
+done
+S="$ROOT/FEXCore/Source"
 bad=0
 cd "$BUILD"
-for f in JIT/MemoryOps.cpp JIT/BranchOps.cpp JIT/MiscOps.cpp JIT/JIT.cpp OpcodeDispatcher.cpp OpcodeDispatcher/AVX_128.cpp Core.cpp CPUID.cpp Frontend.cpp; do
-  src="$R/$f"; tmp="${src%.cpp}.nonapple_check.cpp"; TMPS+=("$tmp")
+for f in Interface/Core/JIT/MemoryOps.cpp Interface/Core/JIT/BranchOps.cpp Interface/Core/JIT/MiscOps.cpp Interface/Core/JIT/JIT.cpp \
+  Interface/Core/OpcodeDispatcher.cpp Interface/Core/OpcodeDispatcher/AVX_128.cpp Interface/Core/Core.cpp Interface/Core/CPUID.cpp \
+  Interface/Core/Frontend.cpp Interface/Core/DiskCache.cpp Interface/Core/SharedCodeBufferManager.cpp Interface/Context/Context.cpp; do
+  src="$S/$f"; tmp="${src%.cpp}.nonapple_check.cpp"; TMPS+=("$tmp")
   strip_apple "$src" "$tmp"
   # Quoted includes resolve next to the source first: make the overlaid ones angle includes.
-  sed -i '' -e 's|#include "Interface/Core/JIT/JITClass.h"|#include <Interface/Core/JIT/JITClass.h>|' \
-    -e 's|#include "Interface/Core/OpcodeDispatcher.h"|#include <Interface/Core/OpcodeDispatcher.h>|' \
-    -e 's|#include "Interface/Core/X86Tables/X86Tables.h"|#include <Interface/Core/X86Tables/X86Tables.h>|' "$tmp"
-  C=$(ninja -t commands "FEXCore/Source/CMakeFiles/FEXCore_object.dir/Interface/Core/$f.o" | tail -1)
+  sed -i '' "${REWRITE[@]}" "$tmp"
+  C=$(ninja -t commands "FEXCore/Source/CMakeFiles/FEXCore_object.dir/$f.o" | tail -1)
   C=$(echo "$C" | sed 's/ -MD -MT [^ ]* -MF [^ ]*//; s/ -o [^ ]*\.o / -o \/dev\/null /')
   C="${C//$src/$tmp}"
   C="${C/ -I/ -I$OV -I}"
+  # Linux names the macOS system headers lack, for the Linux branches this now reaches
+  # (the getcpu fallback in MiscOps.cpp).
+  C="$C -DSYS_getcpu=168"
   if out=$(eval "$C -fsyntax-only" 2>&1); then
     echo "ok   $f"
   else

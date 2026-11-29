@@ -22,7 +22,7 @@ if [ "${#dylibs[@]}" -eq 0 ]; then
   echo "no libFEXCore dylib found under $build"
   bad=1
 fi
-files=(${dylibs[@]+"${dylibs[@]}"} "$build/Bin/FEXCoreSmokeTest" "$build/Bin/FEXCoreThreadTest" "$build/Bin/FEXCoreASMTestRunner" "$build/Bin/FEXCoreOrderingTest" "$build/Bin/FEXCoreOrderingSwitchTest" "$build/Bin/FEXCoreMutexWakeTest" "$build/Bin/FEXCoreBench" "$build/Bin/FEXCoreCacheTest" "$build/Bin/fexmac_c_test" "$build/Bin/fexmac_hook_test" "$build/Bin/fexmac_hostcall_test" "$build/Bin/fexmac_hostcall_hook_test" "$build/Bin/fexmac_hostcall_bench")
+files=(${dylibs[@]+"${dylibs[@]}"} "$build/Bin/FEXCoreSmokeTest" "$build/Bin/FEXCoreThreadTest" "$build/Bin/FEXCoreASMTestRunner" "$build/Bin/FEXCoreOrderingTest" "$build/Bin/FEXCoreOrderingSwitchTest" "$build/Bin/FEXCoreMutexWakeTest" "$build/Bin/FEXCoreBench" "$build/Bin/FEXCoreCacheTest" "$build/Bin/fexmac_c_test" "$build/Bin/fexmac_hook_test" "$build/Bin/fexmac_library_test" "$build/Bin/fexmac_library_hook_test" "$build/Bin/fexmac_syscall_bench" "$build/Bin/fexmac_cache_identity_helper_a" "$build/Bin/fexmac_cache_identity_helper_variant" "$build/Bin/fexmac_hostcall_test" "$build/Bin/fexmac_hostcall_hook_test" "$build/Bin/fexmac_hostcall_bench")
 
 allowed='^[[:space:]]*(/usr/lib/libSystem\.B\.dylib|/usr/lib/libc\+\+\.1\.dylib|@rpath/libFEXCore\.dylib|@rpath/libfexmac\.dylib) '
 for f in "${files[@]}"; do
