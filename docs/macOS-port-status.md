@@ -310,7 +310,7 @@ again still gives x86's result, and the 4K-within-16K rule in its last row.
 | Scratch-buffer restart | `scratch-guard-disarmed-after-translation`, `scratch-overflow-*`; `CodeBufferOverflow` | pass |
 | Self-modifying code by page protection | `smc-*`, `split-lock-on-code-page`, `SelfModifyingCode/*` with `--smc mtrack`, the harness's write-protection path | pass; **the default once memory is registered** (no memory registered: nothing detected, as before package D); writes through aliases and to non-writable guest pages sharing a host page with writable ones are not seen |
 | Stopping a thread from another thread | `stop-*`, `stop-rep-movs`, `stop-rep-movs-string-tso`, `stop-rep-movs-string-tso-wide` | pass; median 4 to 6 us request to return; also inside a long `rep movs`/`stos` (32 MB, thousands of stops, registers exact at each, final memory x86's), with string ordering off, on, and on with `MEMCPYSETTSOWIDE` (25 shapes each: forward and backward, skewed sources, every element size, overlaps either side of the wide path's limit) |
-| Guest fault with correct guest state | `fault-*`, `guest-*`, `Scripts/macos_fault_diff.py` (368 programs, each also with three flag preludes, x 4 modes x 4 ways including the get/set-state round trip) | **exact, and running again gives x86's result, for loads, stores, push/pop/call/ret, `pop [m]`, `leave`, `enter`, every read-modify-write form on memory (also locked and misaligned), `xadd`/`cmpxchg`, vector and x87 accesses, 16- and 32-byte stores across a page, and every `rep` string form part-way (also with fs:/gs:), with x86's fault address**; RFLAGS at the fault is the pre-instruction value, every flag; 3 memory-at-the-fault differences remain in `fault_diff_known.txt`: a 32-byte store whose lower page faults, an 80-bit x87 store whose upper page faults (round 2 review), `fxsave` across a page |
+| Guest fault with correct guest state | `fault-*`, `guest-*`, `Scripts/macos_fault_diff.py` (368 programs at 1.0, 709 since the round 4 integration, each also with three flag preludes, x 4 modes x 4 ways including the get/set-state round trip) | **exact, and running again gives x86's result, for loads, stores, push/pop/call/ret, `pop [m]`, `leave`, `enter`, every read-modify-write form on memory (also locked and misaligned), `xadd`/`cmpxchg`, vector and x87 accesses, 16- and 32-byte stores across a page, and every `rep` string form part-way (also with fs:/gs:), with x86's fault address**; RFLAGS at the fault is the pre-instruction value, every flag; the at-fault differences that remain are in `fault_diff_known.txt` (8 since the final review of round 4: a 32-byte store whose lower page faults, `fxsave` across a page, and six masked-move and gather cases) |
 | 4K protections within a 16K host page | `memory-arguments` | refused unless `FEXMAC_PROT_ALLOW_UNENFORCED`; accepted ones are counted and NOT enforced (guard pages, read-only next to writable, SMC protection of the non-writable page): the 1.0 limit, stated in `fexmac.h` and the embedding document with the sound scheme as future work |
 
 How (all macOS-only, `__APPLE__`): a full register-cache flush and x87 stack sync before
@@ -1082,6 +1082,14 @@ report (tasks A1 and A8).
 
 ## Guest program and benchmark (criteria 7 and 8)
 
+**Note for anyone validating against Rosetta 2** (final review of round 4, reproducers
+`round1-work/review-r4-final/cx/t2.s` and `t3.s` in the umbrella's working directory):
+Rosetta 2 computes a failing `cmpxchg`'s flags as memory minus the accumulator and
+zero-extends RAX after a successful 32-bit `cmpxchg`. This port follows the Intel SDM
+(accumulator minus memory, as Bochs and QEMU do; the accumulator is not written on
+success). Not verified on real x86 hardware. Rosetta 2 is therefore not a reference for
+`cmpxchg` flags or for that RAX.
+
 `unittests/macOS/Bench/` holds a benchmark written for the port: 18 kernels (CRC and
 hashing, sorting, an interpreter with indirect jumps and calls, a state machine, the
 string instructions including overlapping and direction-flag copies, a vector copy,
@@ -1709,6 +1717,20 @@ names.
 - **Fixed: masked vector loads and stores, gathers and `rep cmps`'s rsi load were plain with
   every ordering setting on** (since 1.0, upstream's code; the review of round 4): ordered
   now ("Known limits"; `MP-vmaskmov-*`, `MP-vpgather`, `MP-repcmps-rsi` failed before).
+- **Fixed, from the final review of round 4** (each with fault-differential cases that
+  failed before; all but the last two also on 1.0): a failing `lock cmpxchg8b` across into a
+  read-only page did not fault and a succeeding one ended the process (the misaligned-atomic
+  check sized CASP wrongly: `x1-8b-cross4-*`); a misaligned `cmpxchg16b` ended the process
+  instead of a guest #GP(0) (`x1-16b-mis-gp*`); `enter` with nesting, a far call and the
+  80-bit x87 store wrote part of their data before a fault (`x2-*`, `rvw-fstp-tbyte-*`);
+  `maskmovq`/`maskmovdqu` loaded and stored all their bytes (a masked-off byte on an
+  inaccessible page faulted, and unselected bytes were rewritten under other threads:
+  `msk-maskmov*-off-none`) and their flags at a fault were not canonical; a fault after
+  `emms` gave the x87 tags from before it with `SMCCHECKS none` (`mmx-emms-*`); a strong
+  definition of the translator build identity linked with the plain static core was taken
+  for it (`fexmac_library_test` `static_forged`). Documented, not fixed: masked moves and
+  gathers at a fault ("Known limits"); destroy after an `munmap` the library was not told
+  about may change whatever is mapped there (`fexmac.h`).
 - **Fixed: `iretq` whose SS pop faulted reported the popped rsp** (a regression of the
   ordered stack forms, found by the review of round 4), **`enter` with nesting whose second
   push faulted left rbp at the new frame** (since 1.0; the resumed run went wrong), and a
@@ -1789,11 +1811,14 @@ Of memory ordering (criterion 5):
 
 Of fault handling (criterion 4, met with documented limits):
 
-- At a guest fault, memory differs from x86 in three cases: a 32-byte store whose lower
-  page faults has already written its upper half, an 80-bit x87 store (`fstp m80`) whose
-  upper page faults has already written its lower 8 bytes (found by the round 2 review,
-  the same on 1.0), and `fxsave` across a page (`fault_diff_known.txt`). Running again
-  gives x86's result.
+- At a guest fault, the state differs from x86 in these cases (`fault_diff_known.txt`,
+  8 entries): a 32-byte store whose lower page faults has already written its upper half;
+  `fxsave` across a page; a 256-bit masked load whose upper half faults has written its
+  lower half into the destination, a masked store the lanes below the faulting one, and a
+  gather its completed elements without clearing their mask bits (final review of round 4;
+  also on 1.0). Running again gives x86's result in each. (The 80-bit x87 store, `enter`
+  with nesting and a far call wrote part of their data before a fault until the final
+  review of round 4.)
 - Self-modifying code is not detected for writes through aliased mappings, or at all when
   no guest memory is registered (the embedder then calls `fexmac_invalidate`). (A write to
   a non-writable guest page that shares a host page with a writable one is detected since
