@@ -857,21 +857,22 @@ ordinary guest faults (it did on standard error).
 
 **Cost.** Nothing in generated code for pages that are not byte-checked. At a run's start,
 two atomic loads; in the fault handler, one load before the limit check; when
-translating, a call per guest-code read (`GuardedCopy`) and a table lookup of at most eight
-guest pages either way per block (`QueryGuestExecutableRange` is asked for every block,
-because whether a page is byte-checked can change between blocks), and no kernel query.
-Before the review the library asked the kernel's region map three times per translation
-on registered memory and once on unregistered memory: with one block per translation
-(`TR_INDIRECT=1` in the review's `TrBench.c`, every indirect target, return target and
-called function in real code), 1.3 to 1.6 µs per block became 3.1 to 3.8 µs on one
-thread and 5.2 to 5.4 µs became 21.8 to 26.3 µs wall on 8 (the review measured; the
-author's own benchmark put about 500 blocks in one translation and so measured nothing).
-Now, alternated with `macos/v1`, three rounds, load 14 to 16 (`r5-logs/1b/trbench-review-
-tool.log`): one thread 1.16 to 1.20 µs (`macos/v1`) and 1.25 to 1.30 µs (this branch) on
-registered memory, 1.17 to 1.22 and 1.22 to 1.27 on unregistered memory; eight threads on
-registered RWX memory 5.70 to 5.73 and 6.19 to 6.29 µs wall (the difference there is the
-byte checks of self-modifying-code detection with several threads, "Self-modifying code"
-below), on unregistered memory 5.63 to 5.68 and 5.70 to 5.77. Measured figures: the port
+translating, a call per guest-code read (`GuardedCopy`) and no kernel query. The frontend
+keeps its cached executable range across blocks while the library's epoch
+(`SyscallHandler::ExecutableRangeEpoch`, raised by registrations, the no-read limit bit,
+the byte-check mark with one thread, and the guest thread count) stays the same. Before the
+review the library asked the kernel's region map three times per translation on registered
+memory and once on unregistered memory: with one block per translation (`TR_INDIRECT=1` in
+the review's `TrBench.c`: every indirect target, return target and called function in real
+code), 1.3 to 1.6 µs per block became 3.1 to 3.8 µs on one thread and 5.2 to 5.4 µs became
+21.8 to 26.3 µs wall on 8 (the review measured; the author's own benchmark put about 500
+blocks in one translation and so measured nothing). Now, alternated with `macos/v1`, three
+rounds each (`r5-logs/1b/trbench-review-tool-epoch.log` and the final eight-thread run):
+one thread, registered memory, ratio of means 1.007 (wall) and 1.004 (CPU); unregistered
+1.024 and 1.020; eight threads unregistered 0.999; eight threads on registered RWX code
+5.45 to 5.52 µs against 5.58 to 5.69 (3%: these blocks are byte-checked, the price of
+self-modifying-code detection with several threads, "Self-modifying code" below).
+Measured figures: the port
 status document, "Guest memory changed outside the library".
 
 **Tests.** `fexmac_memory_test` (linked like `fexmac_c_test`): `mc-mprotect-same-thread`,

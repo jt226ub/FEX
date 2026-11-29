@@ -410,12 +410,15 @@ before the limit check, and at translation a guarded call per guest-code read an
 lookup per block, no kernel query (round 5's first version made three region queries per
 translation; with one block per translation that cost 2 to 4 times the translation time,
 review of 1b, D2). With one translation per block (the review's `TrBench.c`,
-`TR_INDIRECT=1`, alternated, load 14 to 16, `r5-logs/1b/trbench-review-tool.log`):
-`macos/v1` 1.16 to 1.20 us per block, this branch 1.25 to 1.30 on one thread with
-registered memory; 1.17 to 1.22 against 1.22 to 1.27 unregistered; eight threads 5.70 to
-5.73 against 6.19 to 6.29 us wall on registered RWX code (the byte checks of
-self-modifying-code detection with several threads), 5.63 to 5.68 against 5.70 to 5.77
-unregistered.
+`TR_INDIRECT=1`, alternated, three rounds, load 7 to 13,
+`r5-logs/1b/trbench-review-tool-epoch.log`): one thread, ratio to `macos/v1` 1.007 on
+registered and 1.024 on unregistered memory; eight threads 0.999 unregistered and 1.03 on
+registered RWX code (byte-checked with several threads). Self-modifying workload
+(`r5-logs/1b/smc-bench-final.log`): one thread 1.5 to 6% slower, two threads 2.4 times
+faster than `macos/v1` (and right); the instruction tests' SMC cases under `mtrack` 0.99 to
+1.03 (`asm-smc-mtrack-cost.log`). Headline at scalar ordering against `macos/v1`
+(`r5-logs/1b/headline-final`, 3 x 5 launches, load 9 to 10, not quiet): 1.014 +- 0.048
+(95%), median 0.985.
 
 ## x86 memory ordering between threads
 
