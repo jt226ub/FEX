@@ -18,6 +18,9 @@ $end_info$
 #include <FEXCore/fextl/string.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <algorithm>
+#include <bit>
+
 #include "git_version.h"
 
 #include <cstring>
@@ -118,6 +121,22 @@ static uint32_t GetCPUID_Syscall() {
   return CPU;
 }
 
+#ifdef __APPLE__
+namespace {
+  thread_local uint32_t HostThreadVirtualCPU {};
+  uint32_t GetCPUID_Virtual() {
+    return HostThreadVirtualCPU;
+  }
+} // namespace
+} // namespace FEXCore
+
+void FEXCore::CPUID::SetHostThreadVirtualCPU(uint32_t CPU) {
+  HostThreadVirtualCPU = CPU;
+}
+
+namespace FEXCore {
+#endif
+
 struct CPUFamily {
   uint32_t Stepping         : 4;
   uint32_t Model            : 4;
@@ -171,8 +190,11 @@ void CPUIDEmu::SetupHostHybridFlag() {
   PerCPUData.resize(Cores);
 
   uint64_t MIDR {};
+  // With a guest CPU count other than the host's (HostFeatures::GuestLogicalCPUs), the
+  // guest's CPUs take the host's MIDRs in turn.
+  const size_t HostCores = std::max<size_t>(CTX->HostFeatures.CPUMIDRs.size(), 1);
   for (size_t i = 0; i < Cores; ++i) {
-    auto NewMIDR = CTX->HostFeatures.CPUMIDRs[i];
+    auto NewMIDR = CTX->HostFeatures.CPUMIDRs.empty() ? 0 : CTX->HostFeatures.CPUMIDRs[i % HostCores];
     if (MIDR != 0 && MIDR != NewMIDR) {
       // CPU mismatch, claim hybrid
       Hybrid = true;
@@ -460,7 +482,13 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_0h(uint32_t Leaf) const {
   Res.edx = CPUID_VENDOR_AMD2;
   Res.ecx = CPUID_VENDOR_AMD3;
 #else
+#ifdef __APPLE__
+  // Up to 0x1F, so that a guest finds the V2 topology leaf (the leaves in between that
+  // this does not implement read as zero: not supported).
+  Res.eax = 0x1F;
+#else
   Res.eax = 0x16; // Let's say we are a Skylake
+#endif
   Res.ebx = CPUID_VENDOR_INTEL1;
   Res.edx = CPUID_VENDOR_INTEL2;
   Res.ecx = CPUID_VENDOR_INTEL3;
@@ -545,7 +573,11 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_01h(uint32_t Leaf) const {
             (1 << 25) | // SSE
             (1 << 26) | // SSE2
             (0 << 27) | // Self Snoop
+#ifdef __APPLE__
+            ((Cores > 1) << 28) | // (HTT) More than one logical processor: EBX[23:16] is valid
+#else
             (1 << 28) | // (HTT) Max APIC IDs reserved field is valid
+#endif
             (1 << 29) | // Thermal monitor
             (0 << 30) | // Reserved
             (0 << 31);  // Pending break enable
@@ -902,6 +934,32 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
 
   return Res;
 }
+
+#ifdef __APPLE__
+// Extended topology (also used for the V2 leaf 0x1F). One package of Cores logical CPUs,
+// one thread per core: level 0 is SMT (1 thread, no id bits), level 1 is the core level
+// (Cores CPUs in ceil(log2(Cores)) id bits), then the end. EDX is the x2APIC id of the
+// guest thread asking, the same number as leaf 1's APIC id, rdtscp's TSC_AUX and rdpid.
+FEXCore::CPUID::FunctionResults CPUIDEmu::Function_0Bh(uint32_t Leaf) const {
+  FEXCore::CPUID::FunctionResults Res {};
+  constexpr uint32_t LevelTypeSMT = 1;
+  constexpr uint32_t LevelTypeCore = 2;
+  if (Leaf == 0) {
+    Res.eax = 0; // Shift to the next level's id: no SMT bits
+    Res.ebx = 1; // Logical processors at this level
+    Res.ecx = (LevelTypeSMT << 8) | Leaf;
+  } else if (Leaf == 1) {
+    Res.eax = FEXCore::ilog2(std::bit_ceil(Cores));
+    Res.ebx = Cores;
+    Res.ecx = (LevelTypeCore << 8) | Leaf;
+  } else {
+    // Invalid level: EAX and EBX zero, ECX[7:0] the level asked for.
+    Res.ecx = Leaf & 0xFF;
+  }
+  Res.edx = GetCPUID();
+  return Res;
+}
+#endif
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_0Dh(uint32_t Leaf) const {
   // Leaf 0
@@ -1394,7 +1452,12 @@ CPUIDEmu::CPUIDEmu(const FEXCore::Context::ContextImpl* ctx)
   : CTX {ctx}
   , SupportsCPUIndexInTPIDRRO {CTX->HostFeatures.SupportsCPUIndexInTPIDRRO != 0}
   , GetCPUID {GetCPUID_Syscall} {
-  Cores = CTX->HostFeatures.CPUMIDRs.size();
+  Cores = CTX->HostFeatures.GuestLogicalCPUs ? CTX->HostFeatures.GuestLogicalCPUs : CTX->HostFeatures.CPUMIDRs.size();
+#ifdef __APPLE__
+  // Leaf 4 has 6 bits for the core count, so at most 64 (the embedder's explicit count
+  // is limited to that too).
+  Cores = std::clamp<uint32_t>(Cores, 1, 64);
+#endif
 
   // Setup some state tracking
   SetupHostHybridFlag();
@@ -1405,6 +1468,9 @@ CPUIDEmu::CPUIDEmu(const FEXCore::Context::ContextImpl* ctx)
   if (SupportsCPUIndexInTPIDRRO) {
     GetCPUID = GetCPUID_TPIDRRO;
   }
+#endif
+#ifdef __APPLE__
+  GetCPUID = GetCPUID_Virtual;
 #endif
 }
 } // namespace FEXCore

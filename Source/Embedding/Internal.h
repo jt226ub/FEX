@@ -162,6 +162,12 @@ public:
   // Number of writes to write-protected code handled (statistics, relaxed).
   std::atomic<uint64_t> CodeWriteFaults {};
 
+  // When the context is destroyed: every host page the library changed for its own
+  // purposes (write-protected for translated code, or made writable by a
+  // FEXMAC_WRITE_FORCE window still open) gets the protection its registration gives it
+  // again. Pages never registered, and the rest, are not touched.
+  void RestoreRegisteredProtections();
+
 private:
   uint8_t* Chunk(uint64_t Address, bool Create);
   static constexpr size_t ChunkCount = AddressLimit >> ChunkShift;
@@ -259,6 +265,12 @@ struct fexmac_context {
 
   fexmac_syscall_fn SyscallFn {};
   void* SyscallUserData {};
+
+  // The logical CPU count the guest is told (fexmac_config.guest_cpu_count, or the host's)
+  // and the next number to hand out when every one is taken (fexmac_thread_create, under
+  // ThreadsMutex).
+  uint32_t GuestCPUCount {};
+  uint32_t NextSharedCPU {};
 
   // One descriptor table for every thread, used as both GDT and LDT. Every selector a
   // guest can load reads a present-but-null descriptor instead of memory past the end.
@@ -389,6 +401,8 @@ struct fexmac_thread {
   // its stack position there (for noticing a jump out of a host function).
   pthread_t RunHost {};
   uintptr_t RunHostSP {};
+  // The guest's logical CPU number (fexmac_config.guest_cpu_count), fixed at creation.
+  uint32_t VirtualCPU {};
 };
 
 namespace fexmac {

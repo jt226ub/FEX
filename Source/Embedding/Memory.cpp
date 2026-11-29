@@ -170,6 +170,31 @@ int GuestMemory::HostProtection(uint64_t HostPageAddress, bool IgnoreCodeProtect
   return Host;
 }
 
+void GuestMemory::RestoreRegisteredProtections() {
+  if (!Chunks) {
+    return;
+  }
+  std::lock_guard Lock {Mutex};
+  for (size_t i = 0; i < ChunkCount; ++i) {
+    const uint8_t* Chunk = Chunks[i].load(std::memory_order_acquire);
+    if (!Chunk) {
+      continue;
+    }
+    for (size_t h = 0; h < HostBytesPerChunk; ++h) {
+      if (Chunk[GuestBytesPerChunk + h] & HostCodeProtected) {
+        const uint64_t HostPageAddress = (static_cast<uint64_t>(i) << ChunkShift) + h * HostPage;
+        ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+        SetCodeProtected(HostPageAddress, false);
+      }
+    }
+  }
+  for (const auto& [HostPageAddress, Count] : Forced) {
+    ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+  }
+  Forced.clear();
+  Writers.clear();
+}
+
 int GuestMemory::ReduceProtection(uint64_t Address, uint64_t Size, int Prot) {
   ProtectionChanges.fetch_add(1, std::memory_order_seq_cst);
   while (Emulations.load(std::memory_order_seq_cst) != 0) {
@@ -452,8 +477,29 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
     return {0, 0, false};
   }
   const bool Writable = Memory.Page(Page) & FEXMAC_PROT_WRITE;
+  // A page the guest may not write on a host page another guest page makes writable
+  // (FEXMAC_PROT_ALLOW_UNENFORCED, or a partial unmap): the host page is writable, and
+  // translating code from this page does not write-protect it (MarkGuestExecutableRange
+  // protects only for guest-writable code), so a store the guest makes to it (one x86
+  // would refuse with a fault) changes the code unseen. With write protection as the
+  // detection (SMCCHECKS mtrack), blocks from such a page check their bytes before every
+  // instruction instead (as SMCCHECKS full does everywhere); round 4, A6.
+  const auto HostWritable = [&](uint64_t Other) {
+    const uint64_t HostPage = Other & ~HostPageMask;
+    for (uint64_t Guest = HostPage; Guest < HostPage + GuestMemory::HostPage; Guest += GuestMemory::GuestPage) {
+      const uint8_t Info = Memory.Page(Guest);
+      if ((Info & GuestMemory::Mapped) && (Info & FEXMAC_PROT_WRITE)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto CheckCode = [&](uint64_t Other) {
+    return Context->WriteProtectCode && !(Memory.Page(Other) & FEXMAC_PROT_WRITE) && HostWritable(Other);
+  };
+  const bool Check = CheckCode(Page);
   const auto Same = [&](uint64_t Other) {
-    return Executable(Other) && ((Memory.Page(Other) & FEXMAC_PROT_WRITE) != 0) == Writable;
+    return Executable(Other) && ((Memory.Page(Other) & FEXMAC_PROT_WRITE) != 0) == Writable && CheckCode(Other) == Check;
   };
   // The frontend caches the range and asks again when it leaves it; a few pages either
   // way are enough to avoid asking for every page of a large block.
@@ -467,6 +513,7 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
     End += GuestMemory::GuestPage;
   }
   FEXCore::HLE::ExecutableRangeInfo Info {Begin, End - Begin, Writable};
+  Info.CheckCode = Check;
   return Info;
 }
 

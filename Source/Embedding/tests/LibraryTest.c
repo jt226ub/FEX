@@ -11,6 +11,16 @@
 
 extern const struct Subtest FPModeSubtests[];
 extern const size_t FPModeSubtestCount;
+extern const struct Subtest CPUCountSubtests[];
+extern const size_t CPUCountSubtestCount;
+extern const struct Subtest DestroyProtSubtests[];
+extern const size_t DestroyProtSubtestCount;
+extern const struct Subtest CacheIdentitySubtests[];
+extern const size_t CacheIdentitySubtestCount;
+extern const struct Subtest MixedPageSubtests[];
+extern const size_t MixedPageSubtestCount;
+extern const struct Subtest SentSignalSubtests[];
+extern const size_t SentSignalSubtestCount;
 
 int main(int argc, char** argv) {
   const struct {
@@ -18,6 +28,11 @@ int main(int argc, char** argv) {
     size_t Count;
   } Groups[] = {
     {FPModeSubtests, FPModeSubtestCount},
+    {CPUCountSubtests, CPUCountSubtestCount},
+    {DestroyProtSubtests, DestroyProtSubtestCount},
+    {CacheIdentitySubtests, CacheIdentitySubtestCount},
+    {MixedPageSubtests, MixedPageSubtestCount},
+    {SentSignalSubtests, SentSignalSubtestCount},
   };
   size_t Total = 0;
   for (size_t i = 0; i < sizeof(Groups) / sizeof(Groups[0]); ++i) {

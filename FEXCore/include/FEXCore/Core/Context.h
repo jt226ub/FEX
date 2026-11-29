@@ -229,6 +229,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void FailCodeBufferAllocationsForTesting(int Count) = 0;
 
   /**
+   * @brief Tests: the guard page mappings of the next Count code buffers fail (the
+   * kernel refuses them), as a real failure to place a guard would.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void FailCodeBufferGuardsForTesting(int Count) = 0;
+
+  /**
    * @brief Tests: the bytes used and usable in the code buffer the thread writes to, and
    * setting the bytes used (16-byte aligned, at most the usable size).
    */
@@ -259,6 +265,12 @@ public:
    * bit 2 string instructions. For tests.
    */
   FEX_DEFAULT_VISIBILITY virtual uint32_t GetEffectiveTSOEmulation() const = 0;
+
+  /**
+   * @brief The code cache's machine and process bucket hashes, once known (false if the
+   * cache is off or the build could not be identified).
+   */
+  FEX_DEFAULT_VISIBILITY virtual bool GetCacheBucketIdentity(uint64_t* Machine, uint64_t* Process) const = 0;
 #endif
 
   /**
@@ -284,4 +296,17 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoBackpatcherBlock(uint64_t BlockEntry) = 0;
 private:
 };
+
+#ifdef __APPLE__
+/**
+ * @brief The translator's own build identity in the standalone archive (a hash of its
+ * prelinked object, FEXCoreTranslatorBuildID); false (and zeros) in other forms.
+ */
+FEX_DEFAULT_VISIBILITY bool ReadTranslatorBuildID(uint8_t Out[32]);
+/**
+ * @brief Whether something identifies the translator's build apart from the program it
+ * is linked into: the archive's build identity, or the core being in its own image.
+ */
+FEX_DEFAULT_VISIBILITY bool TranslatorBuildIdentified();
+#endif
 } // namespace FEXCore::Context

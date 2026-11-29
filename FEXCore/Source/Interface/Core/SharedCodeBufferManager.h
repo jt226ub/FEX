@@ -14,6 +14,7 @@ $end_info$
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -35,7 +36,9 @@ struct CodeBuffer {
 
 #ifdef __APPLE__
   // SimulateMapFailure (tests): behave as if mmap had failed with ENOMEM.
-  CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure = false);
+  // FailGuardForTesting (tests): the guard page's mmap is made at a misaligned address,
+  // so the kernel itself refuses it (EINVAL) and the real failure path runs.
+  CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure = false, bool FailGuardForTesting = false);
 #else
   CodeBuffer(size_t Size, bool ShouldBeNamed);
 #endif
@@ -175,11 +178,19 @@ public:
   bool TryAllocateFirst();
   // Tests: the next Count code buffer allocations fail, as if mmap had failed.
   int FailuresForTesting {};
+  // Tests: the next Count code buffers' guard page mappings fail (refused by the kernel).
+  int GuardFailuresForTesting {};
 #endif
 
 private:
+  // Read by every thread that translates and at every thread's creation, replaced by
+  // whichever thread finds the current buffer full: guarded by LatestMutex (a
+  // shared_ptr copied while another thread assigns it is a data race; round 4, A7).
+  // Held only to read or replace the pointer and while a replacement buffer is made.
+  std::mutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
 
+  // With LatestMutex held.
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size, bool AllowFailure = false);
 
   bool NameJITBuffers {true};

@@ -348,7 +348,7 @@ namespace DiskCache {
 
   private:
     bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
-    uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
+    uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher, bool CheckCode = false);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool ReadingDiskCache {};
@@ -391,6 +391,17 @@ namespace DiskCache {
     State GetState() const {
       return CurrentState.load(std::memory_order_relaxed);
     }
+    // The machine and process bucket hashes (the bucket directory and the database names
+    // are made from them), once the build is identified; false before or if it was not.
+    bool GetBucketIdentity(uint64_t* Machine, uint64_t* Process) const {
+      if (!BucketIdentityKnown) {
+        return false;
+      }
+      *Machine = BucketHash.high64;
+      *Process = BucketHash.low64;
+      return true;
+    }
+    bool BucketIdentityKnown = false;
     uint64_t GetDroppedCount() const {
       return DroppedCount.load(std::memory_order_relaxed);
     }

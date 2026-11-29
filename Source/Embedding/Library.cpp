@@ -16,6 +16,7 @@
 #include "Common/HostFeatures.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/CPUID.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -192,6 +193,14 @@ namespace {
   template<typename T>
   bool KnownSize(const T* Value) {
     return Value->struct_size == sizeof(T);
+  }
+  // fexmac_config: 2.0/2.1 (72 bytes, up to reserved2) or this version's layout.
+  constexpr uint32_t ConfigSize21 = offsetof(fexmac_config, reserved2) + sizeof(uint32_t);
+  static_assert(sizeof(fexmac_config) == 96);
+  static_assert(ConfigSize21 == 72);
+  template<>
+  bool KnownSize(const fexmac_config* Value) {
+    return Value->struct_size == ConfigSize21 || Value->struct_size == sizeof(fexmac_config);
   }
 
   // ---- Leaving the dispatcher ----
@@ -725,7 +734,13 @@ const char* fexmac_result_string(fexmac_result result) {
   case FEXMAC_ERROR_INIT_FAILED: return "core initialisation failed";
   case FEXMAC_ERROR_OUT_OF_MEMORY: return "out of memory";
   case FEXMAC_ERROR_UNSUPPORTED: return "not supported";
+#ifdef FEXMAC_TEST_BUILD_VARIANT
+  // A deliberately different build of the library, for the code cache identity test
+  // only (libfexmac_bundle_variant.a): one string differs, so its build identity does.
+  case FEXMAC_ERROR_INTERNAL: return "internal error (test variant build)";
+#else
   case FEXMAC_ERROR_INTERNAL: return "internal error";
+#endif
   case FEXMAC_DONE_UNENFORCED: return "done, but the host page keeps the unmapped guest pages accessible";
   case FEXMAC_ERROR_TOO_DEEP: return "too many guest calls in progress on the thread";
   }
@@ -768,7 +783,25 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
     return FEXMAC_ERROR_INVALID_ARGUMENT;
   }
   *out_context = nullptr;
-  if (config->reserved || config->reserved2) {
+  // An older, smaller config: the fields it does not have are their defaults (zero).
+  // Nothing past its struct_size is read.
+  fexmac_config Full {};
+  memcpy(&Full, config, config->struct_size);
+  Full.struct_size = sizeof(Full);
+  config = &Full;
+  if (config->reserved || config->reserved2 || config->reserved3) {
+    return FEXMAC_ERROR_UNSUPPORTED;
+  }
+  if (config->guest_cpu_count > 64) {
+    return FEXMAC_ERROR_BAD_CONFIG;
+  }
+  if ((config->cache_build_identity != nullptr) != (config->cache_build_identity_size != 0) || config->cache_build_identity_size > 256 ||
+      (config->cache_build_identity && !config->code_cache_enabled)) {
+    return FEXMAC_ERROR_BAD_CONFIG;
+  }
+  if (config->cache_build_identity && !FEXCore::Context::TranslatorBuildIdentified()) {
+    // Only the program's LC_UUID would identify the translator; replacing it would let
+    // another build of the library use the cache.
     return FEXMAC_ERROR_UNSUPPORTED;
   }
   if (config->code_cache_enabled > 1 || (!config->code_cache_enabled && config->code_cache_directory) ||
@@ -856,6 +889,14 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
       HostFeatures.SupportsLRCPC3 = true;
     }
 #endif
+    // The guest's CPU count (fexmac_config.guest_cpu_count; 0: the host's, at most 64).
+    HostFeatures.GuestLogicalCPUs = config->guest_cpu_count ? config->guest_cpu_count :
+                                                              std::clamp<uint32_t>(HostFeatures.CPUMIDRs.size(), 1, 64);
+    Context->GuestCPUCount = HostFeatures.GuestLogicalCPUs;
+    if (config->cache_build_identity) {
+      const auto* Identity = static_cast<const uint8_t*>(config->cache_build_identity);
+      HostFeatures.CacheBuildIdentity.assign(Identity, Identity + config->cache_build_identity_size);
+    }
     Context->HostFeatures = HostFeatures;
     Context->CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
@@ -922,6 +963,9 @@ fexmac_result fexmac_context_destroy(fexmac_context* context) {
     LiveContexts.erase(context);
   }
   ProcessContext.store(nullptr);
+  // The embedder's memory outlives the context: leave it with the protections its
+  // registration gave it, not the library's write protection of translated code.
+  context->Memory.RestoreRegisteredProtections();
 
   for (auto* Dead : context->DeadThreads) {
     delete Dead;
@@ -1008,6 +1052,26 @@ fexmac_result fexmac_context_get_counters(fexmac_context* context, fexmac_transl
   if (counters->cache_state > FEXMAC_CACHE_UNAVAILABLE) {
     counters->cache_state = FEXMAC_CACHE_UNAVAILABLE;
   }
+  return FEXMAC_OK;
+}
+
+fexmac_result fexmac_context_cache_identity(fexmac_context* context, char* buffer, size_t size) {
+  if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  if (!buffer || size < FEXMAC_CACHE_IDENTITY_SIZE) {
+    return FEXMAC_ERROR_INVALID_ARGUMENT;
+  }
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  uint64_t Machine, Process;
+  if (!context->CTX->GetCacheBucketIdentity(&Machine, &Process)) {
+    return FEXMAC_ERROR_UNSUPPORTED;
+  }
+  // The bucket directory's name and the database's (RWCacheDB_<process>).
+  snprintf(buffer, size, "%016llx-%016llx", static_cast<unsigned long long>(Machine), static_cast<unsigned long long>(Process));
   return FEXMAC_OK;
 }
 
@@ -1178,6 +1242,25 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
     Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(context->Descriptors[FEXCore::Core::CPUState::DEFAULT_USER_CS]);
     Frame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&SynchronousExceptionHandler);
     Thread->GuestFPCR = FPCRModeFromMXCSR(Frame->State.mxcsr);
+    // The lowest logical CPU number no live thread has; when all are taken, the next in
+    // turn (fexmac_config.guest_cpu_count).
+    {
+      const uint32_t Count = context->GuestCPUCount;
+      uint64_t Used[1] {};
+      static_assert(sizeof(Used) * 8 >= 64);
+      for (auto* Other : context->Threads) {
+        Used[0] |= 1ull << Other->VirtualCPU;
+      }
+      uint32_t CPU = 0;
+      while (CPU < Count && (Used[0] & (1ull << CPU))) {
+        ++CPU;
+      }
+      if (CPU == Count) {
+        CPU = context->NextSharedCPU++ % Count;
+      }
+      Thread->VirtualCPU = CPU;
+      Frame->VirtualCPU = CPU;
+    }
     context->Threads.push_back(Thread);
   }
   {
@@ -1417,9 +1500,11 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     }
     // The guest's floating-point mode from the first block; the host's again after the
     // run, however it ended (EnterGuestFPMode in Internal.h).
+    FEXCore::CPUID::SetHostThreadVirtualCPU(thread->VirtualCPU);
     EnterGuestFPMode(thread);
     thread->Context->CTX->ExecuteThread(thread->Thread);
     LeaveGuestFPMode(thread);
+    FEXCore::CPUID::SetHostThreadVirtualCPU(0);
     // The run can end (a guest fault, a stop) before a store to write-protected code
     // that was being single-stepped reached the next block.
     FinishCodeWrite(thread);
@@ -1636,6 +1721,15 @@ fexmac_result fexmac_testing_fail_code_buffers(fexmac_context* context, int coun
     return FEXMAC_ERROR_INVALID_HANDLE;
   }
   context->CTX->FailCodeBufferAllocationsForTesting(count);
+  return FEXMAC_OK;
+}
+
+fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, int count) {
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  context->CTX->FailCodeBufferGuardsForTesting(count);
   return FEXMAC_OK;
 }
 

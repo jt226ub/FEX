@@ -21,6 +21,13 @@ struct ExecutableRangeInfo {
   uint64_t Base;
   uint64_t Size;
   bool Writable;
+#ifdef __APPLE__
+  // The code in the range can change without the frontend's host learning of it (fexmac:
+  // a page the guest may not write sharing a host page with one it may, so the host
+  // cannot write-protect it for the guest), so every block from it checks its guest bytes
+  // before each instruction (ForceFullSMCDetection). Part of the code cache key.
+  bool CheckCode {};
+#endif
 };
 
 class SyscallHandler;

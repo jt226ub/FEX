@@ -64,6 +64,10 @@ FEXMAC_EXPORT void fexmac_testing_code_buffer_use(fexmac_thread* thread, uint64_
 FEXMAC_EXPORT void fexmac_testing_set_code_buffer_used(fexmac_thread* thread, uint64_t used);
 /* The next `count` code buffers the context tries to make fail, as if mmap had. */
 FEXMAC_EXPORT fexmac_result fexmac_testing_fail_code_buffers(fexmac_context* context, int count);
+/* The next `count` code buffers the context makes get their memory, but the mapping of
+ * their guard page fails: the request is made at a misaligned address, so the kernel
+ * refuses it and the library's real failure path (free the buffer, report) runs. */
+FEXMAC_EXPORT fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, int count);
 FEXMAC_EXPORT void fexmac_testing_overrun_code_buffer(fexmac_thread* thread);
 
 /* Logs a core message at info level, outside any fault handler. */

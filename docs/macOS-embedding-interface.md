@@ -96,8 +96,9 @@ The header documents every function. The design decisions:
   `INVALID_ARGUMENT` for a structure that grew.
 - **Versions.** A program must refuse to run if `fexmac_version() >> 16` differs from
   `FEXMAC_VERSION_MAJOR`. The current interface is 2.3 (2.1 added the ordering deferral,
-  2.3 host calls and guest calls); 2.0 was the first with `struct_size` fields; the 1.x headers of the development branch had different layouts and nothing
-  built against them is compatible.
+  2.2 the guest CPU count and the cache's build identity, 2.3 host calls and guest
+  calls); 2.0 was the first with `struct_size` fields; the 1.x headers of the
+  development branch had different layouts and nothing built against them is compatible.
 - **Guest state** (`fexmac_x86_state`): general registers, `rip`, `rflags` as `pushf`
   would see it, FS and GS bases, the six segment selectors (setting `cs`, `ds`, `es` or
   `ss` reloads that segment's base from the descriptor table), MXCSR and `mxcsr_mask`

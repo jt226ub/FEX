@@ -43,7 +43,9 @@ namespace {
   //    (a return to rip 0 matched an empty entry and branched to host address 0).
   //    With vector ordering, a barrier before fxsave/xsave/fnsave/fnstenv's stores and
   //    after fxrstor/xrstor/frstor/fldenv's loads.
-  constexpr uint32_t PortCacheRevision = 7;
+  // 8: round 4, A2: rdtscp's TSC_AUX and rdpid load the guest thread's logical CPU number
+  //    (CpuStateFrame::VirtualCPU) instead of the constant 0.
+  constexpr uint32_t PortCacheRevision = 8;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
@@ -173,6 +175,16 @@ namespace {
   }
 
   // Empty if the build cannot be identified, in which case nothing is cached.
+  //
+  // What identifies the translator's build (TranslatorBuildIdentity in Context.cpp):
+  //  - the standalone archive (libfexmac_bundle.a) carries a hash of its own prelinked
+  //    object, made when it is built (FEXCoreTranslatorBuildID): the same for every
+  //    program linked with that archive, different for any other build of it;
+  //  - otherwise the LC_UUID of the image the core is in, which identifies the core's
+  //    build only when that image is the core's own (a dylib), not the program's.
+  // Then either the embedder's identity (fexmac_config.cache_build_identity), which takes
+  // the place of the program's LC_UUID so that several programs linked with the same
+  // archive share a cache deliberately, or the LC_UUID of the image (as before).
   fextl::vector<uint8_t> MakePortIdentity(const FEXCore::Context::ContextImpl& CTX) {
     fextl::vector<uint8_t> Out;
     const char Tag[8] = {'F', 'E', 'X', 'M', 'A', 'C', 'O', 'S'};
@@ -180,7 +192,23 @@ namespace {
     Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&PortCacheRevision),
                reinterpret_cast<const uint8_t*>(&PortCacheRevision) + sizeof(PortCacheRevision));
     Out.insert(Out.end(), GIT_HASH.begin(), GIT_HASH.end());
-    if (!AppendImageUUID(Out)) {
+    uint8_t BuildID[32];
+    if (FEXCore::Context::ReadTranslatorBuildID(BuildID)) {
+      const char BuildTag[4] = {'B', 'I', 'D', '='};
+      Out.insert(Out.end(), BuildTag, BuildTag + sizeof(BuildTag));
+      Out.insert(Out.end(), BuildID, BuildID + sizeof(BuildID));
+    }
+    if (!CTX.HostFeatures.CacheBuildIdentity.empty()) {
+      if (!FEXCore::Context::TranslatorBuildIdentified()) {
+        // Nothing would identify the translator's build: sharing would be unsound.
+        return {};
+      }
+      const char EmbedderTag[4] = {'E', 'M', 'B', '='};
+      const uint32_t Size = CTX.HostFeatures.CacheBuildIdentity.size();
+      Out.insert(Out.end(), EmbedderTag, EmbedderTag + sizeof(EmbedderTag));
+      Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&Size), reinterpret_cast<const uint8_t*>(&Size) + sizeof(Size));
+      Out.insert(Out.end(), CTX.HostFeatures.CacheBuildIdentity.begin(), CTX.HostFeatures.CacheBuildIdentity.end());
+    } else if (!AppendImageUUID(Out)) {
       return {};
     }
     char Brand[256] {};
@@ -1252,6 +1280,13 @@ IndexedDB::StoreResult IndexedDB::StoreBatchMacOS(std::span<const PendingStore> 
   // torn index tail is repaired by the next writer (RepairIndexTail).
   if (!CacheFOZ.PWriteAll(CacheBatchBuffer.data(), CacheBatchBuffer.size(), CacheSize) ||
       !IndexFOZ.PWriteAll(IndexBatchBuffer.data(), IndexBatchBuffer.size(), IndexSize)) {
+    // Out of space (or another write error) part-way: cut both files back to where this
+    // batch began, under the locks. Left in place, the torn tail would only be skipped,
+    // never reused, and the generation would fill up with it (measured with
+    // Scripts/macos_cache_nospace_tests.py, "rotation": entries lost to early rotations).
+    // A failed truncation leaves the tail, which is harmless (nothing points into it).
+    CacheFOZ.Truncate(CacheSize);
+    IndexFOZ.Truncate(IndexSize);
     Count = 0;
     return Done(StoreResult::Failed);
   }
@@ -1411,6 +1446,7 @@ void DiskCache::InitMacOS(const fextl::vector<uint8_t>& BucketBytes, size_t Mach
   ExpectedMetadata.insert(ExpectedMetadata.end(), BucketBytes.begin() + MachineDataSize, BucketBytes.end());
   const uint64_t MachineBucketHash = XXH3_64bits(ExpectedMetadata.data(), MachineDataSize + PortIdentity.size());
   BucketHash.high64 = MachineBucketHash;
+  BucketIdentityKnown = true;
 
   fextl::string BasePath = BasePathOverride();
   if (BasePath.empty()) {

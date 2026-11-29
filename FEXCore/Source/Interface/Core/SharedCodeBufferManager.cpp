@@ -24,7 +24,7 @@ static_assert(MAX_CODE_SIZE == MaxCodeBufferSize);
 #endif
 
 #ifdef __APPLE__
-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure)
+CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, bool SimulateMapFailure, bool FailGuardForTesting)
   : AllocatedSize(Size) {
   if (SimulateMapFailure) {
     errno = ENOMEM;
@@ -66,7 +66,8 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   // hardened). VirtualFree's single munmap releases both. The guard is a whole host
   // page, so it cannot be stepped over by any single store.
   void* const Guard = Ptr + Size - FEXCore::Utils::FEX_HOST_PAGE_SIZE;
-  if (::mmap(Guard, FEXCore::Utils::FEX_HOST_PAGE_SIZE, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != Guard) {
+  void* const GuardRequest = FailGuardForTesting ? static_cast<void*>(Ptr + Size - FEXCore::Utils::FEX_HOST_PAGE_SIZE + 1) : Guard;
+  if (::mmap(GuardRequest, FEXCore::Utils::FEX_HOST_PAGE_SIZE, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != Guard) {
     Error = errno;
     ErrorWhat = "place the guard page after it";
     FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
@@ -139,7 +140,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size, 
   if (SimulateMapFailure) {
     --FailuresForTesting;
   }
-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, SimulateMapFailure);
+  const bool FailGuard = !SimulateMapFailure && GuardFailuresForTesting > 0;
+  if (FailGuard) {
+    --GuardFailuresForTesting;
+  }
+  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, SimulateMapFailure, FailGuard);
   if (!Buffer->GetBufferBase()) {
     if (AllowFailure) {
       LogMan::Msg::EFmt("Couldn't make a {} MiB code buffer: couldn't {} (errno {})", Size / 1024 / 1024, Buffer->ErrorWhat, Buffer->Error);
@@ -161,11 +166,13 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size, 
 
 #ifdef __APPLE__
 bool SharedCodeBufferManager::TryAllocateFirst() {
+  std::lock_guard Lock {LatestMutex};
   return Latest || AllocateNew(INITIAL_CODE_SIZE, true);
 }
 #endif
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     AllocateNew(INITIAL_CODE_SIZE);
   }
@@ -173,17 +180,20 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    AllocateNew(INITIAL_CODE_SIZE);
+    return Latest;
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->TotalAllocationSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+  std::lock_guard Lock {LatestMutex};
   return AllocateNew(MAX_CODE_SIZE);
 }
 } // namespace FEXCore::CPU

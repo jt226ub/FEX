@@ -135,6 +135,17 @@ struct HostFeatures {
   // Also used for determining number of CPU cores for CPUID
   fextl::vector<uint32_t> CPUMIDRs;
 
+  // The logical CPU count CPUID reports to the guest; 0: CPUMIDRs.size(), the host's.
+  // Not host state and not in the code cache key: CPUID runs at run time, and no
+  // translation depends on it.
+  uint32_t GuestLogicalCPUs {};
+
+  // macOS embedding (fexmac_config.cache_build_identity): an identity of the embedder's
+  // build that takes the place of the program's LC_UUID in the code cache key
+  // (DiskCacheMacOS.inl, MakePortIdentity). Not host state either: carried here because
+  // the context opens its cache when it is constructed. Empty: none.
+  fextl::vector<uint8_t> CacheBuildIdentity;
+
   // The Linux PID of this process. Useful for punching through perf-top information.
   uint32_t ProcessPID {};
 

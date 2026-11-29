@@ -235,10 +235,10 @@ DEF_OP(ProcessorID) {
     // number (SYS_getcpu) directly into the JIT'd code -- there's no safe Darwin equivalent
     // (XNU's syscall numbers/ABI aren't a stable third-party-usable contract the way Linux's
     // is, and Darwin's kernel doesn't populate TPIDRRO_EL0 with a CPU index either, so the fast
-    // path above never triggers here). This value only feeds CPUID emulation output, which
-    // doesn't need to be live-accurate (same reasoning as FHU::Syscalls::getcpu's Darwin
-    // implementation) -- materialize a constant 0 instead of emitting any syscall at all.
-    LoadConstant(ARMEmitter::Size::i64Bit, GetReg(Node), 0);
+    // path above never triggers here). The guest thread's logical CPU number instead, which
+    // the embedder assigns (CpuStateFrame::VirtualCPU; the same number CPUID reports as the
+    // APIC id). As on Linux, TSC_AUX and rdpid are (node << 12) | cpu with node 0.
+    ldr(GetReg(Node).W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, VirtualCPU));
   }
 #else
   // We always need to spill x8 since we can't know if it is live at this SSA location
