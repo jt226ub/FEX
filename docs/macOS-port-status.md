@@ -1247,6 +1247,9 @@ not built on Linux.
 | `FEXCoreMutexWakeTest` | The core's reader-writer lock never loses a wake-up, in six queueing orders | pass | pass, both; also Xcode leg; with the bug restored, two orders hang (by hand) |
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
 | `fexmac_hook_test` | The same library built with test hooks (the separate `fexmac_testing` build, never in production artefacts), 24 subtests: asynchronous signals held off while the core handles a misaligned access, translations overflowing the scratch buffer 0 to 5 times run correctly, translations moving through three code buffers (also from the code cache), a block ending exactly on a code buffer's last byte, 5,014 random-size blocks across six buffers, a first code buffer that cannot be made fails thread creation cleanly and a later one ends the process with an accurate message, a guest store into a code buffer's guard page is a guest fault, a block that never fits stops cleanly at its start and the thread stays usable, each code buffer ends in an inaccessible page, a write past the end of a code buffer dies with a message (also with a host handler chained), guest and callback accesses to guard pages are not claimed, the scratch-buffer guard is disarmed after each translation, a log callback cannot re-enter the library, a fault inside the handler crashes with a message instead of hanging, the log callback is never called from a signal handler, a failed create leaves no log hook, invalidation leaves fault signals unblocked. Round 2 adds `host-features-rcpc`, `vector-split16-testing-only` and 10 `deferred-*` subtests (the core's effective ordering flags, acknowledgement counts, a deliberately broken switch; 36 in all after the integration: 36 of 36 in 5 runs as built and 5 hardened on the M4) | 24 of 24, both | 24 of 24, both; also Xcode leg |
+| `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 27 of 27, both, on the M6 (`macos/wp-r4-library`); not yet in the physical-Mac job |
+| `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 3 of 3, both, on the M6; not yet in the job |
+| `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
 | `FEXCoreBench` with `Scripts/macos_bench.py --quick` | The freestanding x86-64 benchmark, as built and hardened: the literal mode (no system call but exit) natively and under FEX; the loader's contract (9 cases of a guest breaking it); the timed mode (18 kernels, 4 guest threads) in four translator configurations, every checksum matching the recorded value and the native arm64 build (and Rosetta 2's where present), with the stated exceptions for ordering off and reduced x87 precision. Asserts no timing | pass, both | pass, both, after `--check-docs` |
 | `Scripts/macos_bench_mutations.py` | 58 mutations of the benchmark kernels, each of which must change its kernel's checksum (native arm64; x86-64-only ones under Rosetta 2) | 58 of 58 caught | 58 of 58 caught |
 | `JITWriteProbe` | Reports how the machine treats executable memory, including writes and switches from a fault handler, instruction-cache flushing and the ways of placing a guard page after `MAP_JIT` memory | report only | see the facts above |
@@ -1506,22 +1509,53 @@ names.
 
 - **Stack-relative accesses are not ordered, even with every ordering setting on.** See
   "Known limits" below and the report-only `GAP-MP-rsp-*` tests in `FEXCoreOrderingTest`.
-- **A guest is told it has one CPU core.** The core count comes from a Linux `/sys` path
-  that does not exist on macOS (`Source/Common/CPUInfo.cpp`), so CPUID reports one logical
-  processor (leaf 1 EBX `0x00010800`; leaf 4 one core per package; leaves 0xB and 0x1F
-  zero; leaf 0x80000008 ECX 0). Guest code that sizes thread pools from CPUID is affected.
-- **MXCSR given through `fexmac_thread_set_state` is not applied** before the first block
-  runs (it reads back, but the guest's arithmetic uses the default mode). A guest
-  `ldmxcsr` is applied, and then the corresponding host FPCR bits stay set inside the
-  system call callback and after `fexmac_thread_run` returns, so host code runs with the
-  guest's rounding and flush-to-zero mode.
-- **`fexmac_context_destroy` leaves the embedder's memory write-protected** where the
-  library had protected pages holding translated code. The protection returns only when a
-  later context registers the range again.
-- **A code cache made by another host binary is ignored** when the core is linked
-  statically: the cache bucket is keyed by the host binary's UUID. A helper program that
-  pre-translates must be the same binary as the one that plays, or the core must be the
-  shared library.
+- **Fixed in round 4 (`macos/wp-r4-library`): a guest is told it has one CPU core.** The
+  core count came from a Linux `/sys` path that does not exist on macOS
+  (`Source/Common/CPUInfo.cpp`), so CPUID reported one logical processor (leaf 1 EBX
+  `0x00010800`; leaf 4 one core per package; leaves 0xB and 0x1F zero; leaf 0x80000008
+  ECX 0). Now `sysctl hw.activecpu`, or `fexmac_config.guest_cpu_count` (2.2), reported
+  alike in leaves 1, 4, 0xB, 0x1F and 0x80000008, with a stable per-thread CPU number
+  (APIC and x2APIC ids, `rdtscp` TSC_AUX, `rdpid`). Test: `fexmac_library_test
+  cpu-count-*` (failed before; `docs/macOS-embedding-interface.md`, "Logical CPU count").
+- **Fixed in round 4: MXCSR given through `fexmac_thread_set_state` was not applied**
+  before the first block ran, and a guest `ldmxcsr`'s rounding and flush-to-zero mode
+  stayed in FPCR inside the system call callback and after `fexmac_thread_run` returned.
+  Now the guest's mode is in FPCR only while guest code runs; the system call callback,
+  the log callback and chained signal handlers run in the host's mode as it was when the
+  run started, which is back after the run. Test: `fexmac_library_test fp-*` (each
+  rounding mode, FTZ and DAZ separately; failed before). Cost: a system call round trip
+  36 ns when the guest's mode is the host's, 56 ns when it differs (was 36 ns; fast
+  cores, load about 2.5).
+- **Fixed in round 4: `fexmac_context_destroy` left the embedder's memory
+  write-protected** where the library had protected pages holding translated code. Now
+  destroy puts back the protection each page's registration gives it (also after an open
+  `FEXMAC_WRITE_FORCE` window). Test: `fexmac_library_test destroy-protections` (native
+  writes after destroy; failed before).
+- **Fixed in round 4: a code cache made by another host binary was ignored** when the
+  core is linked statically, and nothing reported the bucket. Now
+  `fexmac_context_cache_identity` reports it, and `fexmac_config.cache_build_identity`
+  replaces the program's LC_UUID so programs built with the same library share a cache
+  deliberately; the library's own build identity (a hash of the prelinked archive) stays
+  in the key. Test: `fexmac_library_test cache-identity-*` (compiled 0 across binaries
+  with one identity, everything without one or with another library build; failed
+  before).
+- **Found and fixed in round 4: code on a host page with mixed protections could run
+  stale** after a guest store to a guest page the guest may not write (the store
+  succeeds there: the enforcement limit below), whether the old translation was compiled
+  in the run or loaded from the cache. Blocks from such pages now check their bytes before
+  every instruction. Test: `fexmac_library_test mixed-page-*` (failed before).
+- **Found and fixed in round 4:** a code cache write that ran out of space left a torn
+  tail that wasted the generation (entries lost to early rotations), now cut back
+  (`Scripts/macos_cache_nospace_tests.py`); the shared current code buffer pointer was
+  read at thread creation without a lock (a data race ThreadSanitizer reports), now
+  locked (`fexmac_library_hook_test code-buffer-creation-race`); a fork child sometimes
+  started with its thread's JIT memory not executable and died with SIGBUS at the first
+  jump into translated code (the intermittent `cache-fork` failure: 5 of 1,000 runs),
+  now set executable in every child (see "Open items"); a SIGSEGV sent from another
+  thread while guest code ran was taken for a guest page fault at address 0 in 2 to 5 of
+  100 signals (macOS's context for it has a stale page-fault syndrome and address 0), now
+  told apart by the instruction at `pc` (`fexmac_library_test
+  sent-segv-during-guest-code`).
 
 ## Known limits
 
@@ -1536,7 +1570,9 @@ Of the platform (macOS on Apple silicon):
   64GB to 448GB and about 12GB near 32GB are reserved too.
 - **16K host pages.** 4K guest protections that differ within one 16K host page are
   refused unless the embedder passes `FEXMAC_PROT_ALLOW_UNENFORCED`, and are then not
-  enforced ("Fault handling for an embedder", last row; `fexmac.h`).
+  enforced ("Fault handling for an embedder", last row; `fexmac.h`). Code on such a page
+  that the guest may not write is translated with a byte check before every instruction
+  (round 4), so it never runs stale, at about 1.6 to 1.7 times the cost there.
 - **No hardware x86 memory ordering for ordinary processes.** The ordering is emulated in
   software, which is most of the gap to Rosetta 2 ("Guest program and benchmark").
 - **`mprotect` inside a `MAP_JIT` mapping is refused**, so self-modifying code inside
@@ -1585,9 +1621,19 @@ Of fault handling (criterion 4, met with documented limits):
   upper page faults has already written its lower 8 bytes (found by the round 2 review,
   the same on 1.0), and `fxsave` across a page (`fault_diff_known.txt`). Running again
   gives x86's result.
-- Self-modifying code is not detected for writes through aliased mappings, for writes to
-  a non-writable guest page that shares a host page with a writable one, or at all when
-  no guest memory is registered (the embedder then calls `fexmac_invalidate`).
+- Self-modifying code is not detected for writes through aliased mappings, or at all when
+  no guest memory is registered (the embedder then calls `fexmac_invalidate`). (A write to
+  a non-writable guest page that shares a host page with a writable one is detected since
+  round 4, by the byte checks above.)
+- **Floating-point mode in signal handlers the library does not own.** A handler for an
+  asynchronous signal (SIGALRM, SIGUSR1, a profiler's SIGPROF) that interrupts guest code
+  runs in the guest's FPCR mode, because the kernel delivers it straight to the
+  embedder's handler; it must set FPCR itself if it does floating-point work. Handlers the
+  library calls (chained SIGSEGV/SIGBUS handlers) run in the host's mode
+  (`docs/macOS-embedding-interface.md`, "Floating-point mode at the boundary").
+- **A sent SIGSEGV or SIGBUS re-enters a chained handler** that is running, even one
+  installed without `SA_NODEFER` (the library never blocks the fault signals around it;
+  `fexmac_library_test sent-*`).
 - The exactness costs speed on some loops: the block-entry stop check, `rep` string loops
   and the undo record for rotates and similar forms (the performance table in "Fault
   handling for an embedder").
@@ -1638,7 +1684,10 @@ Of memory ordering (criterion 5):
 
 Of the code cache: a cache directory is trusted only if it is private to the user (same
 user only, by design); upstream's whole-section cache (`FXCC`) is not implemented on
-macOS ("Not implemented, by decision or for lack of a macOS method").
+macOS ("Not implemented, by decision or for lack of a macOS method"). An embedder's cache
+build identity (2.2) is a name, not a signature: programs that share one share code. The
+guest's CPU numbers are assigned per thread by the library, not the host CPU a thread
+runs on (macOS has no public interface for it).
 
 Of the embedding library: a separately signed `libfexmac.dylib` under the hardened
 runtime needs the embedder and the dylib signed with one real Team ID (library validation
@@ -1669,15 +1718,22 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   bench-out --final --write-docs`, from a clean tree).
 - **Physical-Mac runner:** a dedicated non-admin macOS user for the runner (the owner's
   to set up); until then no nightly schedule. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
-- **Package C:** one sentence for `docs/macOS-embedding-interface.md`: a SIGSEGV or SIGBUS
-  sent from outside can re-enter a chained handler (per the progress log; not yet in the
-  document).
-- **Package D:** one intermittent `cache-fork` failure, seen once in 70 runs, not
-  reproduced.
-- **Package F:** the cache's Linux build and its out-of-space paths are unverified.
-- **Package J:** a real failure to place a code buffer's guard mapping is untested (the
-  hook test simulates it); an unlocked read of the shared current-code-buffer pointer at
-  thread creation is a pre-existing race, not fixed.
+- **Package F:** the cache's Linux build is unverified (Linux is advisory). Its macOS
+  out-of-space paths are tested since round 4 (`Scripts/macos_cache_nospace_tests.py`:
+  new database, append, rotation, a several-megabyte batch; one defect found and fixed).
+
+Closed in round 4 (`macos/wp-r4-library`): package C's sentence (a sent SIGSEGV or SIGBUS
+can re-enter a chained handler) is in `docs/macOS-embedding-interface.md` with its test
+(`fexmac_library_test sent-*`); package D's intermittent `cache-fork` failure was
+reproduced (5 of 1,000 hardened runs: the fork child died with SIGBUS, an
+instruction-abort permission fault at the dispatcher's first instruction), traced to the
+child's thread starting with MAP_JIT memory not executable (a ten-line program without
+the library loses about 1 child in 1,600 the same way, none when the child first calls
+`pthread_jit_write_protect_np(1)`), and fixed by doing that in every fork child; package
+J's guard-mapping failure is tested with the kernel refusing the real mapping
+(`fexmac_library_hook_test code-buffer-guard-*`, behaviour was right), and its
+unlocked read of the current code buffer is fixed (a lock; ThreadSanitizer: 113 races
+before, 0 after).
 - **Instruction tests:** five tests the Mac runner skips for CPU features the guest
   CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
 - **Repository settings** for the owner ("Repository settings the owner should apply").
