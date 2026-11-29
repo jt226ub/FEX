@@ -172,7 +172,56 @@ static void TestLiftDuringGuestProtect(void) {
   fexmac_context_destroy(HookContext);
 }
 
+/* A stop request made at the moment a thread finishes a store to write-protected code
+ * (between the library's making the interrupt page writable again and its looking at the
+ * requests) must not be lost: the run must stop with FEXMAC_STOP_REQUESTED, not run to its
+ * end. Before round 5 the requests were read first and the page made writable after,
+ * which lost a request made in between. */
+static fexmac_thread* FinishThread;
+static _Atomic int FinishFired;
+static void FinishHook(fexmac_thread* Thread) {
+  if (Thread == FinishThread && !atomic_exchange(&FinishFired, 1)) {
+    fexmac_thread_request_stop(Thread);
+  }
+}
+static void TestRequestDuringCodeWriteFinish(void) {
+  uint8_t* Code = MapGuestMemory(2 * P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  uint8_t* Slot = Code + 0x1000;
+  Slot[0] = 0xB8;
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  /* mov rdi, slot; call rdi (translates the slot: the page is write-protected);
+   * mov byte [rdi+1], 7 (one code write); mov ecx, 100000000; loop: dec rcx; jnz loop; hlt
+   * After the one code write nothing else protects the interrupt page: a lost request is
+   * never answered and the loop runs to its hlt. */
+  uint8_t* P = Code;
+  *P++ = 0x48;
+  *P++ = 0xBF;
+  const uint64_t S = (uint64_t)(uintptr_t)Slot;
+  memcpy(P, &S, 8);
+  P += 8;
+  const uint8_t Body[] = {0xFF, 0xD7, 0xC6, 0x47, 0x01, 0x07, 0xB9, 0x00, 0xE1, 0xF5, 0x05, 0x48, 0xFF, 0xC9, 0x75, 0xFB, 0xF4};
+  memcpy(P, Body, sizeof(Body));
+  fexmac_install_fault_handlers();
+  HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Code, 2 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Stack, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  FinishThread = CreateThreadAt(HookContext, (uint64_t)(uintptr_t)Code, (uint64_t)(uintptr_t)Stack + 0x8000);
+  fexmac_testing_set_finish_code_write_hook(FinishHook);
+  const fexmac_stop Stop = Run(FinishThread);
+  fexmac_testing_set_finish_code_write_hook(NULL);
+  const fexmac_x86_state St = GetState(FinishThread);
+  printf("  stop %d at %#llx (code at %#llx) with rcx %llu left (100,000,000 iterations in all)\n", Stop.reason, (unsigned long long)Stop.instruction_address,
+         (unsigned long long)(uintptr_t)Code, (unsigned long long)St.gpr[RCX]);
+  Check(atomic_load(&FinishFired), "the request was made while the code write finished");
+  Check(Stop.reason == FEXMAC_STOP_REQUESTED, "the run stopped for the request (it was not lost)");
+  fexmac_thread_destroy(FinishThread);
+  fexmac_context_destroy(HookContext);
+}
+
 static const struct Subtest Subtests[] = {
+  {"mc-hook-request-during-code-write-finish", TestRequestDuringCodeWriteFinish, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},
   {"mc-hook-lift-during-guest-protect", TestLiftDuringGuestProtect, 0, NULL, NULL, 0},

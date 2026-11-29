@@ -1176,9 +1176,9 @@ static void TestMixedPage(void) {
 enum { MaxStressGuests = 4, StressIterations = 3000, StressPages = 1 + MaxStressGuests };
 static int StressGuests = MaxStressGuests;
 /* StressPages host pages of code: page 0 holds every guest's loop (all of them execute
- * and translate it), page 1 + I guest I's slot, which only guest I rewrites. With
- * MC_STRESS_SHARED_SMC=1 two guests rewrite slots on one host page instead: that shows a
- * defect of macos/v1 that this work does not fix (see the round 5 report, 1b). */
+ * and translate it); by default two guests rewrite their slots on one host page (pages 1
+ * and 2; macos/v1 ran stale code there, round 5). MC_STRESS_SHARED_SMC=0: page 1 + I holds
+ * guest I's slot alone. */
 static int StressSharedSMC;
 /* MC_STRESS_OPS: which notifier operations run (bit 0 changed, 1 limit R, 2 lift, 3 a
  * signal to a guest thread whose handler does one of them); all by default. */
@@ -1300,7 +1300,7 @@ static void TestStress(void) {
   StressCode = MapGuestMemory(StressPages * P16K);
   StressData = MapGuestMemory(P16K);
   uint8_t* Stacks = MapGuestMemory(MaxStressGuests * 0x10000);
-  StressSharedSMC = getenv("MC_STRESS_SHARED_SMC") && atoi(getenv("MC_STRESS_SHARED_SMC"));
+  StressSharedSMC = !getenv("MC_STRESS_SHARED_SMC") || atoi(getenv("MC_STRESS_SHARED_SMC"));
   if (getenv("MC_STRESS_OPS")) {
     StressOps = (unsigned)strtoul(getenv("MC_STRESS_OPS"), NULL, 0);
   }
@@ -1369,6 +1369,383 @@ static void TestStress(void) {
   fexmac_context_destroy(StressContext);
 }
 
+/* ======================================================================================
+ * Self-modifying code by several threads on one 16K host page (round 5: a defect of
+ * macos/v1, found by mc-stress). x86: a thread's own store to code is seen by its next
+ * execution of that code; another thread's store is seen after ordinary synchronisation.
+ * Each guest loops N times: write the low byte of rcx into the imm32 of its slot
+ * (mov eax, imm32; ret), call the slot, count the iterations where al != cl.
+ * ====================================================================================== */
+
+enum { SMCIterations = 20000 };
+struct SMCGuest {
+  fexmac_thread* Thread;
+  uint8_t* Entry;
+  uint8_t* Stack;
+  uint8_t* Data; /* [0] sum, [8] mismatches */
+  fexmac_stop Stop;
+};
+static void* SMCRunner(void* Arg) {
+  struct SMCGuest* S = Arg;
+  S->Stop = RunFrom(S->Thread, A(S->Entry), A(S->Stack) + 0x8000);
+  return NULL;
+}
+static void WriteSMCLoop(uint8_t* Entry, uint8_t* Slot, uint8_t* Data) {
+  Slot[0] = 0xB8; /* mov eax, imm32; ret */
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  uint8_t* P = Entry;
+  MovImm(&P, RDI, A(Slot));
+  MovImm(&P, RSI, A(Data));
+  MovImm(&P, RCX, SMCIterations);
+  uint8_t* Loop = P;
+  /* loop: mov [rdi+1], cl; call rdi; add [rsi], rax; cmp al, cl; je ok;
+   *       inc qword [rsi+8]; mov [rsi+16], rax; mov [rsi+24], rcx; ok: dec rcx; jnz loop; hlt */
+  Put(&P, "88 4f 01 ff d7 48 01 06 38 c8 74 0c 48 ff 46 08 48 89 46 10 48 89 4e 18 48 ff c9 75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+}
+
+/* Layout: Code is 4 host pages. Slots on page 1 (the shared page); loops on page 0 or
+ * on page 1 too. Mode bits: 1 slots on the same 4K page (else different 4K pages), 2 the
+ * loops on the shared page as well, 4 an embedder write-watch on the shared page
+ * re-armed continually by a host thread, 8 the shared page mixed (its first 4K page R+X
+ * only). */
+static fexmac_context* SMCContext;
+static uint8_t* SMCPage;
+static _Atomic int SMCStopWatch;
+static _Atomic uint64_t SMCWatchFaults;
+static void SMCWatchHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Context;
+  if (A(Info->si_addr) >= A(SMCPage) && A(Info->si_addr) < A(SMCPage) + P16K) {
+    atomic_fetch_add(&SMCWatchFaults, 1);
+    fexmac_memory_limit(SMCContext, A(SMCPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+static void* SMCWatcher(void* Arg) {
+  (void)Arg;
+  while (!atomic_load(&SMCStopWatch)) {
+    fexmac_memory_limit(SMCContext, A(SMCPage), P16K, FEXMAC_PROT_READ);
+    usleep(50);
+  }
+  return NULL;
+}
+
+static void SharedPageSMC(int Mode, const fexmac_option* Options, size_t OptionCount, int Threads) {
+  if (Mode & 4) {
+    struct sigaction Action;
+    memset(&Action, 0, sizeof(Action));
+    Action.sa_sigaction = SMCWatchHandler;
+    Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &Action, NULL);
+    sigaction(SIGBUS, &Action, NULL);
+  }
+  fexmac_install_fault_handlers();
+  SMCContext = CreateContextWithOptions(Options, OptionCount, NULL, NULL);
+  uint8_t* Code = MapGuestMemory(4 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stacks = MapGuestMemory(4 * 0x10000);
+  SMCPage = Code + P16K;
+  struct SMCGuest G[4];
+  for (int I = 0; I < Threads; ++I) {
+    uint8_t* Slot = (Mode & 1) ? SMCPage + 0x1000 + (size_t)I * 0x40 : SMCPage + 0x1000 * (size_t)(1 + I);
+    G[I].Entry = (Mode & 2) ? SMCPage + 0x800 + (size_t)I * 0x100 : Code + (size_t)I * 0x100;
+    G[I].Data = Data + (size_t)I * 0x100;
+    G[I].Stack = Stacks + (size_t)I * 0x10000;
+    WriteSMCLoop(G[I].Entry, Slot, G[I].Data);
+  }
+  if (Mode & 8) {
+    fexmac_memory_map(SMCContext, A(Code), P16K, 7);
+    fexmac_memory_map(SMCContext, A(SMCPage), 0x1000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED);
+    fexmac_memory_map(SMCContext, A(SMCPage) + 0x1000, 0x3000, 7 | FEXMAC_PROT_ALLOW_UNENFORCED);
+    fexmac_memory_map(SMCContext, A(Code) + 2 * P16K, 2 * P16K, 7);
+  } else {
+    fexmac_memory_map(SMCContext, A(Code), 4 * P16K, 7);
+  }
+  fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+  fexmac_memory_map(SMCContext, A(Stacks), 4 * 0x10000, 3);
+  pthread_t T[4], Watcher;
+  for (int I = 0; I < Threads; ++I) {
+    fexmac_thread_create(SMCContext, &G[I].Thread);
+  }
+  if (Mode & 4) {
+    pthread_create(&Watcher, NULL, SMCWatcher, NULL);
+  }
+  for (int I = 0; I < Threads; ++I) {
+    pthread_create(&T[I], NULL, SMCRunner, &G[I]);
+  }
+  for (int I = 0; I < Threads; ++I) {
+    pthread_join(T[I], NULL);
+  }
+  if (Mode & 4) {
+    atomic_store(&SMCStopWatch, 1);
+    pthread_join(Watcher, NULL);
+    fexmac_memory_limit(SMCContext, A(SMCPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  }
+  uint64_t Expected = 0;
+  for (uint64_t C = SMCIterations; C > 0; --C) {
+    Expected += C & 0xFF;
+  }
+  int Right = 1;
+  for (int I = 0; I < Threads; ++I) {
+    uint64_t Sum, Bad;
+    memcpy(&Sum, G[I].Data, 8);
+    memcpy(&Bad, G[I].Data + 8, 8);
+    uint64_t LastRax, LastRcx;
+    memcpy(&LastRax, G[I].Data + 16, 8);
+    memcpy(&LastRcx, G[I].Data + 24, 8);
+    printf("  thread %d: stop %d, %" PRIu64 " of %d iterations ran stale code, sum %" PRIu64 " (x86 %" PRIu64 "); last stale: rcx %#" PRIx64 " got eax %#" PRIx64 "\n", I, G[I].Stop.reason, Bad,
+           SMCIterations, Sum, Expected, LastRcx, LastRax);
+    Right &= G[I].Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected;
+  }
+  printf("  code writes handled %" PRIu64 ", watch faults %" PRIu64 "\n", fexmac_memory_code_write_count(SMCContext), atomic_load(&SMCWatchFaults));
+  Check(Right, "every thread saw each of its own writes to its code (no stale iteration)");
+  for (int I = 0; I < Threads; ++I) {
+    fexmac_thread_destroy(G[I].Thread);
+  }
+  fexmac_context_destroy(SMCContext);
+}
+static void TestSMCSharedPage(void) {
+  SharedPageSMC(0, NULL, 0, 2);
+}
+static void TestSMCSharedPage4K(void) {
+  SharedPageSMC(1, NULL, 0, 2);
+}
+static void TestSMCSharedPageLoops(void) {
+  SharedPageSMC(2, NULL, 0, 4);
+}
+static void TestSMCSharedPageMultiblock(void) {
+  SharedPageSMC(2, MultiblockOption, 2, 4);
+}
+static void TestSMCSharedPageWatched(void) {
+  SharedPageSMC(4, NULL, 0, 2);
+}
+static void TestSMCSharedPageMixed(void) {
+  SharedPageSMC(8, NULL, 0, 2);
+}
+static void TestSMCSharedPageCache(void) {
+  char Dir[128];
+  MakeTestTempDir(Dir, sizeof(Dir), "smc-cache");
+  fexmac_option Options[] = {{"MULTIBLOCK", "0"}};
+  /* The cache is enabled through the configuration, so set it up here. */
+  fexmac_install_fault_handlers();
+  (void)Options;
+  fexmac_config Config;
+  fexmac_config_init(&Config);
+  Config.code_cache_enabled = 1;
+  Config.code_cache_directory = Dir;
+  /* Two passes: the second loads the slots' and loops' blocks from the cache. */
+  for (int Pass = 0; Pass < 2; ++Pass) {
+    CheckResult(fexmac_context_create(&Config, &SMCContext), FEXMAC_OK, "context with the code cache");
+    uint8_t* Code = mmap((void*)0x540000000000ull, 4 * P16K, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    uint8_t* Data = MapGuestMemory(P16K);
+    uint8_t* Stacks = MapGuestMemory(2 * 0x10000);
+    SMCPage = Code + P16K;
+    struct SMCGuest G[2];
+    for (int I = 0; I < 2; ++I) {
+      G[I].Entry = SMCPage + 0x800 + (size_t)I * 0x100;
+      G[I].Data = Data + (size_t)I * 0x100;
+      G[I].Stack = Stacks + (size_t)I * 0x10000;
+      WriteSMCLoop(G[I].Entry, SMCPage + 0x1000 * (size_t)(1 + I), G[I].Data);
+    }
+    fexmac_memory_map(SMCContext, A(Code), 4 * P16K, 7);
+    fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+    fexmac_memory_map(SMCContext, A(Stacks), 2 * 0x10000, 3);
+    pthread_t T[2];
+    for (int I = 0; I < 2; ++I) {
+      fexmac_thread_create(SMCContext, &G[I].Thread);
+      pthread_create(&T[I], NULL, SMCRunner, &G[I]);
+    }
+    for (int I = 0; I < 2; ++I) {
+      pthread_join(T[I], NULL);
+    }
+    uint64_t Expected = 0;
+    for (uint64_t C = SMCIterations; C > 0; --C) {
+      Expected += C & 0xFF;
+    }
+    int Right = 1;
+    for (int I = 0; I < 2; ++I) {
+      uint64_t Sum, Bad;
+      memcpy(&Sum, G[I].Data, 8);
+      memcpy(&Bad, G[I].Data + 8, 8);
+      printf("  pass %d thread %d: %" PRIu64 " stale iterations, sum %" PRIu64 " (x86 %" PRIu64 ")\n", Pass, I, Bad, Sum, Expected);
+      Right &= G[I].Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected;
+      fexmac_thread_destroy(G[I].Thread);
+    }
+    Check(Right, "pass %d: every thread saw each of its own writes", Pass);
+    fexmac_context_flush_cache(SMCContext);
+    fexmac_context_destroy(SMCContext);
+  }
+}
+
+/* One thread alone first (its page write-protected, its writes taken as code writes),
+ * then a second thread created while it runs, rewriting its own code on the same page:
+ * the page moves to byte checks when the second thread is created. */
+static void TestSMCSecondThreadLater(void) {
+  fexmac_install_fault_handlers();
+  SMCContext = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(4 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stacks = MapGuestMemory(2 * 0x10000);
+  SMCPage = Code + P16K;
+  struct SMCGuest G[2];
+  for (int I = 0; I < 2; ++I) {
+    G[I].Entry = SMCPage + 0x800 + (size_t)I * 0x100;
+    G[I].Data = Data + (size_t)I * 0x100;
+    G[I].Stack = Stacks + (size_t)I * 0x10000;
+    WriteSMCLoop(G[I].Entry, SMCPage + 0x1000 * (size_t)(1 + I), G[I].Data);
+  }
+  fexmac_memory_map(SMCContext, A(Code), 4 * P16K, 7);
+  fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+  fexmac_memory_map(SMCContext, A(Stacks), 2 * 0x10000, 3);
+  pthread_t T[2];
+  fexmac_thread_create(SMCContext, &G[0].Thread);
+  pthread_create(&T[0], NULL, SMCRunner, &G[0]);
+  const uint64_t Start = NowNs();
+  while (fexmac_memory_code_write_count(SMCContext) < 2000 && NowNs() - Start < 10000000000ull) {
+    usleep(100);
+  }
+  const uint64_t Alone = fexmac_memory_code_write_count(SMCContext);
+  printf("  alone: %" PRIu64 " code writes handled (write protection in use)\n", Alone);
+  Check(Alone >= 2000, "the first thread's writes went through write protection while it was alone");
+  fexmac_thread_create(SMCContext, &G[1].Thread);
+  pthread_create(&T[1], NULL, SMCRunner, &G[1]);
+  for (int I = 0; I < 2; ++I) {
+    pthread_join(T[I], NULL);
+  }
+  uint64_t Expected = 0;
+  for (uint64_t C = SMCIterations; C > 0; --C) {
+    Expected += C & 0xFF;
+  }
+  int Right = 1;
+  for (int I = 0; I < 2; ++I) {
+    uint64_t Sum, Bad;
+    memcpy(&Sum, G[I].Data, 8);
+    memcpy(&Bad, G[I].Data + 8, 8);
+    printf("  thread %d: stop %d, %" PRIu64 " stale iterations, sum %" PRIu64 " (x86 %" PRIu64 ")\n", I, G[I].Stop.reason, Bad, Sum, Expected);
+    Right &= G[I].Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected;
+  }
+  printf("  code writes handled in all %" PRIu64 "\n", fexmac_memory_code_write_count(SMCContext));
+  Check(Right, "both threads saw each of their own writes, before and after the second thread came");
+  for (int I = 0; I < 2; ++I) {
+    fexmac_thread_destroy(G[I].Thread);
+  }
+  fexmac_context_destroy(SMCContext);
+}
+
+/* One thread alone: write protection as before (every write a code write), right results. */
+static void TestSMCSingleThread(void) {
+  fexmac_install_fault_handlers();
+  SMCContext = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(2 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  struct SMCGuest G;
+  G.Entry = Code + 0x800;
+  G.Data = Data;
+  G.Stack = Stack;
+  WriteSMCLoop(G.Entry, Code + 0x1000, G.Data);
+  fexmac_memory_map(SMCContext, A(Code), 2 * P16K, 7);
+  fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+  fexmac_memory_map(SMCContext, A(Stack), 0x10000, 3);
+  fexmac_thread_create(SMCContext, &G.Thread);
+  SMCRunner(&G);
+  uint64_t Sum, Bad, Expected = 0;
+  for (uint64_t C = SMCIterations; C > 0; --C) {
+    Expected += C & 0xFF;
+  }
+  memcpy(&Sum, Data, 8);
+  memcpy(&Bad, Data + 8, 8);
+  printf("  %" PRIu64 " stale iterations, sum %" PRIu64 " (x86 %" PRIu64 "), code writes handled %" PRIu64 "\n", Bad, Sum, Expected,
+         fexmac_memory_code_write_count(SMCContext));
+  Check(G.Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected, "right results");
+  Check(fexmac_memory_code_write_count(SMCContext) >= SMCIterations - 1, "every write taken as a code write (write protection, not byte checks)");
+  fexmac_thread_destroy(G.Thread);
+  fexmac_context_destroy(SMCContext);
+}
+
+/* One thread patches the function the OTHER calls, then publishes the iteration through
+ * memory (x86 orders the two stores); the reader waits for it, calls, checks, and
+ * acknowledges. The synchronised form of cross-modifying code. */
+static void TestSMCCrossThread(void) {
+  fexmac_install_fault_handlers();
+  SMCContext = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(2 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stacks = MapGuestMemory(2 * 0x10000);
+  uint8_t* Slot = Code + P16K + 0x1000;
+  Slot[0] = 0xB8;
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  const uint64_t Flag = A(Data) + 0x800, Ack = A(Data) + 0x808;
+  /* writer: rdi = slot, rsi = flag, rdx = ack, rcx = N
+   * loop: mov [rdi+1], cl; mov [rsi], rcx; wait: cmp [rdx], rcx; jne wait; dec rcx; jnz loop; hlt */
+  uint8_t* P = Code + P16K;
+  uint8_t* Writer = P;
+  MovImm(&P, RDI, A(Slot));
+  MovImm(&P, RSI, Flag);
+  MovImm(&P, RDX, Ack);
+  MovImm(&P, RCX, SMCIterations);
+  uint8_t* Loop = P;
+  Put(&P, "88 4f 01 48 89 0e");
+  uint8_t* Wait = P;
+  Put(&P, "48 39 0a 75");
+  *P = (uint8_t)(int8_t)(Wait - (P + 1));
+  ++P;
+  Put(&P, "48 ff c9 75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  /* reader: rdi = slot, rsi = flag, rdx = ack, rbx = data, rcx = N
+   * loop: wait: cmp [rsi], rcx; jne wait; call rdi; cmp al, cl; je ok; inc qword [rbx+8];
+   *       ok: mov [rdx], rcx; dec rcx; jnz loop; hlt */
+  P = Code + 0x100;
+  uint8_t* Reader = P;
+  MovImm(&P, RDI, A(Slot));
+  MovImm(&P, RSI, Flag);
+  MovImm(&P, RDX, Ack);
+  MovImm(&P, RBX, A(Data));
+  MovImm(&P, RCX, SMCIterations);
+  Loop = P;
+  Put(&P, "48 39 0e 75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "ff d7 38 c8 74 04 48 ff 43 08 48 89 0a 48 ff c9 75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  fexmac_memory_map(SMCContext, A(Code), 2 * P16K, 7);
+  fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+  fexmac_memory_map(SMCContext, A(Stacks), 2 * 0x10000, 3);
+  struct SMCGuest G[2];
+  G[0].Entry = Writer;
+  G[1].Entry = Reader;
+  pthread_t T[2];
+  for (int I = 0; I < 2; ++I) {
+    G[I].Stack = Stacks + (size_t)I * 0x10000;
+    fexmac_thread_create(SMCContext, &G[I].Thread);
+  }
+  for (int I = 0; I < 2; ++I) {
+    pthread_create(&T[I], NULL, SMCRunner, &G[I]);
+  }
+  for (int I = 0; I < 2; ++I) {
+    pthread_join(T[I], NULL);
+  }
+  uint64_t Bad;
+  memcpy(&Bad, Data + 8, 8);
+  printf("  reader: %" PRIu64 " of %d calls ran the function before the writer's patch (stops %d, %d)\n", Bad, SMCIterations, G[0].Stop.reason,
+         G[1].Stop.reason);
+  Check(G[0].Stop.reason == FEXMAC_STOP_HALT && G[1].Stop.reason == FEXMAC_STOP_HALT && Bad == 0,
+        "the reader always ran the patched function after the writer published it");
+  for (int I = 0; I < 2; ++I) {
+    fexmac_thread_destroy(G[I].Thread);
+  }
+  fexmac_context_destroy(SMCContext);
+}
+
 const struct Subtest MemoryChangeSubtests[] = {
   {"mc-mprotect-same-thread", TestMprotectSameThread, 0, NULL, NULL, 0},
   {"mc-mmap-same-thread", TestMmapSameThread, 0, NULL, NULL, 0},
@@ -1389,6 +1766,16 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-host-call-in-range", TestHostCallInRange, 0, NULL, NULL, 0},
   {"mc-mixed-page", TestMixedPage, 0, NULL, NULL, 0},
   {"mc-stress", TestStress, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page", TestSMCSharedPage, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-same-4k", TestSMCSharedPage4K, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-loops-too", TestSMCSharedPageLoops, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-multiblock", TestSMCSharedPageMultiblock, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-watched", TestSMCSharedPageWatched, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-mixed", TestSMCSharedPageMixed, 0, NULL, NULL, 0},
+  {"mc-smc-shared-page-cache", TestSMCSharedPageCache, 0, NULL, NULL, 0},
+  {"mc-smc-cross-thread", TestSMCCrossThread, 0, NULL, NULL, 0},
+  {"mc-smc-second-thread-later", TestSMCSecondThreadLater, 0, NULL, NULL, 0},
+  {"mc-smc-single-thread", TestSMCSingleThread, 0, NULL, NULL, 0},
   {"mc-forgot-hlt-protnone", TestHltProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-untranslated-protnone", TestUntranslatedProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-protnone-near-translated", TestProtNoneNearTranslated, 0, NULL, NULL, 0},
