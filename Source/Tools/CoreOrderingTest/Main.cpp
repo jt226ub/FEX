@@ -96,6 +96,7 @@
 #include <unistd.h>
 #include <execinfo.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <signal.h>
 #include <vector>
 
@@ -3988,9 +3989,24 @@ int main(int argc, char** argv) {
   const char* QosName = Opt.Qos == QOS_CLASS_BACKGROUND ? "background" : (Opt.Qos == QOS_CLASS_UTILITY ? "utility" : "user-interactive");
   {
     const auto [GHz, Cpu] = CalibrateAtGuestQos();
-    printf("guest threads: QoS %s; a thread of that class measured %.2f GHz (best of 20) on CPU %d\n"
-           "  (on the M4 Mac mini: CPUs 0-5 are efficiency cores, at most about 2.9 GHz; 6-9 performance cores, about 4.4 GHz)\n",
-           QosName, GHz, Cpu);
+    printf("guest threads: QoS %s; a thread of that class measured %.2f GHz (best of 20) on CPU %d\n", QosName, GHz, Cpu);
+    // The machine's core types as macOS reports them (hw.perflevelN: 0 is the fastest).
+    // macOS does not say which CPU numbers belong to which type; the GHz above tells.
+    int Levels = 0;
+    size_t Size = sizeof(Levels);
+    if (sysctlbyname("hw.nperflevels", &Levels, &Size, nullptr, 0) == 0 && Levels > 0) {
+      printf("  this machine's core types:");
+      for (int L = 0; L < Levels; ++L) {
+        char Name[64] = "?";
+        int Count = 0;
+        size_t NameSize = sizeof(Name), CountSize = sizeof(Count);
+        const std::string Prefix = "hw.perflevel" + std::to_string(L);
+        sysctlbyname((Prefix + ".name").c_str(), Name, &NameSize, nullptr, 0);
+        sysctlbyname((Prefix + ".logicalcpu").c_str(), &Count, &CountSize, nullptr, 0);
+        printf("%s %d %s", L ? "," : "", Count, Name);
+      }
+      printf("\n");
+    }
   }
   const bool ScalarTSO = Opt.Mode != Options::TSO::Off;
   const bool OtherTSO = Opt.Mode == Options::TSO::On;
