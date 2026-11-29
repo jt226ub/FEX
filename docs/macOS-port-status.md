@@ -1927,19 +1927,40 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   --launches 9`), and anything on a second chip generation.
 - **Physical-Mac runner:** a dedicated non-admin macOS user for the runner (the owner's
   to set up); until then no nightly schedule. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
-- **Translation does not scale with threads in one process** (found by the round 4
-  review, also on `macos/v1`): 8 threads translate about as many blocks per second as 1
-  (0.8 to 0.9 million), while 8 processes reach about 5.2 million together. Samples show
-  the shared guest-to-host map's lock (taken for writing for every block and its links)
-  and the copy of each block into the shared code buffer. Per-thread code-buffer chunks
-  and a map that does not serialise writers would be the fix (not done). Pre-translation
-  should use several processes meanwhile.
+- **Translation with several threads in one process** (round 4 review; measured for a
+  caller in round 5, 1c, M6, fast cores, machine at load 13 to 20, provisional): a guest
+  whose 8 threads each enter 10 MiB of new compiled x86-64 code at once waits **3.3 s**
+  until all of them have run it once when the embedder has registered any host-call point,
+  as long as one thread translating all 80 MiB (3.4 s), against 0.45 s for one thread and
+  10 MiB, and 0.6 to 0.9 s for 8 separate processes. With no host-call point it waits
+  **0.8 s**. Cause of the difference: `HostCallRegistry::TokenAt`
+  (`Source/Embedding/HostCall.inl`), which the decoder calls for every instruction once a
+  point exists, takes a `std::shared_mutex` whose shared lock serialises on an inner mutex
+  (91% of samples, 1.5 million involuntary context switches, 19 s of system time in one
+  4 s run). Also measured: threads entering the SAME code translate it up to 5 times over
+  (blocks are claimed only after translating); the code buffer discards every translation
+  when it grows (16, 32, 64, 128 MB) and when 128 MB is full, and host code is about 2.3
+  bytes per byte of guest code run, so a program running more than about 50 MiB of guest
+  code translates it again on every pass. For tiny blocks (round 4's probe, 1.4 us each)
+  the guest-to-host map's lock is the limit (waits for it are 80% of compile time at 8
+  threads); the copy into the code buffer is 1% of the time with real code and about 8%
+  with tiny blocks (round 4's samples overstated it: on macOS an ITIMER_PROF sample lands
+  after a kernel entry, not where time is spent). Figures, method and a costed proposal:
+  `Scripts/macos_startup_bench.py`, `fexmac_startup_bench`, and the round 5 report (1c).
 - **Package F:** the cache's Linux build is unverified (Linux is advisory). Its macOS
   out-of-space paths are tested since round 4 (`Scripts/macos_cache_nospace_tests.py`:
   new database, append, rotation, a several-megabyte batch; one defect found and fixed).
 
-- **Instruction tests:** five tests the Mac runner skips for CPU features the guest
-  CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
+- **Instruction tests:** the five tests the Mac runner skips for CPU features
+  (`VEX/sha512`, `VEX/vpmadd52luq`, `VEX/vpmadd52huq`, `VEX/avx_vnni_int8`,
+  `VEX/avx_vnni_int16`) cannot run anywhere: the translator implements none of SHA512,
+  AVX-IFMA, AVX-VNNI-INT8 or AVX-VNNI-INT16 (no decoder entries; their CPUID bits are 0 in
+  `CPUID.cpp`), and run without the feature check each stops at its first such
+  instruction with #UD in all four modes (round 5). On Linux they are not run either:
+  upstream's `TestHarnessRunner` returns success for a test whose features are missing
+  (`TestHarnessRunner.cpp` 273). Not a Mac limit: the M6 has FEAT_SHA512, I8MM and
+  DotProd an implementation could use. The sixth skip, `SecondaryModRM/Reg_7_1`, needs
+  Linux system calls.
 - **Repository settings** for the owner ("Repository settings the owner should apply").
 
 Closed in round 4 (`macos/wp-r4-library`): package C's sentence (a sent SIGSEGV or SIGBUS
