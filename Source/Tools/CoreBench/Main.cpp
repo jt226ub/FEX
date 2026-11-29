@@ -482,28 +482,22 @@ int main(int argc, char** argv) {
     Names.push_back(T.substr(0, Eq));
     Values.push_back(T.substr(Eq + 1));
   }
-  // The self-modifying-code mode is stated, not left to fexmac's default (which differs
-  // with and without registered memory), so measured figures do not change with it:
-  // none unless an --option says otherwise, as the benchmark never writes its code and as
-  // macos/v1 measured it. The library's default with registered memory is mtrack: the
-  // configurations *_mtrack of Scripts/macos_bench.py measure that.
-  bool HaveSMC = false;
-  for (const auto& Name : Names) {
-    HaveSMC |= Name == "SMCCHECKS" || Name == "SMCChecks";
-  }
-  if (!HaveSMC) {
-    Names.push_back("SMCCHECKS");
-    Values.push_back("none");
-  }
+  // The self-modifying-code mode is the library's default unless an --option sets it
+  // (round 5: from round 4 package D until then FEXCoreBench stated SMCCHECKS none, so
+  // that its figures stayed comparable with macos/v1 before package D; every headline
+  // figure published until round 5 was taken with detection off, which is not what an
+  // embedder gets). The default with registered memory is mtrack.
   std::vector<fexmac_option> Options;
   for (size_t i = 0; i < Names.size(); ++i) {
     Options.push_back({Names[i].c_str(), Values[i].c_str()});
   }
+  const char* SMCSetting = "library default (mtrack with registered memory)";
   for (size_t i = 0; i < Names.size(); ++i) {
     if (Names[i] == "SMCCHECKS" || Names[i] == "SMCChecks") {
-      fprintf(stderr, "FEXCoreBench: SMCCHECKS %s\n", Values[i].c_str());
+      SMCSetting = Values[i].c_str();
     }
   }
+  fprintf(stderr, "FEXCoreBench: SMCCHECKS %s\n", SMCSetting);
 
   const Image Img = LoadImage(ImagePath);
 
@@ -623,7 +617,12 @@ int main(int argc, char** argv) {
   }
   // What self-modifying-code detection did (the benchmark never writes its code: these are
   // stores to data on host pages shared with code).
-  fprintf(stderr, "FEXCoreBench: code writes handled %llu\n", static_cast<unsigned long long>(fexmac_memory_code_write_count(Context)));
+  fexmac_translation_counters SMCCounters;
+  fexmac_translation_counters_init(&SMCCounters);
+  fexmac_context_get_counters(Context, &SMCCounters);
+  fprintf(stderr, "FEXCoreBench: code writes handled %llu, byte-checked translations %llu of %llu\n",
+          static_cast<unsigned long long>(fexmac_memory_code_write_count(Context)), static_cast<unsigned long long>(SMCCounters.blocks_byte_checked),
+          static_cast<unsigned long long>(SMCCounters.blocks_compiled));
   fexmac_thread_destroy(MainThread);
   if (IdleThread) {
     fexmac_thread_destroy(IdleThread);
