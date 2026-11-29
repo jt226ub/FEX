@@ -1469,11 +1469,11 @@ static void TestStopResyncStorm(void) {
   printf("  %d requests, %ld answered, %" PRIu64 " code writes meanwhile\n", Requests, atomic_load(&StormAnswered), Writes);
   Check(Lost == 0, "no request lost (%ld needed a second request after 1 s)", Lost);
   /* Round 5: with more than one guest thread, guest-writable code is byte-checked rather
-   * than write-protected, so the writers' stores beside their code are no code writes any
-   * more (a request racing the end of a code write: fexmac_memory_hook_test
+   * than write-protected, so the writers' stores beside their code are code writes only
+   * once per page (the first ends the page's write protection) (a request racing the end of a code write: fexmac_memory_hook_test
    * mc-hook-request-during-code-write-finish). */
   Check(atomic_load(&StormOther) == 0, "the spinner only ever stopped for requests, beside four threads storing to their code pages");
-  Check(Writes == 0, "those stores were no code writes (several guest threads: byte checks)");
+  Check(Writes <= Writers, "those stores were code writes at most once per page (%" PRIu64 "; several guest threads: byte checks after the first)", Writes);
   fexmac_thread_destroy(SpinT.Thread);
   for (int w = 0; w < Writers; ++w) {
     fexmac_thread_destroy(W[w].Thread);

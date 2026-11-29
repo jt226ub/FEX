@@ -896,7 +896,9 @@ static void TestLimitHonoured(void) {
   CheckResult(fexmac_memory_limit((fexmac_context*)&Stop, Page, P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_INVALID_HANDLE, "limit: not the context");
   uint8_t* Hole = mmap(NULL, P16K, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   munmap(Hole, P16K);
-  CheckResult(fexmac_memory_limit(G.Context, A(Hole), P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_UNSUPPORTED, "limit on unmapped memory");
+  /* Not registered: refused (round 5 review, D8). Registered but not mapped on the host:
+   * UNSUPPORTED (r1-limit-hole, fexmac_memory_review_test). */
+  CheckResult(fexmac_memory_limit(G.Context, A(Hole), P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_INVALID_ARGUMENT, "limit on memory never registered");
   Teardown(&G);
   CheckResult(fexmac_memory_changed(G.Context, Page, P16K), FEXMAC_ERROR_INVALID_HANDLE, "changed after destroy");
   Check(HostProt(G.Code) == 3, "after destroy the registered protection is back (%s)", ProtName(HostProt(G.Code)));
