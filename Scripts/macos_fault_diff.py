@@ -311,6 +311,78 @@ CASES += [
     ("rv-cmpxchg-nolock-fail-ro", "mov rax, 1\nFAULT: cmpxchg [r15], rbx\nhlt", 1),
 ]
 
+# From the final review of round 4 (round1-work/review-r4-final/tools/xfault.py): lock
+# cmpxchg failing and succeeding at every width and offset on read-only and inaccessible
+# pages, across a page, through rsp and rip; cmpxchg8b/16b; iretq with each pop faulting,
+# enter with each push faulting, far calls, retfq. Plus a misaligned cmpxchg16b, which x86
+# refuses with #GP(0) (the core used to end the process).
+def _final_review_cases():
+    C = []
+    # Item 1: failing / succeeding cmpxchg in every addressing form, onto RO / none pages.
+    for w, reg, acc in (("byte", "bl", "al"), ("word", "bx", "ax"), ("dword", "ebx", "eax"), ("qword", "rbx", "rax")):
+        for off in (0, 1, 3, 7, 12, 15, 0x7c, 0x7f):
+            for prot in (0, 1):
+                for res in ("fail", "ok"):
+                    setup = "mov %s, 1" % acc if res == "fail" else "mov %s, %s ptr [r15]" % (acc, w) if prot else "xor eax, eax"
+                    if prot == 0 and res == "ok":
+                        continue
+                    C.append(("x1-%s-%s-off%x-p%d" % (w, res, off, prot), setup + "\nmov rbx, 0x1122334455667788\nFAULT: lock cmpxchg %s ptr [r15+%d], %s\npushfq\npop rdx\nhlt" % (w, off, reg), prot))
+        # across the page boundary from the RW page below
+        for k in (1, 2, 4, 7):
+            if k >= {"byte": 1, "word": 2, "dword": 4, "qword": 8}[w]:
+                continue  # does not reach the page (dropped from the review's list)
+            C.append(("x1-%s-cross%d-ro" % (w, k), "mov %s, 1\nmov rbx, -1\nFAULT: lock cmpxchg %s ptr [r15-%d], %s\npushfq\npop rdx\nhlt" % (acc, w, k, reg), 1))
+        # through rsp, misaligned
+        C.append(("x1-%s-rsp-mis-ro" % w, "lea rsp, [r15+13]\nmov %s, 1\nFAULT: lock cmpxchg %s ptr [rsp], %s\npushfq\npop rdx\nhlt" % (acc, w, reg), 1))
+        if w in ("dword", "qword"):  # 3 bytes below the page: only these reach it
+            C.append(("x1-%s-rsp-cross-ro" % w, "lea rsp, [r15-3]\nmov %s, 1\nFAULT: lock cmpxchg %s ptr [rsp], %s\nhlt" % (acc, w, reg), 1))
+        # rip-relative
+        C.append(("x1-%s-rip-ro" % w, "_s0:\nmov %s, 1\nFAULT: lock cmpxchg %s ptr [rip + _s0 + 0x14005], %s\npushfq\npop rdx\nhlt" % (acc, w, reg), 1))
+        C.append(("x1-%s-rip-none" % w, "_s0:\nmov %s, 1\nFAULT: lock cmpxchg %s ptr [rip + _s0 + 0x14000], %s\nhlt" % (acc, w, reg), 0))
+    # cmpxchg8b in aligned / misaligned / split positions (x86: any alignment for 8b)
+    for off in (0, 4, 12, 0x7c):
+        for prot in (0, 1):
+            C.append(("x1-8b-fail-off%x-p%d" % (off, prot), "mov eax, 1\nxor edx, edx\nmov ebx, 5\nmov ecx, 6\nFAULT: lock cmpxchg8b [r15+%d]\npushfq\npop rsi\nhlt" % off, prot))
+        C.append(("x1-8b-ok-off%x-ro" % off, "mov eax, [r15+%d]\nmov edx, [r15+%d]\nmov ebx, 5\nmov ecx, 6\nFAULT: lock cmpxchg8b [r15+%d]\nhlt" % (off, off + 4, off), 1))
+    C.append(("x1-8b-cross4-ro", "mov eax, 1\nxor edx, edx\nFAULT: lock cmpxchg8b [r15-4]\npushfq\npop rsi\nhlt", 1))
+    C.append(("x1-16b-fail-ro", "mov eax, 1\nxor edx, edx\nmov ebx, 5\nmov ecx, 6\nFAULT: lock cmpxchg16b [r15+0x20]\npushfq\npop rsi\nhlt", 1))
+    C.append(("x1-16b-rsp-ro", "lea rsp, [r15+0x40]\nmov eax, 1\nFAULT: lock cmpxchg16b [rsp]\nhlt", 1))
+    C.append(("x1-16b-none", "mov eax, 1\nFAULT: lock cmpxchg16b [r15+0x10]\nhlt", 0))
+    # non-locked cmpxchg (same semantics on x86 for a fault)
+    C.append(("x1-nolock-mis-ro", "mov rax, 1\nFAULT: cmpxchg qword ptr [r15+12], rbx\nhlt", 1))
+
+    # Item 2: iretq with each of the 5 pops faulting (rsp placed so pop k is the first on the
+    # none page), retfq, enter N,L for L 0..4 with each push faulting, far call.
+    for k in range(1, 6):
+        C.append(("x2-iretq-pop%d-none" % k, "lea rsp, [r15-%d]\nstc\nFAULT: iretq\nhlt" % (8 * (k - 1)), 0, False))
+        # misaligned: pop k straddles
+        C.append(("x2-iretq-pop%d-split-none" % k, "lea rsp, [r15-%d]\nFAULT: iretq\nhlt" % (8 * (k - 1) + 4), 0, False))
+    for lvl in range(0, 6):
+        for pushk in range(1, lvl + 2):
+            # push k (1 = rbp, 2..lvl = nested copies, lvl+1 = frame ptr when lvl>0) is the first to fault on a RO page
+            C.append(("x2-enter-l%d-push%d-ro" % (lvl, pushk), "lea rsp, [r15+0x4000+%d]\nlea rbp, [r15+0x4200]\nmov rax, 0x99\nFAULT: enter 32, %d\nmov rcx, [rbp]\nhlt" % (8 * (pushk - 1), lvl), 1))
+        if lvl >= 2:
+            C.append(("x2-enter-l%d-nestload-none" % lvl, "lea rbp, [r15+0x10]\nFAULT: enter 16, %d\nhlt" % lvl, 0))
+            C.append(("x2-enter-l%d-mis-ro" % lvl, "lea rsp, [r15+0x4000+12]\nlea rbp, [r15+0x4200+4]\nFAULT: enter 16, %d\nhlt" % lvl, 1))
+    # 16-bit enter with nesting
+    C.append(("x2-enter16-l2-push3-ro", "lea rsp, [r15+0x4004]\nlea rbp, [r15+0x4200]\nFAULT: data16 enter 16, 2\nhlt", 1))
+    # enter N,0 / leave common path
+    C.append(("x2-enter0-ro", "lea rsp, [r15+0x4000]\nFAULT: enter 64, 0\nhlt", 1))
+    C.append(("x2-enter0-frame-ok", "lea rsp, [r15+0x4100]\nFAULT: enter 0x200, 0\nmov qword ptr [rsp], 1\nhlt", 1))
+    # far call 64: push1 (cs) faults / push2 (rip) faults
+    C.append(("x2-callfar64-push1-ro", "lea rsp, [r15+0x4000]\nmov qword ptr [rdi], 0x1000\nmov word ptr [rdi+8], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False))
+    C.append(("x2-callfar64-mis-ro", "lea rsp, [r15+0x4004]\nmov qword ptr [rdi], 0x1000\nmov word ptr [rdi+8], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False))
+    C.append(("x2-callfar32-push1-ro", "lea rsp, [r15+0x4000]\nmov dword ptr [rdi], 0x1000\nmov word ptr [rdi+4], 0x33\nFAULT: call fword ptr [rdi]\nhlt", 1, False))
+    C.append(("x2-retfq-pop1-none", "lea rsp, [r15]\nFAULT: .byte 0x48, 0xcb\nhlt", 0, False))
+
+
+    C.append(("x1-16b-mis-gp", "mov rax, 1\nFAULT: lock cmpxchg16b [rdi+8]\nhlt", 1, False))
+    C.append(("x1-16b-mis-gp-fail", "mov rax, 1\nmov rdx, 2\nFAULT: lock cmpxchg16b [rdi+4]\nhlt", 1, False))
+    return C
+
+
+CASES += _final_review_cases()
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the
