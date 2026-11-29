@@ -2678,6 +2678,180 @@ static void TestRefusals(void) {
   fexmac_context_destroy(Context);
 }
 
+/* ---- The registry's read path (round 5) ---- */
+
+static fexmac_host_call_action IndexCountHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  __atomic_fetch_add((uint32_t*)UserData + Call->index, 1, __ATOMIC_RELAXED);
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+/* hc-registry-shared-page: two points on one guest page; removing the first must leave the
+ * second a point for translations made afterwards (the registry's page filter counts the
+ * registrations of each page, it does not forget a page while one is left). The second
+ * point is reached for the first time only after the removal, so its translation asks the
+ * registry then. */
+static void TestRegistrySharedPage(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P1 = (uint64_t)(uintptr_t)M.Hole + 0x100, P2 = (uint64_t)(uintptr_t)M.Hole + 0x200;
+  uint32_t Counts[2] = {0, 0};
+  CheckResult(fexmac_host_call_add(Context, P1, IndexCountHost, &Counts[0]), FEXMAC_OK, "add P1");
+  CheckResult(fexmac_host_call_add(Context, P2, IndexCountHost, &Counts[1]), FEXMAC_OK, "add P2");
+  struct Asm A = {M.Code, 0};
+  const uint64_t First = Here(&A);
+  CallTo(&A, P1);
+  Hlt(&A);
+  A.At = 0x800;
+  const uint64_t Second = Here(&A);
+  CallTo(&A, P2);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_stop S = RunFrom(Thread, First, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[0] == 1, "P1: stop %s, %u calls", StopName(S.reason), Counts[0]);
+  CheckResult(fexmac_host_call_remove(Context, P1), FEXMAC_OK, "remove P1");
+  S = RunFrom(Thread, Second, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[1] == 1, "P2 after P1's removal: stop %s at 0x%" PRIx64 ", %u calls (1 wanted)",
+        StopName(S.reason), S.instruction_address, Counts[1]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-sites-threads: 8 guest threads, each on its own host thread, call every one of
+ * 4,096 points of one range (stride 16) twice, all at once: every point's first
+ * translation happens while other threads look points up (the registry's table of sites
+ * grows many times meanwhile). Every call must reach the host function exactly once. */
+enum { SitePoints = 4096, SiteThreads = 8, SitePasses = 2 };
+struct SiteWorker {
+  fexmac_context* Context;
+  uint64_t Start, StackTop;
+  volatile int* Go;
+  fexmac_stop Stop;
+};
+static void* SiteWorkerMain(void* Arg) {
+  struct SiteWorker* W = Arg;
+  fexmac_thread* Thread = NULL;
+  if (fexmac_thread_create(W->Context, &Thread) != FEXMAC_OK) {
+    W->Stop.reason = FEXMAC_STOP_NONE;
+    return NULL;
+  }
+  while (!__atomic_load_n(W->Go, __ATOMIC_ACQUIRE)) {
+  }
+  W->Stop = RunFrom(Thread, W->Start, W->StackTop);
+  fexmac_thread_destroy(Thread);
+  return NULL;
+}
+static void TestRegistrySitesThreads(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, SitePoints, IndexCountHost, Counts), FEXMAC_OK, "add range");
+  /* mov r12, passes; outer: mov r11, base; mov rcx, points; inner: push rcx; call r11;
+   * pop rcx; add r11, 16; dec rcx; jnz inner; dec r12; jnz outer; hlt */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  MovImm(&A, R12, SitePasses);
+  const uint64_t Outer = Here(&A);
+  MovImm(&A, R11, Base);
+  MovImm(&A, RCX, SitePoints);
+  const uint64_t Inner = Here(&A);
+  Push(&A, RCX);
+  Push(&A, R11);
+  CallReg(&A, R11);
+  Pop(&A, R11);
+  Pop(&A, RCX);
+  Bytes(&A, "49 83 c3 10"); /* add r11, 16 */
+  LoopRcx(&A, Inner);
+  Bytes(&A, "49 ff cc 0f 85"); /* dec r12; jnz outer */
+  D32(&A, (uint32_t)(Outer - (Here(&A) + 4)));
+  Hlt(&A);
+  volatile int Go = 0;
+  struct SiteWorker W[SiteThreads];
+  pthread_t T[SiteThreads];
+  for (int i = 0; i < SiteThreads; ++i) {
+    W[i].Context = Context;
+    W[i].Start = Start;
+    W[i].StackTop = M.StackTop - (uint64_t)i * 0x4000;
+    W[i].Go = &Go;
+    fexmac_stop_init(&W[i].Stop);
+    pthread_create(&T[i], NULL, SiteWorkerMain, &W[i]);
+  }
+  usleep(20000);
+  __atomic_store_n(&Go, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < SiteThreads; ++i) {
+    pthread_join(T[i], NULL);
+    Check(W[i].Stop.reason == FEXMAC_STOP_HALT, "thread %d: stop %s at 0x%" PRIx64, i, StopName(W[i].Stop.reason),
+          W[i].Stop.instruction_address);
+  }
+  int Wrong = 0;
+  for (int i = 0; i < SitePoints; ++i) {
+    if (Counts[i] != SiteThreads * SitePasses) {
+      if (Wrong++ < 5) {
+        Check(0, "point %d: %u calls, %d wanted", i, Counts[i], SiteThreads * SitePasses);
+      }
+    }
+  }
+  Check(Wrong == 0, "%d of %d points called a wrong number of times", Wrong, SitePoints);
+  fexmac_context_destroy(Context);
+}
+
+#ifdef HOSTCALL_HOOKS
+/* hc-registry-no-read-lock: with a point registered (on a page of its own), translating
+ * 600 blocks of ordinary code on other pages makes no registry lock acquisition and no
+ * exact search: the decoder asks about every instruction, and each answer must come from
+ * the registry's lock-free filter (round 5, 1c: the lock serialised translation across
+ * threads). The point itself still works. */
+static void TestRegistryNoReadLock(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls = 0;
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, &Calls), FEXMAC_OK, "add");
+  /* 600 blocks of four `add rax, 1` and a `jmp` to the next, then hlt. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  MovImm(&A, RAX, 0);
+  for (int b = 0; b < 600; ++b) {
+    for (int i = 0; i < 4; ++i) {
+      Bytes(&A, "48 83 c0 01");
+    }
+    JmpTo(&A, Here(&A) + 5);
+  }
+  Hlt(&A);
+  const uint64_t Calling = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  uint64_t Locks0, Exact0, Locks1, Exact1;
+  fexmac_testing_host_call_registry_counts(&Locks0, &Exact0);
+  fexmac_stop S = RunFrom(Thread, Start, M.StackTop);
+  fexmac_testing_host_call_registry_counts(&Locks1, &Exact1);
+  const fexmac_x86_state St = GetState(Thread);
+  Check(S.reason == FEXMAC_STOP_HALT && St.gpr[RAX] == 2400, "ordinary code: stop %s, rax %" PRIu64, StopName(S.reason), St.gpr[RAX]);
+  Check(Locks1 - Locks0 == 0, "translating 600 blocks of ordinary code took the registry's lock %" PRIu64 " times (0 wanted)",
+        Locks1 - Locks0);
+  Check(Exact1 - Exact0 == 0, "translating 600 blocks of ordinary code made %" PRIu64 " exact registry searches (0 wanted)",
+        Exact1 - Exact0);
+  S = RunFrom(Thread, Calling, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Calls == 1, "the point: stop %s, %u calls", StopName(S.reason), Calls);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+#endif
+
 #ifdef HOSTCALL_HOOKS
 /* ---- The call/return stack after nested calls (test-only build) ---- */
 
@@ -2851,6 +3025,7 @@ static void TestBoundaryBarriers(void) {
   BarrierCase(Deferred, 2, 1, 1, "TSODEFERRED after the switch");
 }
 
+
 static void TestCallRetAfterNesting(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -2884,6 +3059,8 @@ static const struct Subtest Subtests[] = {
   {"hc-abi", TestAbi, 0, NULL, NULL, 0},
   {"hc-loops-options", TestLoops, 0, NULL, NULL, 0},
   {"hc-register-translated", TestRegisterTranslated, 0, NULL, NULL, 0},
+  {"hc-registry-shared-page", TestRegistrySharedPage, 0, NULL, NULL, 0},
+  {"hc-registry-sites-threads", TestRegistrySitesThreads, 0, NULL, NULL, 0},
   {"hc-multiblock-branch", TestMultiblockBranch, 0, NULL, NULL, 0},
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
   {"hc-actions-exact-faults", TestActions, 0, NULL, NULL, 0},
@@ -2918,6 +3095,7 @@ static const struct Subtest Subtests[] = {
   {"nest-code-buffer-switch", TestNestCodeBufferSwitch, 0, NULL, NULL, 0},
   {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
+  {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
 #endif
 };
 

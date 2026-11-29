@@ -133,8 +133,12 @@ namespace {
   // their absence on the M6, see hc-boundary-barriers).
   std::atomic<uint64_t> TestBarriers[2] {};
 #define FEXMAC_COUNT_BARRIER(i) TestBarriers[i].fetch_add(1, std::memory_order_relaxed)
+  // fexmac_testing_host_call_registry_counts: the registry's read path.
+  std::atomic<uint64_t> TestRegistry[2] {};
+#define FEXMAC_COUNT_REGISTRY(i) fexmac::TestRegistry[i].fetch_add(1, std::memory_order_relaxed)
 #else
 #define FEXMAC_COUNT_BARRIER(i) ((void)0)
+#define FEXMAC_COUNT_REGISTRY(i) ((void)0)
 #endif
   inline void BarrierIntoHost(fexmac_context* Context) {
     if (Context->OrderedNow()) {
@@ -601,7 +605,9 @@ uint64_t HostCallRegistry::TokenAt(uint64_t Address) {
   if (!AnyFlag.load(std::memory_order_acquire) && Address != ReturnAddress) {
     return 0;
   }
+  FEXMAC_COUNT_REGISTRY(1);
   {
+    FEXMAC_COUNT_REGISTRY(0);
     std::shared_lock Lock {Mutex};
     auto It = Sites.find(Address);
     if (It != Sites.end() && (It->second->ReturnPoint || It->second->Binding.load(std::memory_order_relaxed))) {
@@ -614,6 +620,7 @@ uint64_t HostCallRegistry::TokenAt(uint64_t Address) {
     }
   }
   // First translation of this point: make its site.
+  FEXMAC_COUNT_REGISTRY(0);
   std::unique_lock Lock {Mutex};
   const Range* R;
   uint32_t Index;
@@ -642,6 +649,8 @@ bool HostCallRegistry::AnyInRange(uint64_t Begin, uint64_t End) {
   if (!AnyFlag.load(std::memory_order_acquire) || End <= Begin) {
     return false;
   }
+  FEXMAC_COUNT_REGISTRY(1);
+  FEXMAC_COUNT_REGISTRY(0);
   std::shared_lock Lock {Mutex};
   auto It = Ranges.upper_bound(Begin);
   if (It != Ranges.begin()) {
@@ -923,5 +932,13 @@ fexmac_result fexmac_thread_call_abandon(fexmac_thread* thread) {
 extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest) {
   *into_host = fexmac::TestBarriers[0].load();
   *into_guest = fexmac::TestBarriers[1].load();
+}
+extern "C" void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups) {
+  if (reader_locks) {
+    *reader_locks = fexmac::TestRegistry[0].load();
+  }
+  if (exact_lookups) {
+    *exact_lookups = fexmac::TestRegistry[1].load();
+  }
 }
 #endif

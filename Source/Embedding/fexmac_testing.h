@@ -120,6 +120,12 @@ FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
  * the process started: only while ordering emulation is in effect. */
 FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest);
 
+/* The host-call registry's read path since the process started (round 5): lock
+ * acquisitions made by a translation's lookups (HLE::SyscallHandler::HostCallAt and
+ * HostCallInRange), and lookups that went past the registry's cheap filters to its exact
+ * search. Either may be NULL. */
+FEXMAC_EXPORT void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups);
+
 #ifdef __cplusplus
 }
 #endif
