@@ -543,7 +543,10 @@ def _stub_cases():
         ("vst32", "movd dword ptr [rdx], xmm1", "rdx", "r15-0x1000+14", "r15-2", 1),
     ]
     for name, ins, reg, first, second, prot in forms:
-        head = "lea %s, [%s]\nmov ecx, 1\n1:\n" % (reg, first)
+        # add r8, 1 first in the loop: the access is not the first instruction of its
+        # block, so a fault reported at the block's start would be resumed with r8 one
+        # higher.
+        head = "lea %s, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (reg, first)
         tail = "\nlea %s, [%s]\nsub ecx, 1\njnc 1b\n" % (reg, second)
         fault = head + "FAULT: " + ins + tail + "hlt"
         ref = head + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"
