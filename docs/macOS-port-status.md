@@ -305,7 +305,7 @@ instructions on memory and for `pop` to an rsp-based address; `pop [m]` and `lea
 reordered; 32-byte stores upper half first; `rep movs`/`stos` loops that use the guest's
 rcx/rsi/rdi as their induction variables, in page-bounded 32-byte chunk runs; interrupt
 checks on block entries, back-edges, conditional back-edges and inside `rep` loops; no
-code check for undecodable instructions. The code cache's port revision is 3.
+code check for undecodable instructions. The code cache's port revision was 3 then (10 after the round 4 integration; the reasons are listed in `DiskCacheMacOS.inl`).
 
 Performance, the review's microbenchmarks (best of 5, `SMCCHECKS none`, M4, machine
 shared with other builds, so differences under about 5% are noise). Base: `macos/v1`
@@ -686,7 +686,7 @@ round 4 these were emitted plain whatever the settings said (upstream FEX's rule
   Instruction tests `Test_macOS/stack_misaligned` (push, pop, call, ret, enter, leave across
   16 bytes, a 4K page and the 16K page, twice) and `stack_guard_{push,call,pop,ret}` (a page
   fault at the instruction, `Known_Failures_macOS`), and fault-differential cases `stk-*`.
-  Code-cache port revision 8.
+  Code-cache port revision 8 on the branch (10 after the round 4 integration).
 - Cost (M6, shared machine, load average 7 to 10 on the fast cores and 20 to 29 on the
   Efficiency cores; the umbrella's round 4 report, task A1, has the tables and commands):
   on the 15-kernel headline about +1% with scalar ordering, +1.4% with everything on, +0.5%
@@ -717,7 +717,7 @@ and without a fence in every mode, so they show nothing about the fence on this 
 macOS only, the JIT compares the old value with the expected one in scratch registers
 (the flags are untouched) and executes `dmb ish` when they differ; `fexmac_hook_test
 cas-fail-fence-code` checks the translation for it (0 of 3 on `macos/v1`, 3 of 3 now).
-Code-cache port revision 9. The other locked forms (`xadd`, `xchg`, `lock
+Code-cache port revision 9 on the branch (10 after the round 4 integration). The other locked forms (`xadd`, `xchg`, `lock
 add/adc/sub/sbb/or/and/xor/inc/dec/not`, `lock bts/btr/btc`, and the fence idioms `lock or
 [m], 0` and `lock add [m], 0`) are LSE atomic memory operations (`ldaddal`, `swpal`,
 `ldsetal`, `ldclral`, `ldeoral`), which always write, also when the value does not change, so
@@ -1829,8 +1829,11 @@ pops 64-bit values ("Known upstream behaviour, not macOS failures").
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:
 
-- **Criterion 5 known gap** (above): the owner decides whether it is accepted for 1.0 or
-  needs one of the two remedies described.
+- **Criterion 5 known gap** (above, the misaligned back-patch): the owner decides whether it
+  is accepted or needs one of the two remedies described. Round 4 measured both (task A8:
+  emulating every time makes `rep_movs` with every ordering setting on 156 times slower; the
+  stub remedy's steady-state code costs nothing measurable; no test on the M6 shows the gap)
+  and recommends the stub remedy for round 5.
 - **Benchmark figures:** accept the PROVISIONAL figures or re-measure on a quieter
   machine (`python3 Scripts/macos_bench.py --loader build/Bin/FEXCoreBench --out
   bench-out --final --write-docs`, from a clean tree).
@@ -1847,6 +1850,10 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   out-of-space paths are tested since round 4 (`Scripts/macos_cache_nospace_tests.py`:
   new database, append, rotation, a several-megabyte batch; one defect found and fixed).
 
+- **Instruction tests:** five tests the Mac runner skips for CPU features the guest
+  CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
+- **Repository settings** for the owner ("Repository settings the owner should apply").
+
 Closed in round 4 (`macos/wp-r4-library`): package C's sentence (a sent SIGSEGV or SIGBUS
 can re-enter a chained handler) is in `docs/macOS-embedding-interface.md` with its test
 (`fexmac_library_test sent-*`); package D's intermittent `cache-fork` failure was
@@ -1859,9 +1866,6 @@ J's guard-mapping failure is tested with the kernel refusing the real mapping
 (`fexmac_library_hook_test code-buffer-guard-*`, behaviour was right), and its
 unlocked read of the current code buffer is fixed (a lock; ThreadSanitizer: 113 races
 before, 0 after).
-- **Instruction tests:** five tests the Mac runner skips for CPU features the guest
-  CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
-- **Repository settings** for the owner ("Repository settings the owner should apply").
 
 ## Document review (exit criterion 11)
 
