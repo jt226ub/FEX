@@ -162,8 +162,14 @@ bool GuestMemory::SetHostBits(uint64_t HostPageAddress, uint8_t Set, uint8_t Cle
   uint8_t Old = __atomic_load_n(Byte, __ATOMIC_SEQ_CST);
   while (!__atomic_compare_exchange_n(Byte, &Old, static_cast<uint8_t>((Old & ~Clear) | Set), true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
   }
-  // The bits QueryGuestExecutableRange reads: translators look their range up again.
-  if ((Old ^ ((Old & ~Clear) | Set)) & (HostSMCChecked | HostLimitNoRead)) {
+  // The bits QueryGuestExecutableRange reads: translators look their range up again. A
+  // page marked for byte checks changes no answer while the context has several guest
+  // threads (all guest-writable code is checked then, and only such pages are marked; the
+  // count dropping to one raises the epoch itself), and marking happens for every page
+  // first translated then: not raised for it, or every thread would look its range up
+  // again for every block.
+  const uint8_t Changed = Old ^ ((Old & ~Clear) | Set);
+  if ((Changed & HostLimitNoRead) || ((Changed & HostSMCChecked) && !MultiThreadedSMC())) {
     RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   }
   return true;
