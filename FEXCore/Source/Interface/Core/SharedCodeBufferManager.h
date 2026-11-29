@@ -14,6 +14,7 @@ $end_info$
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -182,8 +183,14 @@ public:
 #endif
 
 private:
+  // Read by every thread that translates and at every thread's creation, replaced by
+  // whichever thread finds the current buffer full: guarded by LatestMutex (a
+  // shared_ptr copied while another thread assigns it is a data race; round 4, A7).
+  // Held only to read or replace the pointer and while a replacement buffer is made.
+  std::mutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
 
+  // With LatestMutex held.
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size, bool AllowFailure = false);
 
   bool NameJITBuffers {true};

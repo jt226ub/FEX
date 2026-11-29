@@ -166,11 +166,13 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size, 
 
 #ifdef __APPLE__
 bool SharedCodeBufferManager::TryAllocateFirst() {
+  std::lock_guard Lock {LatestMutex};
   return Latest || AllocateNew(INITIAL_CODE_SIZE, true);
 }
 #endif
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     AllocateNew(INITIAL_CODE_SIZE);
   }
@@ -178,17 +180,20 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    AllocateNew(INITIAL_CODE_SIZE);
+    return Latest;
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->TotalAllocationSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+  std::lock_guard Lock {LatestMutex};
   return AllocateNew(MAX_CODE_SIZE);
 }
 } // namespace FEXCore::CPU
