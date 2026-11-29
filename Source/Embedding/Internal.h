@@ -93,6 +93,22 @@ void WriteHex(uint64_t Value);
 // access from it because code on it was translated (self-modifying-code detection).
 // Tables are two-level (1GB chunks), allocated when a chunk is first registered and kept
 // until the context is destroyed, so the fault handler reads them without locks.
+//
+//
+// One owner of mprotect (2.4, docs/macOS-foreign-memory-design.md, "Protection
+// ownership"). Every protection the library gives a guest host page is computed from that
+// page's state alone (HostProtection: the guest pages' needs, the library's own write
+// protection of translated code, an open forced write window, and the embedder's limit
+// from fexmac_memory_limit), and applied only by Apply. Whoever changes the state (the
+// library under Mutex, or the embedder from any thread or signal handler without a lock)
+// raises Appliers, changes the bits atomically and calls Apply, which computes and
+// applies under the page's own lock word, held with asynchronous signals blocked (so no
+// signal handler can wait for its own thread) for one computation and one mprotect. The
+// last mprotect on a page is therefore computed from its latest state, and no older,
+// wider protection can land after a newer, narrower one. (The sequence count and retry
+// the round 4 review proposed converge too, but let a stale wider protection land and
+// stand until the retry: measured in round 5, a guest write slipped past both a limit
+// and the library's own write protection in that window, fexmac_memory_test mc-stress.)
 class GuestMemory {
 public:
   static constexpr uint8_t ProtMask = 7;
@@ -101,6 +117,20 @@ public:
   // The core has translated code from the host page since its translations were last
   // discarded: changes to the page must discard them (and resync threads).
   static constexpr uint8_t HostHasCode = 2;
+  // A guest page of the host page was registered (fexmac_memory_map, _protect, _unmap) at
+  // some time: its protection is the guest's need. Otherwise the library has no need of
+  // its own there and takes read and write as its base (the embedder's limit still
+  // applies).
+  static constexpr uint8_t HostRegistered = 4;
+  // A FEXMAC_WRITE_FORCE window is open on the host page: read and write.
+  static constexpr uint8_t HostForced = 8;
+  // The library is taking its code write protection off (the protection is computed
+  // without it while HostCodeProtected is still set, so that a fault handler that finds
+  // the page not marked finds it already writable).
+  static constexpr uint8_t HostCodeWriteAllowed = 16;
+  // The embedder's limit (fexmac_memory_limit): no write, no access.
+  static constexpr uint8_t HostLimitNoWrite = 32;
+  static constexpr uint8_t HostLimitNoRead = 64;
 
   static constexpr uint64_t GuestPage = 0x1000;
   static constexpr uint64_t HostPage = 0x4000;
@@ -119,6 +149,36 @@ public:
   uint8_t Page(uint64_t Address) const;
   // Whether the library write-protected the host page holding Address. Async-signal-safe.
   bool CodeProtected(uint64_t Address) const;
+  // The host page byte (Host* bits above) of the host page holding Address, 0 when its
+  // table does not exist. Async-signal-safe.
+  uint8_t HostBits(uint64_t Address) const;
+  // Whether the table of the 1GB region holding Address exists. Async-signal-safe.
+  bool HasTable(uint64_t Address) const {
+    return ChunkIfAny(Address) != nullptr;
+  }
+
+  // Async-signal-safe, any thread, no lock (the embedder's side of the protocol, and the
+  // library's): sets and clears bits of the host page's byte in one atomic step. Creates
+  // the page's table if needed (an anonymous mmap, raced with a compare-and-swap). False
+  // if the table cannot be made.
+  bool SetHostBits(uint64_t HostPageAddress, uint8_t Set, uint8_t Clear);
+  // Applies HostProtection to the host page as described above. Returns mprotect's
+  // result. Async-signal-safe. The caller has raised Appliers (BeginChange) before
+  // changing the state it applies.
+  int Apply(uint64_t HostPageAddress);
+  void BeginChange() {
+    Appliers.fetch_add(1, std::memory_order_seq_cst);
+  }
+  void EndChange() {
+    Appliers.fetch_sub(1, std::memory_order_seq_cst);
+  }
+  // State changes in progress (between BeginChange and EndChange). A guest fault taken
+  // meanwhile may come from a protection that is about to change: the fault handler runs
+  // the instruction again instead of reporting it.
+  std::atomic<uint32_t> Appliers {};
+  // Set once by the first fexmac_memory_limit that limits anything: until then the fault
+  // handler's limit check is one load.
+  std::atomic<bool> AnyLimit {};
 
   // Everything below runs in ordinary context with Mutex held.
   std::mutex Mutex;
@@ -126,9 +186,11 @@ public:
   void SetCodeProtected(uint64_t HostPageAddress, bool Value);
   bool HasCode(uint64_t HostPageAddress) const;
   void SetHasCode(uint64_t HostPageAddress, bool Value);
-  // The protection the host page should have: the union of its guest pages' protections,
-  // without write access when the library write-protects it for code.
-  int HostProtection(uint64_t HostPageAddress, bool IgnoreCodeProtection = false) const;
+  // The protection the host page should have, from its state alone (see above): the
+  // union of its guest pages' needs (or read and write for a host page never registered,
+  // or for an open forced window), without write access while the library write-protects
+  // it for code, within the embedder's limit. Async-signal-safe.
+  int HostProtection(uint64_t HostPageAddress) const;
   // Host pages that the embedder is writing between fexmac_memory_write_begin and _end;
   // they are not write-protected meanwhile. Count per host page.
   std::map<uint64_t, uint32_t> Writers;
@@ -141,15 +203,12 @@ public:
   }
 
   // Emulations of misaligned atomics in progress in fault handlers, and protection
-  // reductions the library is about to apply. Before reducing a protection the library
-  // raises ProtectionChanges and waits for Emulations to be zero; an emulation raises
-  // Emulations and backs off (the instruction runs again) while ProtectionChanges is
-  // raised. So the access check the handler makes before an emulation stays true until
-  // the emulation ends. Sequentially consistent, lock-free.
+  // changes being applied. Apply raises ProtectionChanges and waits for Emulations to be
+  // zero; an emulation raises Emulations and backs off (the instruction runs again) while
+  // ProtectionChanges is raised. So the access check the handler makes before an
+  // emulation stays true until the emulation ends. Sequentially consistent, lock-free.
   std::atomic<uint32_t> Emulations {};
   std::atomic<uint32_t> ProtectionChanges {};
-  // mprotect that waits as described, for any change that may remove access.
-  int ReduceProtection(uint64_t Address, uint64_t Size, int Prot);
 
   // Set at the first registration: code translated before then is not recorded per page,
   // so the next change discards translations regardless. Guarded by Mutex.
@@ -177,10 +236,14 @@ public:
 
 private:
   uint8_t* Chunk(uint64_t Address, bool Create);
+  const uint8_t* ChunkIfAny(uint64_t Address) const;
+  uint32_t* PageLock(uint64_t HostPageAddress);
   static constexpr size_t ChunkCount = AddressLimit >> ChunkShift;
   static constexpr size_t GuestBytesPerChunk = (1ULL << ChunkShift) / GuestPage;
   static constexpr size_t HostBytesPerChunk = (1ULL << ChunkShift) / HostPage;
-  static constexpr size_t ChunkBytes = GuestBytesPerChunk + HostBytesPerChunk;
+  // Guest page bytes, host page bytes, then one 32-bit lock word per host page (Apply).
+  static constexpr size_t PageLockOffset = GuestBytesPerChunk + HostBytesPerChunk;
+  static constexpr size_t ChunkBytes = PageLockOffset + HostBytesPerChunk * sizeof(uint32_t);
   std::atomic<uint8_t*>* Chunks {};
   std::atomic<bool> TrackingFlag {};
 };
@@ -341,6 +404,25 @@ struct fexmac_context {
   std::atomic<uint64_t> OrderingAcksAtStart {};
   std::atomic<uint64_t> OrderingWaits {};
 
+  // ---- Changes the embedder announces (fexmac_memory_changed, Memory.cpp) ----
+  //
+  // Ranges announced and not yet processed: packed (first 16K host page << 31 | host page
+  // count), 0 for a free slot. Written by the announcing call (any thread, any signal
+  // handler) with compare-and-swap, emptied by ProcessChanges under the locks.
+  static constexpr size_t ChangeSlots = 16;
+  std::atomic<uint64_t> PendingChanges[ChangeSlots] {};
+  // Announcements made (raised after the range is in a slot) and the count of them that
+  // ProcessChanges has handled (every translation of their ranges discarded).
+  std::atomic<uint64_t> ChangeRequests {};
+  std::atomic<uint64_t> ChangesDone {};
+  // Every thread handle of the context, newest first, linked through
+  // fexmac_thread::NextInContext; handles are freed only with the context, so the
+  // announcing call walks this without a lock.
+  std::atomic<fexmac_thread*> AllThreads {};
+  // Statistics for the tests (relaxed): processing passes, and resyncs that processed.
+  std::atomic<uint64_t> ChangePasses {};
+  std::atomic<uint64_t> ChangeResyncs {};
+
   // Host-call points (HostCall.cpp) and the reserved page whose first address is the
   // return address of guest calls.
   fexmac::HostCallRegistry HostCalls;
@@ -435,6 +517,16 @@ struct fexmac_thread {
   uintptr_t RunHostSP {};
   // The guest's logical CPU number (fexmac_config.guest_cpu_count), fixed at creation.
   uint32_t VirtualCPU {};
+
+  // fexmac_context::AllThreads. Set once at creation.
+  fexmac_thread* NextInContext {};
+  // The context's ChangeRequests this thread has caught up with: every change announced
+  // up to it was processed and the thread cleared its own call/return stack since
+  // (SyncChanges). Written only by the host thread running it.
+  std::atomic<uint64_t> ChangesSeen {};
+  // Guest faults the handler ran again because a protection change was in progress
+  // (GuestMemory::Appliers), in a row; bounds the retries. Only this thread's handler.
+  uint32_t StaleRetries {};
 };
 
 namespace fexmac {
@@ -478,6 +570,38 @@ extern std::atomic<fexmac_context*> ProcessContext;
 // Fills a stop record for a guest page fault: signal, si_code, #PF error code and access
 // from what the embedder registered (or, without registration, from the host fault).
 void DescribePageFault(fexmac_context* Context, fexmac_stop* Stop, uint64_t Address, uint32_t Access, int HostSignal, bool HostPermissionFault);
+
+// ---- Changes behind the library's back (2.4, Memory.cpp) ----
+//
+// Whether host code may read [Address, Address + Size) now: the kernel's region map.
+// Async-signal-safe (a Mach call, no lock, no allocation).
+bool HostMayRead(uint64_t Address, uint64_t Size);
+// Whether guest code bytes at [Address, Address + Size) may be read by the library: the
+// guest pages are registered executable (when memory is tracked), no embedder limit
+// forbids reading them, and the host allows the read. Async-signal-safe.
+bool GuestCodeReadable(fexmac_context* Context, uint64_t Address, uint64_t Size);
+// Whether the embedder's limit forbids the access at Address (any guest page tracking).
+// Async-signal-safe.
+bool LimitForbids(const GuestMemory& Memory, uint64_t Address, bool Write);
+// A safe point of Thread, on its own host thread, in ordinary context, before it looks
+// code up anew: processes announced changes not yet processed and clears its call/return
+// stack if any change was announced since its last one. Cheap when there is none.
+void SyncChanges(fexmac_thread* Thread);
+inline bool ChangesPending(fexmac_thread* Thread) {
+  return Thread->ChangesSeen.load(std::memory_order_relaxed) != Thread->Context->ChangeRequests.load(std::memory_order_acquire);
+}
+// The thread's call/return stack emptied (Library.cpp). Async-signal-safe.
+void ClearCallRetStack(fexmac_thread* Thread);
+// The 2.4 entry points' work (Memory.cpp); the exported functions are in Library.cpp.
+fexmac_result NotifyChanged(fexmac_context* Context, uint64_t Address, uint64_t Size);
+fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size, uint32_t MaxProt);
+void ProcessChanges(fexmac_context* Context);
+// Entered and left by every entry point that may run in a signal handler and uses a
+// context: Enter fails (false) unless Context is the live context, and destroy waits
+// until no caller is between the two. Async-signal-safe.
+bool EnterSignalSafeCall(fexmac_context* Context);
+void LeaveSignalSafeCall();
+void WaitForSignalSafeCalls();
 
 // ---- The floating-point mode at the boundary ----
 //

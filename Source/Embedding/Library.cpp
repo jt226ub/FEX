@@ -258,11 +258,21 @@ namespace {
     Stop.fault_address = Fault.FaultAddress;
 
     // A user-mode `hlt` is a general protection fault at the instruction. The core
-    // leaves rip on it, and the instruction was just decoded, so the byte is readable.
+    // leaves rip on it. Its byte was readable when the instruction was translated, but
+    // not necessarily now: the embedder may have made the page inaccessible since,
+    // without telling the library (round 4, G0: reading it ended the process). Then x86
+    // would have faulted fetching the instruction, and so does the guest here.
     constexpr uint8_t HLT = 0xF4;
-    if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP &&
-        *reinterpret_cast<const uint8_t*>(Frame->State.rip) == HLT) {
-      Stop.reason = FEXMAC_STOP_HALT;
+    if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP) {
+      if (!GuestCodeReadable(Thread->Context, Frame->State.rip, 1)) {
+        Stop.trap_number = FEXCore::X86State::X86_TRAPNO_PF;
+        DescribePageFault(Thread->Context, &Stop, Frame->State.rip, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
+        Thread->PendingStop = Stop;
+        LeaveDispatcher(Thread, Frame);
+      }
+      if (*reinterpret_cast<const uint8_t*>(Frame->State.rip) == HLT) {
+        Stop.reason = FEXMAC_STOP_HALT;
+      }
     }
     // The core marks a block it could not translate at all (CompileBlockOrFault).
     if (Fault.Untranslatable) {
@@ -473,6 +483,13 @@ namespace {
   void ClearCallRet(fexmac_thread* Thread) {
     FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
+} // namespace
+
+void ClearCallRetStack(fexmac_thread* Thread) {
+  ClearCallRet(Thread);
+}
+
+namespace {
 
   // The caller holds OrderingSwitchMutex.
   void EnableOrderingLocked(fexmac_context* Context) {
@@ -996,6 +1013,9 @@ fexmac_result fexmac_context_destroy(fexmac_context* context) {
     LiveContexts.erase(context);
   }
   ProcessContext.store(nullptr);
+  // fexmac_memory_changed and fexmac_memory_limit (any thread, signal handlers) that
+  // found the context before this: let them finish before anything is freed.
+  WaitForSignalSafeCalls();
   // The embedder's memory outlives the context: leave it with the protections its
   // registration gave it, not the library's write protection of translated code.
   context->Memory.RestoreRegisteredProtections();
@@ -1301,6 +1321,10 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
       Frame->VirtualCPU = CPU;
     }
     context->Threads.push_back(Thread);
+    // The list fexmac_memory_changed walks without a lock (handles live as long as the
+    // context).
+    Thread->NextInContext = context->AllThreads.load(std::memory_order_relaxed);
+    context->AllThreads.store(Thread, std::memory_order_release);
   }
   {
     std::lock_guard RegistryLock {RegistryMutex};
@@ -1484,6 +1508,8 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
       // No pending call of this host function to continue.
       return FEXMAC_ERROR_BUSY;
     }
+    // A safe point for announced changes (fexmac_memory_changed).
+    SyncChanges(thread);
     const fexmac_stop Result = ExecuteNested(thread);
     ReturnStop(stop, Result);
     return Result.reason == FEXMAC_STOP_NONE ? FEXMAC_ERROR_INTERNAL : FEXMAC_OK;
@@ -1524,6 +1550,9 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     }
   }
   WaitForOrdering(thread->Context, thread);
+  // A safe point for announced changes (fexmac_memory_changed): a thread that never ran
+  // since one, or was stopped, discards and clears before its first instruction.
+  SyncChanges(thread);
 
   if (thread->StopRequested.exchange(0)) {
     // A stop requested while the thread was not running (or one that arrived as the last
@@ -1738,6 +1767,58 @@ fexmac_result fexmac_memory_write_end(fexmac_context* context, uint64_t address,
     return FEXMAC_ERROR_INVALID_HANDLE;
   }
   return HostWrite(context, false, [&] { return WriteBegin(context, address, size, false); });
+}
+
+// Async-signal-safe (fexmac.h, "Guest memory changed outside the library"): no
+// InLogCallback check (a thread_local) and no ContextUse (the registry lock); the
+// context is checked against the live one instead (EnterSignalSafeCall).
+fexmac_result fexmac_memory_changed(fexmac_context* context, uint64_t address, uint64_t size) {
+  return NotifyChanged(context, address, size);
+}
+
+fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_t address, uint64_t size, uint32_t max_prot) {
+  return SetLimit(context, address, size, max_prot);
+}
+
+fexmac_result fexmac_memory_changed_wait(fexmac_context* context) {
+  if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  const uint64_t Target = context->ChangeRequests.load(std::memory_order_seq_cst);
+  if (context->ChangesDone.load(std::memory_order_seq_cst) < Target) {
+    ProcessChanges(context);
+  }
+  // Then every thread that is executing translated code passes a safe point. A thread
+  // that is not (stopped, in its system call callback, in a host function: the caller
+  // itself may be one) passes one before its next guest instruction.
+  auto* Current = GetCurrentThread();
+  for (unsigned Round = 0;; ++Round) {
+    bool Waiting = false;
+    {
+      std::lock_guard Registry {RegistryMutex};
+      std::lock_guard ThreadsLock {context->ThreadsMutex};
+      for (auto* Thread : context->Threads) {
+        if (Thread != Current && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+            Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
+          Waiting = true;
+          break;
+        }
+      }
+    }
+    if (!Waiting) {
+      return FEXMAC_OK;
+    }
+    if (Round < 64) {
+      sched_yield();
+    } else {
+      const timespec Pause {0, 20'000};
+      nanosleep(&Pause, nullptr);
+    }
+  }
 }
 
 uint64_t fexmac_memory_unenforced_count(fexmac_context* context) {

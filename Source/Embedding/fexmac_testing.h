@@ -120,6 +120,17 @@ FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
  * the process started: only while ordering emulation is in effect. */
 FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest);
 
+/* 2.4, protection ownership: called (NULL to stop) inside the library's one function
+ * that applies a host page's protection, after it computed the protection and before its
+ * mprotect, holding the page's lock with asynchronous signals blocked: the moment a
+ * concurrent change would make the computed protection stale. The hook must not call
+ * fexmac_memory_limit on the same page itself (that would wait for its own lock); it may
+ * have another thread make the call. */
+FEXMAC_EXPORT void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page, void* user_data), void* user_data);
+/* A deliberately broken protocol, to show the ownership test can fail: the page lock is
+ * not taken (the computation and the mprotect of two appliers may interleave). */
+FEXMAC_EXPORT void fexmac_testing_apply_without_page_lock(int enable);
+
 #ifdef __cplusplus
 }
 #endif
