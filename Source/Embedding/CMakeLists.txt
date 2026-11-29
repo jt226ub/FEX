@@ -299,3 +299,19 @@ add_executable(fexmac_registry_tables_test tests/RegistryTablesTest.cpp)
 target_include_directories(fexmac_registry_tables_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_registry_tables_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(fexmac_registry_tables_test PRIVATE Threads::Threads)
+
+# Stress and interleaving tests of the host-call registry (round 5, adopted from the review):
+# fexmac_registry_test links the standalone archive, fexmac_registry_hook_test the test-only
+# build (REG_HOOKS: the subtests that pause readers and count the registry's slow paths).
+foreach(RS fexmac_registry_test fexmac_registry_hook_test)
+  add_executable(${RS} tests/RegistryStressTest.c tests/TestSupport.c)
+  set_target_properties(${RS} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+  target_include_directories(${RS} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(${RS} PRIVATE -Wall -Wextra -Wno-unused-function)
+  target_link_libraries(${RS} PRIVATE Threads::Threads)
+endforeach()
+add_dependencies(fexmac_registry_test fexmac_bundle)
+target_link_libraries(fexmac_registry_test PRIVATE "${FEXMAC_BUNDLE}" c++)
+set_property(TARGET fexmac_registry_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+target_compile_definitions(fexmac_registry_hook_test PRIVATE REG_HOOKS=1)
+target_link_libraries(fexmac_registry_hook_test PRIVATE fexmac_testing)
