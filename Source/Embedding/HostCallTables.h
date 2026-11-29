@@ -303,18 +303,25 @@ private:
   static Table* MakeTable(uint64_t Size) {
     auto* Keys = NewArray<std::atomic<uint64_t>>(Size);
     auto* Values = NewArray<std::atomic<SiteT*>>(Size);
-    auto* T = Keys && Values ? new (std::nothrow) Table {Size - 1, Keys, Values} : nullptr;
+    // The table's own record is allocated like its arrays, so that in the test build a
+    // reader still holding a freed table faults even on the record (instead of reading a
+    // reused allocation that now holds a newer table).
+    Table* T = Keys && Values ? NewArray<Table>(1) : nullptr;
     if (!T) {
       FreeArray(Keys, Size);
       FreeArray(Values, Size);
+      return nullptr;
     }
+    T->Mask = Size - 1;
+    T->Keys = Keys;
+    T->Values = Values;
     return T;
   }
   static void FreeTable(Table* T) {
     if (T) {
       FreeArray(T->Keys, T->Mask + 1);
       FreeArray(T->Values, T->Mask + 1);
-      delete T;
+      FreeArray(T, 1);
     }
   }
   static void Place(Table* T, SiteT* S) {
