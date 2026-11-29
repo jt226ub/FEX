@@ -1596,6 +1596,13 @@ static fexmac_host_call_action NeverHost(fexmac_thread* Thread, fexmac_host_call
 }
 
 static int UnwindViaSyscall;
+static int UnwindSyscalls;
+static fexmac_syscall_action CountingSyscall(fexmac_thread* Thread, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  ++UnwindSyscalls;
+  return FEXMAC_SYSCALL_RESUME;
+}
 static void TestUnwindGuest(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -1603,7 +1610,7 @@ static void TestUnwindGuest(void) {
   memset(&N, 0, sizeof(N));
   N.Hole = (uint64_t)(uintptr_t)M.Hole;
   Writable(&M);
-  N.Context = CreateContext(NULL, NULL);
+  N.Context = CreateContext(UnwindViaSyscall ? CountingSyscall : NULL, NULL);
   RegisterMem(N.Context, &M);
   const uint64_t P = N.Hole + 0x100, Q = N.Hole + 0x200;
   fexmac_host_call_add(N.Context, P, UnwindingCallHost, &N);
@@ -1639,6 +1646,9 @@ static void TestUnwindGuest(void) {
         "a guest longjmp out of a nested call is stopped at its next %s, before it is made (%s)", UnwindViaSyscall ? "system call" : "host call", StopName((fexmac_stop_reason)S.gpr[R12]));
   Check(S.gpr[R13] == FEXMAC_STOP_GUEST_UNWOUND, "a return to the library's address from the wrong frame too (%s)", StopName((fexmac_stop_reason)S.gpr[R13]));
   Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[RSP] == M.StackTop, "the outer level is intact after abandoning both");
+  if (UnwindViaSyscall) {
+    Check(UnwindSyscalls == 0, "the system call callback was not called for the unwound guest (%d calls)", UnwindSyscalls);
+  }
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(N.Context);
 }
