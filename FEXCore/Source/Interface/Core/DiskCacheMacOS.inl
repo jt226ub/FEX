@@ -58,7 +58,11 @@ namespace {
   //    vector ordering; rep cmps's rsi load ordered; undo records for iretq, enter and far
   //    call.
   // 11: the integration of those fixes with the integration branch's 10.
-  constexpr uint32_t PortCacheRevision = 11;
+  // 12: final review of round 4: enter with nesting and far call probe their slots and
+  //    store in x86's order; the 80-bit x87 store writes its upper 2 bytes first;
+  //    maskmovq/maskmovdqu store only their selected bytes; maskmov* and emms/femms count as
+  //    faulting or x87 for the register-cache flush; no undo record for enter N,0.
+  constexpr uint32_t PortCacheRevision = 12;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

@@ -642,10 +642,10 @@ def main():
               info["rc"] == 0 and info.get("loaded") == 0 and info.get("rejected", 0) >= 1, summary(info))
 
     # Round 4 integration: a database recorded at an earlier port revision (7 on macos/v1;
-    # 8, 9 and 10 on the round 4 branches, whose code differs from the integrated build's) is
+    # 8 to 11 on the round 4 branches and integration, whose code differs from the integrated build's) is
     # rejected. The revision is the 32-bit word after the format version, a field and the
     # 8-byte tag (MakePortIdentity in DiskCacheMacOS.inl).
-    for old_revision in (7, 8, 9, 10):
+    for old_revision in (7, 8, 9, 10, 11):
         target = fresh_copy(pristine, work, "revision-%d" % old_revision)
         path = os.path.join(target, cache_rel)
         with open(path, "r+b") as handle:
@@ -655,7 +655,7 @@ def main():
             handle.write(struct.pack("<I", old_revision))
         info = run(test_cmd, target)
         check("a database made at port revision %d (this build: %d) is rejected" % (old_revision, current),
-              current == 11 and info["rc"] == 0 and info.get("loaded") == 0 and info.get("rejected", 0) >= 1, summary(info))
+              current == 12 and info["rc"] == 0 and info.get("loaded") == 0 and info.get("rejected", 0) >= 1, summary(info))
 
     # 4. Guest code: different bytes at the same address, and the same code at another address.
     print("== guest code identity and relocation")
