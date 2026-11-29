@@ -1815,6 +1815,14 @@ void fexmac_testing_set_block_placement(int remainder) {
   FEXCore::ArchHelpers::Arm64::SetBlockPlacementForTesting(remainder);
 }
 
+void fexmac_testing_backpatch_counts(uint64_t* made, uint64_t* reused, uint64_t* emulated) {
+  FEXCore::ArchHelpers::Arm64::GetBackPatchCounts(made, reused, emulated);
+}
+
+void fexmac_testing_set_backpatch_trace(void (*trace)(int step, uintptr_t address)) {
+  FEXCore::ArchHelpers::Arm64::SetBackPatchTraceForTesting(trace);
+}
+
 void fexmac_testing_code_buffer_use(fexmac_thread* thread, uint64_t* used, uint64_t* usable) {
   thread->Thread->CTX->GetCodeBufferUse(thread->Thread, used, usable);
 }

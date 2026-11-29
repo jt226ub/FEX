@@ -512,6 +512,47 @@ CASES += [
 ]
 
 
+# Round 5 (1a): faults inside a back-patch stub. With ordering on, a misaligned ordered
+# access is run from a stub once its first execution has faulted for alignment (core
+# ArchHelpers/Arm64.cpp). Each case runs the same instruction twice in a loop: first on
+# accessible memory, misaligned across 16 bytes (the alignment fault makes the stub),
+# then across into the test page, so the guest fault is taken on the stub's access and
+# must be reported, and resumed, as at the guest instruction. The reference stops at the
+# second execution (jrcxz leaves the flags alone, so the preludes still apply).
+def _stub_cases():
+    cases = []
+    forms = [
+        # (name, instruction, register set per iteration, first, second, protection)
+        ("ld64", "mov rax, [rdx]", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("ld32", "mov eax, [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("ld16", "mov ax, [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("ldsx32", "movsxd rax, dword ptr [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("ldsx16", "movsx rax, word ptr [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("ldzx16", "movzx eax, word ptr [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("st64", "mov [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("st32", "mov [rdx], eax", "rdx", "r15-0x1000+14", "r15-2", 1),
+        ("st16", "mov [rdx], ax", "rdx", "r15-0x1000+15", "r15-1", 1),
+        ("st64-none", "mov [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("st64-imm", "mov qword ptr [rdx], -2", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("rmw-add", "add [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("push", "push rax", "rsp", "r15-0x1000+20", "r15+4", 1),
+        ("pop", "pop rax", "rsp", "r15-0x1000+12", "r15-4", 0),
+        ("vld64", "movq xmm0, qword ptr [rdx]", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("vst64", "movq qword ptr [rdx], xmm1", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("vld32", "movd xmm0, dword ptr [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("vst32", "movd dword ptr [rdx], xmm1", "rdx", "r15-0x1000+14", "r15-2", 1),
+    ]
+    for name, ins, reg, first, second, prot in forms:
+        head = "lea %s, [%s]\nmov ecx, 1\n1:\n" % (reg, first)
+        tail = "\nlea %s, [%s]\nsub ecx, 1\njnc 1b\n" % (reg, second)
+        fault = head + "FAULT: " + ins + tail + "hlt"
+        ref = head + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"
+        cases.append(("stub-" + name, fault, prot, True, ref))
+    return cases
+
+
+CASES += _stub_cases()
+
 def run(tool, path, mb, tso, prot, resume=False, env=None):
     e = dict(os.environ)
     e.update(env or {})

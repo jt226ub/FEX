@@ -125,6 +125,15 @@ FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_
  * can place an instruction pair across a 128-byte line (fexmac_backpatch_test). */
 FEXMAC_EXPORT void fexmac_testing_set_block_placement(int remainder);
 
+/* The misaligned back-patch (core ArchHelpers/Arm64.cpp): counts since the process
+ * started of stubs made, faults that found the stub already made by another thread, and
+ * accesses emulated because no stub could be made. */
+FEXMAC_EXPORT void fexmac_testing_backpatch_counts(uint64_t* made, uint64_t* reused, uint64_t* emulated);
+/* Called (NULL to stop) from the fault handler at each step of making a stub: 1 the stub
+ * written, 2 its instruction cache synchronised, 3 the slot patched to branch to it, 4
+ * the slot's cache synchronised; address is the stub (1, 2) or the slot (3, 4). */
+FEXMAC_EXPORT void fexmac_testing_set_backpatch_trace(void (*trace)(int step, uintptr_t address));
+
 #ifdef __cplusplus
 }
 #endif
