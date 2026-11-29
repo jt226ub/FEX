@@ -929,7 +929,8 @@ static void CountLrcpc3Code(int ForceFeature, int Option, int* Ldapur, int* Stlu
  * translator translates them, and each first CASAL/CASPAL in the code buffer must be
  * followed by exactly the failure path: CASAL; EOR; [LSL]; CBZ to after the retry; DMB ISH;
  * MOV; the same CASAL. CASPAL; EOR; EOR; CBNZ to the DMB; CBZ to after the B; DMB ISH; MOV;
- * MOV; the same CASPAL; B. (The review's mutant, a fence on success only, fails this.)
+ * MOV; the same CASPAL; B to after the match path's two EORs. (The review's mutants, a fence
+ * on success only, and the retry's result undone by the match path's EORs, fail this.)
  * Returns the number of first CASAL/CASPAL words and how many have the sequence. */
 static int IsCasal(uint32_t W) {
   return (W & 0x3FE0FC00u) == 0x08E0FC00u;
@@ -997,7 +998,8 @@ static void CountCasFence(int* Cas, int* Fenced, int* Halted) {
         Ok = (Wd[i + 1] & 0x7F200000u) == 0x4A000000u && (Wd[i + 2] & 0x7F200000u) == 0x4A000000u &&
              CbTarget(Wd[i + 3], i + 3, 1) == (int64_t)i + 5 && CbTarget(Wd[i + 4], i + 4, 0) == (int64_t)i + 10 && Wd[i + 5] == 0xD5033BBFu &&
              (Wd[i + 6] & 0xFFE0FFE0u) == 0xAA0003E0u && (Wd[i + 7] & 0xFFE0FFE0u) == 0xAA0003E0u && Wd[i + 8] == W &&
-             (Wd[i + 9] & 0xFC000000u) == 0x14000000u;
+             (Wd[i + 9] & 0xFC000000u) == 0x14000000u && ((int32_t)(Wd[i + 9] << 6) >> 6) == 3 && /* B over the match path's two EORs */
+             (Wd[i + 10] & 0x7F200000u) == 0x4A000000u && (Wd[i + 11] & 0x7F200000u) == 0x4A000000u;
       }
       *Fenced += Ok;
     }
