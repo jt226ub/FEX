@@ -1818,11 +1818,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         } else {
 #ifdef __APPLE__
           // A fetch from memory that is not executable or not readable is an ordinary guest
-          // page fault (the embedding library reports it as a stop): not an error to print
-          // on standard error, which is the embedder's. Debug level, through the log.
+          // page fault (the embedding library reports it as a stop): not a message for
+          // standard error or the embedder's log, at any level (debug messages reach both).
           if (BlockIt->BlockStatus == DecodedBlockStatus::NOEXEC_INST || BlockIt->BlockStatus == DecodedBlockStatus::PARTIAL_DECODE_INST) {
-            LogMan::Msg::DFmt("{} instruction in entry block: {:X}",
-                              BlockIt->BlockStatus == DecodedBlockStatus::NOEXEC_INST ? "NoExec" : "PartialDecode", OpAddress);
             break;
           }
 #endif
