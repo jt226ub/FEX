@@ -214,3 +214,13 @@ set_target_properties(fexmac_library_hook_test PROPERTIES C_STANDARD 11 C_STANDA
 target_include_directories(fexmac_library_hook_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_library_hook_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
 target_link_libraries(fexmac_library_hook_test PRIVATE fexmac_testing)
+
+# Reviewer's tests (round 4 task B review; not on the author's branch).
+add_executable(fexmac_review_test tests/ReviewTest.c tests/ReviewStress.c tests/TestSupport.c)
+set_target_properties(fexmac_review_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_include_directories(fexmac_review_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_review_test PRIVATE -Wall -Wextra -Wno-unused-function)
+target_link_libraries(fexmac_review_test PRIVATE Threads::Threads)
+add_dependencies(fexmac_review_test fexmac_bundle)
+target_link_libraries(fexmac_review_test PRIVATE "${FEXMAC_BUNDLE}" c++)
+set_property(TARGET fexmac_review_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
