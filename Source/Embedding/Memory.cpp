@@ -23,6 +23,7 @@
 //     because single-instruction translations do not report code pages, the page is not
 //     protected again before the store is done (otherwise the store would fault forever).
 //     The next block translated from the page protects it again.
+#include <FEXCore/Utils/GuardedCopy.h>
 #include "Internal.h"
 #ifdef FEXMAC_TESTING
 #include "fexmac_testing.h"
@@ -657,22 +658,12 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   const auto& Memory = Context->Memory;
   if (!Memory.Tracking()) {
     // Nothing registered: any host memory the process can read is executable guest code,
-    // as before. But memory it cannot read is not: the translator would read it and the
-    // process would die of the host fault (a guest jump to 0 or to any unmapped address
-    // did, round 2 review). The host's own map says which: the region holding Address,
-    // or none. The frontend caches the answer until it leaves the range or code is
-    // invalidated. Writable stays true, as before, because the code cache key uses it.
-    mach_vm_address_t RegionStart = Address;
-    mach_vm_size_t RegionSize = 0;
-    vm_region_basic_info_data_64_t Info {};
-    mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t Object = MACH_PORT_NULL;
-    const kern_return_t Result = mach_vm_region(mach_task_self(), &RegionStart, &RegionSize, VM_REGION_BASIC_INFO_64,
-                                                reinterpret_cast<vm_region_info_t>(&Info), &Count, &Object);
-    if (Result != KERN_SUCCESS || RegionStart > Address || !(Info.protection & VM_PROT_READ)) {
-      return {0, 0, false};
-    }
-    return {RegionStart, RegionSize, true};
+    // as before. Memory it cannot read is not: the translator's reads are guarded
+    // (FEXCore::Utils::GuardedCopy, undone by the fault handler), and a byte they cannot
+    // read is not executable, so a guest jump to 0 or to any unmapped address is a guest
+    // fetch fault (round 2 review: the process died). No kernel query (round 5 review,
+    // D2). Writable stays true, as before, because the code cache key uses it.
+    return {0, GuestMemory::AddressLimit, true};
   }
   // Executable for the guest, and readable for the translator: not under an embedder
   // limit that forbids reading (fexmac_memory_limit).
@@ -713,9 +704,10 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   const auto Same = [&](uint64_t Other) {
     return Executable(Other) && ((Memory.Page(Other) & FEXMAC_PROT_WRITE) != 0) == Writable && CheckCode(Other) == Check;
   };
-  // The frontend caches the range and asks again when it leaves it; a few pages either
-  // way are enough to avoid asking for every page of a large block.
-  constexpr uint64_t Reach = 64 * GuestMemory::GuestPage;
+  // The frontend caches the range for the block being decoded and asks again when it
+  // leaves it; a few pages either way are enough for most blocks, and each costs a few
+  // table reads per block.
+  constexpr uint64_t Reach = 8 * GuestMemory::GuestPage;
   uint64_t Begin = Page;
   while (Begin >= GuestMemory::GuestPage && Page - Begin < Reach && Same(Begin - GuestMemory::GuestPage)) {
     Begin -= GuestMemory::GuestPage;
@@ -724,61 +716,9 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   while (End - Page < Reach && Same(End)) {
     End += GuestMemory::GuestPage;
   }
-  // And readable in the host's own map now: the embedder may have made the memory
-  // inaccessible, or unmapped it, without telling the library (2.4). The translator would
-  // otherwise read it and the process would die of the host fault; this way the guest
-  // gets an instruction fetch fault. The range is cut at the first unreadable byte on
-  // either side of Page (the frontend asks again for every block).
-  {
-    const auto Region = [](uint64_t At, uint64_t* Start, uint64_t* End, bool* Readable) {
-      mach_vm_address_t RegionStart = At;
-      mach_vm_size_t RegionSize = 0;
-      vm_region_basic_info_data_64_t Basic {};
-      mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
-      mach_port_t Object = MACH_PORT_NULL;
-      if (mach_vm_region(mach_task_self(), &RegionStart, &RegionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Basic), &Count,
-                         &Object) != KERN_SUCCESS) {
-        return false;
-      }
-      *Start = RegionStart;
-      *End = RegionStart + RegionSize;
-      *Readable = (Basic.protection & VM_PROT_READ) != 0;
-      return true;
-    };
-    uint64_t Start, Stop;
-    bool Readable;
-    if (!Region(Page, &Start, &Stop, &Readable) || Start > Page || !Readable) {
-      return {0, 0, false};
-    }
-    // Forward from Page's region.
-    uint64_t Cursor = Stop;
-    while (Cursor < End) {
-      if (!Region(Cursor, &Start, &Stop, &Readable) || Start > Cursor || !Readable) {
-        End = Cursor;
-        break;
-      }
-      Cursor = Stop;
-    }
-    // From Begin up to Page: the range starts after the last unreadable byte.
-    uint64_t NewBegin = Begin;
-    Cursor = Begin;
-    while (Cursor < Page) {
-      if (!Region(Cursor, &Start, &Stop, &Readable)) {
-        NewBegin = Page;
-        break;
-      }
-      if (Start > Cursor) {
-        NewBegin = Start;
-        Cursor = Start;
-        continue;
-      }
-      if (!Readable) {
-        NewBegin = Stop;
-      }
-      Cursor = Stop;
-    }
-    Begin = std::min(std::max(Begin, NewBegin & ~(GuestMemory::GuestPage - 1)), Page);
-  }
+  // Readable in the host's own map is not asked here: the embedder may make the memory
+  // inaccessible, or unmap it, at any moment without telling the library (2.4), even
+  // while a block is decoded, and the translator's reads are guarded instead (see above).
   FEXCore::HLE::ExecutableRangeInfo Info {Begin, End - Begin, Writable};
   Info.CheckCode = Check;
   return Info;
@@ -994,20 +934,15 @@ void DescribePageFault(fexmac_context* Context, fexmac_stop* Stop, uint64_t Addr
 // docs/macOS-foreign-memory-design.md. Everything up to ProcessChanges is
 // async-signal-safe: atomics, mprotect of the threads' interrupt pages, and nothing else.
 
+// Whether the host lets the process read the first byte of each 4K page of the range now:
+// a guarded read (FEXCore::Utils::GuardedCopy, undone by the fault handler), no kernel
+// query. Not in a signal handler that may run with SIGSEGV or SIGBUS blocked.
 bool HostMayRead(uint64_t Address, uint64_t Size) {
-  uint64_t Cursor = Address;
-  while (Cursor < Address + Size) {
-    mach_vm_address_t RegionAddress = Cursor;
-    mach_vm_size_t RegionSize = 0;
-    vm_region_basic_info_data_64_t Info {};
-    mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t Object = MACH_PORT_NULL;
-    if (mach_vm_region(mach_task_self(), &RegionAddress, &RegionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Info), &Count,
-                       &Object) != KERN_SUCCESS ||
-        RegionAddress > Cursor || !(Info.protection & VM_PROT_READ)) {
+  for (uint64_t Page = Address & ~(GuestMemory::GuestPage - 1); Page < Address + Size; Page += GuestMemory::GuestPage) {
+    uint8_t Byte;
+    if (!FEXCore::Utils::GuardedCopy(&Byte, reinterpret_cast<const void*>(std::max(Page, Address)), 1)) {
       return false;
     }
-    Cursor = RegionAddress + RegionSize;
   }
   return true;
 }

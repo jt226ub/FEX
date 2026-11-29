@@ -8,6 +8,7 @@
 // in fexmac_thread_run and the moment it is marked running, and a context cannot be
 // destroyed while a call that uses it is in progress. A context's ThreadsMutex may be
 // taken while the registry lock is held, never the reverse.
+#include <FEXCore/Utils/GuardedCopy.h>
 #include "Internal.h"
 #ifdef FEXMAC_TESTING
 #include "fexmac_testing.h"
@@ -264,13 +265,16 @@ namespace {
     // would have faulted fetching the instruction, and so does the guest here.
     constexpr uint8_t HLT = 0xF4;
     if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP) {
-      if (!GuestCodeReadable(Thread->Context, Frame->State.rip, 1)) {
+      // One guarded read (FEXCore::Utils::GuardedCopy): no gap between a check and it.
+      uint8_t Byte = 0;
+      if (!GuestCodeReadable(Thread->Context, Frame->State.rip, 1) ||
+          !FEXCore::Utils::GuardedCopy(&Byte, reinterpret_cast<const void*>(Frame->State.rip), 1)) {
         Stop.trap_number = FEXCore::X86State::X86_TRAPNO_PF;
         DescribePageFault(Thread->Context, &Stop, Frame->State.rip, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
         Thread->PendingStop = Stop;
         LeaveDispatcher(Thread, Frame);
       }
-      if (*reinterpret_cast<const uint8_t*>(Frame->State.rip) == HLT) {
+      if (Byte == HLT) {
         Stop.reason = FEXMAC_STOP_HALT;
       }
     }

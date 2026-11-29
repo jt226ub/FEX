@@ -50,6 +50,7 @@
 // ExitFunctionLink does not, is done by this). The advanced floating-point modes the
 // translator sets in FPCR are cleared first, since host code runs next. Nothing here
 // allocates, locks or logs.
+#include <FEXCore/Utils/GuardedCopy.h>
 #include "Internal.h"
 #ifdef FEXMAC_TESTING
 #include "fexmac_testing.h"
@@ -716,20 +717,31 @@ namespace {
   // that is not such an instruction, or a host address too far from that element, is
   // left as the host gave it.
   uint64_t RepStringFaultAddress(const FEXCore::Core::CPUState& State, uint64_t HostAddress, bool Write) {
-    const auto* Bytes = reinterpret_cast<const uint8_t*>(State.rip);
     // The guest's code bytes, read here in a signal handler: the host may have made them
-    // inaccessible since they were translated (2.4; a nested fault would end the
-    // process). Each 4K page they lie in is checked before it is read.
-    if (!HostMayRead(State.rip, 1)) {
+    // inaccessible since they were translated (2.4). The kernel copies them (no fault, and
+    // no gap between a check and the read); bytes it cannot read end the scan.
+    uint8_t Bytes[15] {};
+    size_t Readable = 0;
+    const auto Read = [&](uint64_t At, size_t Size) {
+      mach_vm_size_t Got = 0;
+      return mach_vm_read_overwrite(mach_task_self(), At, Size, reinterpret_cast<mach_vm_address_t>(&Bytes[At - State.rip]), &Got) == KERN_SUCCESS &&
+             Got == Size;
+    };
+    // At most two calls: the bytes on rip's 4K page, then those on the next.
+    const size_t First = std::min<size_t>(sizeof(Bytes), 0x1000 - (State.rip & 0xFFF));
+    if (Read(State.rip, First)) {
+      Readable = First;
+      if (First < sizeof(Bytes) && Read(State.rip + First, sizeof(Bytes) - First)) {
+        Readable = sizeof(Bytes);
+      }
+    }
+    if (Readable == 0) {
       return HostAddress;
     }
     bool Rep = false;
     uint64_t SegmentBase = 0;
     size_t i = 0;
-    for (; i < 15; ++i) {
-      if (i && ((State.rip + i) & 0xFFF) == 0 && !HostMayRead(State.rip + i, 1)) {
-        return HostAddress;
-      }
+    for (; i < Readable; ++i) {
       const uint8_t B = Bytes[i];
       if (B == 0xF2 || B == 0xF3) {
         Rep = true;
@@ -742,7 +754,7 @@ namespace {
         break;
       }
     }
-    const uint8_t Opcode = i < 15 && (((State.rip + i) & 0xFFF) != 0 || HostMayRead(State.rip + i, 1)) ? Bytes[i] : 0;
+    const uint8_t Opcode = i < Readable ? Bytes[i] : 0;
     if (!Rep || (Opcode != 0xA4 && Opcode != 0xA5 && Opcode != 0xAA && Opcode != 0xAB) || (!Write && (Opcode & 0xFE) == 0xAA)) {
       return HostAddress;
     }
@@ -1245,18 +1257,25 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
   if ((signal != SIGBUS && signal != SIGSEGV) || !info || !ucontext) {
     return 0;
   }
-  // Only faults on a host thread that is running guest code can be the core's.
-  auto* Current = fexmac::GetCurrentThread();
-  if (!Current) {
-    return 0;
-  }
-  auto* Thread = Current->Thread;
   auto* Context = static_cast<ucontext_t*>(ucontext);
   // A signal sent to the thread is never one of the core's faults, whatever the stale
   // syndrome in its context says.
   if (fexmac::IsSentSignal(info, Context)) {
     return 0;
   }
+  // A read of guest code by the translator (FEXCore::Utils::GuardedCopy) from memory made
+  // inaccessible meanwhile, on any thread: the read fails, and the translator treats the
+  // bytes as not executable (a guest fetch fault). Nothing to undo: the loads hold nothing.
+  if (FEXCore::Utils::IsGuardedCopyFault(Context->uc_mcontext->__ss.__pc)) {
+    Context->uc_mcontext->__ss.__pc = FEXCore::Utils::GuardedCopyFixupAddress();
+    return 1;
+  }
+  // Only faults on a host thread that is running guest code can be the core's.
+  auto* Current = fexmac::GetCurrentThread();
+  if (!Current) {
+    return 0;
+  }
+  auto* Thread = Current->Thread;
 
   // macOS keeps x0 to x28 in an array followed directly by the frame pointer (x29),
   // link register (x30) and stack pointer, so the array serves as x0 to x31 for the
