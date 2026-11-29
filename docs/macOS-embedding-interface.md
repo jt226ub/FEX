@@ -1554,7 +1554,33 @@ stack reached through other registers), whose accesses would then need no orderi
   with memory accesses it costs 2 to 6 times the time of `none` (the review's
   microbenchmarks, M4). `none` detects nothing.
 
-With registered memory under `mtrack`:
+**With more than one guest thread** (round 5): write protection is used only while the
+context has one guest thread. Its window (step 3 below: the host page writable while the
+faulting store runs) is writable for every thread, protection being per process on
+macOS, so another thread's write to its own code in that window was not seen and that
+thread ran code translated from bytes older than its own store (on `macos/v1`, two
+threads rewriting their own code on one 16K page ran stale code in up to 19,900 of
+20,000 iterations; `fexmac_memory_test mc-smc-*`). From the second guest thread on,
+guest-writable code is not write-protected: blocks translated from it check their guest
+bytes before every instruction (the mixed-page mechanism above), so each thread's next
+instruction from the page sees every write, its own at once, and no window exists. When
+the second thread is created, every page then write-protected for code moves to byte
+checks and its translations are discarded, and every thread empties its call/return
+stack at its next safe point; a code write that still arrives with several threads moves
+its page too. Pages that moved stay so for the context's life. Cost: code on such pages
+runs as mixed-page code does (1.7 to 2.1 times); a rewrite of a function and a call to it,
+33 to 46 us per iteration with write protection (a fault, a discard and a translation
+each), is about 21 us per thread with two threads (`r5-logs/1b/smc-bench.log`). Code on
+pages the guest may not write is never affected.
+
+Two races in the core, found on the way and fixed (both let a thread reach a translation
+another thread had just discarded): `ExitFunctionLink` linked an exit to a block it had
+looked up before an invalidation that ran between its two lock sections, so the link
+outlived the invalidation; it now links only to the block the map still holds. And the
+dynamic L1 cache's growth re-added the block just found after the map's lock was released,
+untracked by later invalidations; it now runs under the lock.
+
+With registered memory under `mtrack` and one guest thread:
 
 1. When the core translates code from a 4K guest page (`MarkGuestExecutableRange`, called
    with the core's invalidation lock held shared), the library removes write access from
@@ -1873,8 +1899,15 @@ round trip. `Scripts/macos_cache_nospace_tests.py --cache-test build/Bin/FEXCore
   detected, not supported (see "Unwinding"); a guest call from inside a system call
   callback is refused.
 - Guest memory changed behind the library's back (2.4): a page made inaccessible while
-  another thread is translating code from it still ends the process; a limit is per 16K
-  host page.
+  another thread is translating code from it still ends the process. The core reads guest
+  code with ordinary loads in at least seven places after the executable-range check (the
+  decoder's byte and field reads, the recorded-bytes gap fill, the shift-opcode probe for
+  the flags undo record, the per-instruction checksum of byte-checked blocks, the code
+  cache's prefix key, its full-bytes hash and its validation diff), while holding the
+  invalidation lock shared and pooled buffers; a fault there cannot be unwound without
+  leaking them, so the sound remedy is to translate from a private copy of the bytes made
+  with one fault-tolerant read routine (a fixup the handler recognises), a restructuring
+  of the frontend not done here. A limit is per 16K host page.
 
 - Exact state at the fault (running again is right) for the eight entries left in
   `fault_diff_known.txt` (see "Guest memory faults: what is exact"): a 32-byte store whose

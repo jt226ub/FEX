@@ -165,11 +165,22 @@ from it still ends the process (the translator reads with ordinary loads).
 - Delivering limit faults as a stop instead of to the embedder's handler: the handler is
   where an embedder's own write-watch already works for its native code.
 
-## Found, not fixed
+## Found and fixed
 
-Two guest threads that each rewrite their OWN code on the SAME 16K host page compute
+Two guest threads that each rewrote their OWN code on the SAME 16K host page computed
 wrong results with `SMCCHECKS mtrack` (the default), on `macos/v1` as well, without any
-announcement or limit: while one thread's code-write window is open the page is writable
-and not protected, so the other's writes there are not seen and it runs code older than
-its own store (`mc-stress` with `MC_STRESS_SHARED_SMC=1`; correct with `SMCCHECKS full`).
-See the port status document, "Open items".
+announcement or limit (up to 19,900 of 20,000 iterations stale). The interleaving, from a
+timestamped trace of library events and the guest's stale iterations: thread B translates
+its function while the page is write-protected (no byte checks); thread A's store to its
+own code faults and opens the write window (the page writable for every thread, B's
+translation discarded); B's own store, made in the window, does not fault, and B runs a
+translation older than its store. A partial remedy (blocks translated during a window
+check their bytes) still failed because B kept reaching translations made before the
+window although they had been discarded: two core races let a thread reach a discarded
+block (a link made after the invalidation that discarded its target, and the L1 cache's
+growth re-adding a block after the lock) and, at the moment the page changed mode with
+both threads running, a translation without checks from the first iterations survived.
+The fix: with more than one guest thread, guest-writable code is byte-checked from its
+first translation and never write-protected (no window exists); the second thread's
+creation converts pages already protected; both core races are closed. See
+"Self-modifying code" in `docs/macOS-embedding-interface.md`.
