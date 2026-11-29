@@ -1071,25 +1071,30 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * but the host refused it (a file mapping past its end, for example). Without registered
  * memory the library goes by the host fault: SIGSEGV from the host is an unmapped page,
  * SIGBUS a protected one. The guest state (registers, flags, x87, MMX, XMM/YMM, MXCSR) is
- * the state before the faulting instruction, and running it again after fixing the
- * cause gives x86's result. That includes read-modify-write instructions on memory
+ * the state before the faulting instruction (except the masked moves and gathers named
+ * below), and running it again after fixing the cause gives x86's result. That includes read-modify-write instructions on memory
  * (add/or/and/sub/xor/inc/dec/neg/adc/sbb and shl/shr by a constant store first and
  * compute the flags after; lock forms, xadd, cmpxchg and bit tests change state only
  * after their single faulting access; rotates, sar, shifts by cl and shld/shrd put the
  * flags back from an undo record saved before them), pop [m] and leave (reordered to
  * move rsp after the access; pop to an rsp-based address puts rsp back from the record),
- * x87 store-and-pop (the stack is popped after the store), push/call/enter and 16- and
- * 32-byte stores across a page (nothing written when the higher page faults), and rep
+ * x87 store-and-pop (the stack is popped after the store), push, call, far call, enter
+ * (with nesting too: every slot is probed with a write that changes nothing before any
+ * is written), iretq, the 80-bit x87 store (upper 2 bytes first) and 16- and 32-byte
+ * stores across a page (nothing written when the higher page faults), and rep
  * movs / stos / lods / scas / cmps, also with fs:/gs: on the source, which stop part-way
  * with rcx, rsi and rdi counting exactly the elements done, as x86 does, with the fault
  * address of the faulting element. RFLAGS is the value before the faulting instruction,
  * every flag, also ones the instruction or the rest of the block would overwrite, so a
  * handler that reads EFLAGS, or writes the state back (a guest signal frame and its
- * sigreturn), sees x86's value. Not exact, the memory at the fault only (running again
- * is right): a 32-byte store whose LOWER page faults has already written its upper half,
- * an 80-bit x87 store (fstp m80) whose UPPER page faults has already written its lower 8
- * bytes, and fxsave/xsave across a page may be partly written (as on x86). See
- * docs/macOS-embedding-interface.md, "Guest memory faults: what is exact".
+ * sigreturn), sees x86's value. Not exact at the fault (running again is right in each):
+ * a 32-byte store whose LOWER page faults has already written its upper half;
+ * fxsave/xsave across a page may be partly written (as on x86); a 256-bit vmaskmov or
+ * vpmaskmov load whose upper half faults has already written its lower half into the
+ * destination; a masked store has already stored its lanes below the faulting one; a
+ * gather has written its completed elements into the destination without clearing their
+ * mask bits (x86 clears them). See docs/macOS-embedding-interface.md, "Guest memory
+ * faults: what is exact".
  *
  * One fault outside these is always a core bug: an access past the end of a code buffer,
  * which ends in the inaccessible page after it; with the library's handlers installed it

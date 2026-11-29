@@ -747,9 +747,10 @@ machine (the round 2 report gives the command).
 ### Guest memory faults: what is exact
 
 Checked by `Scripts/macos_fault_diff.py` (the package D review's differential harness,
-kept as a permanent test; tool `fexmac_fault_diff`): 368 programs, each also run with
-three flag preludes inserted right before the marked instruction (CF PF AF SF OF set; ZF
-PF set; all clear), so 1,472 in all, each with one marked
+kept as a permanent test; tool `fexmac_fault_diff`): 709 programs since the round 4
+integration (368 at 1.0), each also run with three flag preludes inserted right before the
+marked instruction (CF PF AF SF OF set; ZF PF set; all clear), so 2,836 in all, each with
+one marked
 instruction that faults on a test page, in all four multiblock/TSO combinations, each
 translated with `SMCCHECKS` full and none, comparing the complete guest state (all GPRs,
 rip, rflags, MXCSR, x87 control/status/tags and registers, MMX, XMM, YMM upper halves,
@@ -843,18 +844,36 @@ copies ahead and behind by 1, 3, 8 and 31 bytes, a faulting source).
   `rep lods`/`scas`/`cmps` were already exact.
 - **Multi-part stores:** a 32-byte store is emitted as two 16-byte stores, the upper half
   first, so a store running into an inaccessible page above writes nothing; `push`,
-  `call`, `enter`, 16-byte stores and `cmpxchg16b` across a page write nothing before the
-  fault (checked).
+  `call`, 16-byte stores and `cmpxchg16b` across a page write nothing before the fault
+  (checked). Since the final review of round 4: `enter` with nesting loads the nested frame
+  pointers first and probes its highest and lowest slot with an atomic add of 0 (a write
+  access that changes nothing) before storing, a far call probes its lower slot the same
+  way, and the 80-bit x87 store writes its upper 2 bytes first, so none of them writes
+  anything before a fault (`x2-enter-*`, `x2-callfar*`, `rvw-fstp-tbyte-*`); the registers
+  of `iretq`, `enter` with nesting and a far call are restored by the undo record.
+- **Compare-exchange:** a failing `lock cmpxchg`/`cmpxchg8b`/`cmpxchg16b` on a page that
+  cannot be written faults (x86's locked write); a misaligned `cmpxchg16b` is a guest
+  #GP(0) (trap 13, `x1-16b-mis-gp`). The final review's 382 compare-exchange cases (`x1-*`).
 
 **Not exact, at the fault only (listed in `fault_diff_known.txt`; running again gives
 x86's result in every case):**
 
 - A 32-byte store whose *lower* page is the inaccessible one has already written its
-  upper 16 bytes.
-- An 80-bit x87 store (`fstp m80`) whose *upper* page is the inaccessible one has
-  already written its lower 8 bytes (round 2 review: `rvw-fstp-tbyte-cross8-ro` and
-  `-cross9-ro`; the same on 1.0).
+  upper 16 bytes. (Order cannot fix it: one of the two pages faults either way; a write
+  probe of the lower half costs an atomic per 32-byte store, or a page-crossing check and
+  branch on every one. Not done.)
 - `fxsave` across a page may be partly written (x86 may leave it partly written too).
+- Masked moves and gathers (final review of round 4; also on 1.0): a 256-bit
+  `vmaskmovps/pd` or `vpmaskmovd/q` load whose upper half faults has already written its
+  lower half into the destination; a masked store has already stored the lanes below the
+  faulting one (the SDM says only that masked-off lanes never fault; whether x86 leaves
+  earlier lanes written is not stated there); a gather has written its completed elements
+  into the destination but not cleared their mask bits, which x86 does (SDM: "those
+  elements that have been gathered are placed into the destination register" and "have
+  their mask bits set to zero"). Masked-off lanes never fault and are never written.
+  `msk-*` cases; six entries in `fault_diff_known.txt`.
+- (The 80-bit x87 store, `enter` with nesting and a far call wrote part of their data before
+  a fault until the final review of round 4; fixed.)
 
 The embedder may then fix the cause (map or unprotect the page) and run again, which runs
 the same instruction (`fault-mid-block`, `fault-store-loop`, the `guest-*` subtests), or
@@ -1732,9 +1751,9 @@ round trip. `Scripts/macos_cache_nospace_tests.py --cache-test build/Bin/FEXCore
   callback is refused; guest memory changed behind the library's back is the subject of
   `docs/macOS-foreign-memory-design.md`.
 
-- Exact memory at the fault (running again is right) for the two entries left in
+- Exact state at the fault (running again is right) for the eight entries left in
   `fault_diff_known.txt` (see "Guest memory faults: what is exact"): a 32-byte store whose
-  lower page faults, an 80-bit x87 store whose upper page faults, `fxsave` across a page.
+  lower page faults, `fxsave` across a page, and six masked-move and gather cases.
 - A cheaper stop check (future option, not done): today every block entry, back-edge and
   `rep` loop writes the interrupt fault page; on a loop of two linked blocks without
   multiblock that costs +50% (+18% with multiblock, where the loop's own back-edge check
