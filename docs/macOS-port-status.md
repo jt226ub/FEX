@@ -375,6 +375,42 @@ the current always-on check), not done. With multiblock the
 loop's own back-edge check is the cost (+18 to 31%) and is what makes the loop stoppable.
 `SMCCHECKS full` costs 2 to 6 times `none` on the same loops (as on `macos/v1`).
 
+## Guest memory changed outside the library (round 5, fexmac 2.4)
+
+Item 1b of round 5 (branch `macos/wp-r5-memory`): `fexmac_memory_changed`,
+`fexmac_memory_changed_wait` and `fexmac_memory_limit`, with one owner of `mprotect` for
+guest pages (a per-page lock word) and announced changes processed at each thread's
+safe point (the interrupt-page check at block entries and back-edges, which also covers
+linked branches and predicted returns). Interface: `docs/macOS-embedding-interface.md`,
+"Guest memory changed outside the library"; design as built, with what each case did on
+`macos/v1`: `docs/macOS-foreign-memory-design.md`.
+
+Fixed on the way (each with a test that failed on `macos/v1`): a `hlt` on translated code
+the host made `PROT_NONE` ended the process (now a guest fetch fault, flagged
+`FEXMAC_FAULT_HOST_REFUSED`); a jump into registered code the host made `PROT_NONE`
+ended the process (the translator read it; also when the page was next to code just
+translated, which the frontend's remembered range covered); a stale `rep stos` on such a
+page faulting on data ended the process (the handler read its bytes); the message for a
+host read of such a page said "wrote".
+
+Cost (M6, user-interactive QoS, load average about 18 on 12 cores from other workers;
+`build/Bin/fexmac_memory_bench 31`; medians, mean +- 95% interval in
+`r5-logs/1b/bench-run2.log`): `fexmac_memory_changed` 0.07 us (no guest thread running) and
+1.2 us (one looping, whose interrupt page it protects); `fexmac_memory_changed` then
+`_wait` 0.6 us for one page and 134 us for 1GB with no thread running; with a thread
+looping, dominated by that thread's safe point and translating again (0.2 to 5 ms here);
+`fexmac_memory_limit` 0.6 us for one page (a raw `mprotect` 0.3 us) and 0.65 ms for 1GB
+(a raw `mprotect` 0.7 us: the kernel does not touch untouched pages, the library computes
+65,536 pages); a write-watch round trip (guest store, fault, the embedder's handler
+lifting the limit, the store completing) 4.9 us per page, against 5.4 us for the same
+with native code and a raw `mprotect` watch. Generated code is unchanged (no change under
+`FEXCore/Source/Interface/Core/JIT` or `IR`; the cache port revision stays 12): the
+default path pays two atomic loads at each run's start, one load in the fault handler
+before the limit check, and at translation one or more kernel region queries per block
+(`QueryGuestExecutableRange` is asked for every block now); translating a 20,000-block
+program measured 0.63 us per block on `macos/v1` and 0.68 us on this branch (medians of
+15, too noisy here to separate; `r5-logs/1b/translate-bench-run1.log`).
+
 ## x86 memory ordering between threads
 
 **Stack-relative accesses are ordered since round 4.** In 1.0 and round 3, accesses with
@@ -1396,6 +1432,7 @@ not built on Linux.
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
 | `fexmac_hook_test` | The same library built with test hooks (the separate `fexmac_testing` build, never in production artefacts), 24 subtests: asynchronous signals held off while the core handles a misaligned access, translations overflowing the scratch buffer 0 to 5 times run correctly, translations moving through three code buffers (also from the code cache), a block ending exactly on a code buffer's last byte, 5,014 random-size blocks across six buffers, a first code buffer that cannot be made fails thread creation cleanly and a later one ends the process with an accurate message, a guest store into a code buffer's guard page is a guest fault, a block that never fits stops cleanly at its start and the thread stays usable, each code buffer ends in an inaccessible page, a write past the end of a code buffer dies with a message (also with a host handler chained), guest and callback accesses to guard pages are not claimed, the scratch-buffer guard is disarmed after each translation, a log callback cannot re-enter the library, a fault inside the handler crashes with a message instead of hanging, the log callback is never called from a signal handler, a failed create leaves no log hook, invalidation leaves fault signals unblocked. Round 2 adds `host-features-rcpc`, `vector-split16-testing-only` and 10 `deferred-*` subtests (the core's effective ordering flags, acknowledgement counts, a deliberately broken switch; 36 in all after the integration: 36 of 36 in 5 runs as built and 5 hardened on the M4) | 24 of 24, both | 24 of 24, both; also Xcode leg |
 | `fexmac_hostcall_test`, `fexmac_hostcall_hook_test`, `fexmac_review_test` | Round 4, task B (fexmac 2.3): host-call points, guest calls, nesting, unwinding detection, and the G0 subtests recording what host `mprotect`/`mmap`/`munmap` on registered memory does today (listed in `docs/macOS-embedding-interface.md`, "Host calls and guest calls"); 40 mutants each caught (`r4-logs/B/mutants` in the round 4 working directory); `fexmac_review_test`, the independent reviewer's 21 subtests | not run | M6 (round 4): 42 of 42, 46 of 46 and 21 of 21, both; at the round 4 integration (`hc-misaligned-stack` added) 41, 45 and 21, both |
+| `fexmac_memory_test`, `fexmac_memory_hook_test` (round 5, 1b: fexmac 2.4) | Guest memory changed outside the library: announced changes (`fexmac_memory_changed`, `_wait`) from the same thread, another thread and a signal handler, with and without MULTIBLOCK and with `TSODEFERRED`; an embedder's write-watch (`fexmac_memory_limit`) seeing every kind of guest write once, with both handler arrangements and three handlers chained; the limit honoured by every protection change of the library; the code cache, host-call points and a mixed page under a change; a stress of guest threads rewriting code while host threads and signal handlers announce and limit; the cases without an announcement; the protection-ownership race made deterministic with the test hooks (listed in `docs/macOS-embedding-interface.md`, "Guest memory changed outside the library"). 21 mutants, each caught except where the report says (round 5 working directory, `r5-logs/1b/mutants`) | not run | M6 (round 5): 25 of 25 and 3 of 3, both; all 25 failed on `macos/v1` with the 2.4 calls stubbed (`r5-logs/1b/before`); under ThreadSanitizer 0 reports (three subtests cannot run under it: a fixed mapping in its shadow range, a death it intercepts, a signal it defers) |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
 | `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
@@ -1741,15 +1778,17 @@ names.
 
 ## Known limits
 
-- **Guest memory changed behind the library's back (round 4, G0):** a raw `mprotect`,
-  `mmap` or `munmap` of registered memory is not seen. Stale translations run (after the
-  host rewrites, unmaps or replaces code, and after it makes translated code writable,
-  which also hides the guest's own writes); a guest access the host refused is reported
-  as `SIGBUS`/`BUS_ADRERR` every time; a guest write to a page an embedder watches with
-  its own fault handler is claimed by the library and never reaches that handler (on a
-  code page the library also removes the watch); a `hlt` on a translated page the host
-  made `PROT_NONE` kills the process with a message that calls the library's read a host
-  write. Tests `g0-*`; the design for round 5 is `docs/macOS-foreign-memory-design.md`.
+- **Guest memory changed behind the library's back (round 4, G0; round 5, fexmac 2.4):**
+  an embedder that changes registered memory itself announces it
+  (`fexmac_memory_changed`, `fexmac_memory_limit`; "Guest memory changed outside the
+  library" in `docs/macOS-embedding-interface.md`). What stays a limit: a change that is
+  NOT announced is not seen (stale translations run; a raw `mprotect` can undo the code
+  write protection, hiding later guest writes; a guest access the host refuses is a
+  guest fault flagged `FEXMAC_FAULT_HOST_REFUSED`, every time); a page made inaccessible
+  while another thread is translating code from it ends the process (the translator
+  reads guest code with ordinary loads); a limit is per 16K host page. Tests
+  `fexmac_memory_test mc-*`, `fexmac_memory_hook_test`, `g0-*`; design
+  `docs/macOS-foreign-memory-design.md`.
 
 Every limit of the port at 1.0, in one place, with where it is explained. None of them is
 an unexplained test failure.
@@ -1938,6 +1977,15 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   out-of-space paths are tested since round 4 (`Scripts/macos_cache_nospace_tests.py`:
   new database, append, rotation, a several-megabyte batch; one defect found and fixed).
 
+- **Self-modifying code by two threads on one 16K host page (found in round 5 by
+  `fexmac_memory_test mc-stress`, also on `macos/v1`, a DEFECT):** two guest threads that
+  each rewrite their own code on the same host page compute wrong results with
+  `SMCCHECKS mtrack` (the default): while one thread's code-write window is open the page
+  is writable and not protected, so the other thread's writes there go unseen and it runs
+  code translated from bytes older than its own store (3 of 3 runs, 4 guests;
+  `MC_STRESS_SHARED_SMC=1 MC_STRESS_NOTIFIERS=0 fexmac_memory_test mc-stress`); correct
+  with `SMCCHECKS full`. A partial remedy (blocks translated during a window check their
+  bytes) reduced the failures but did not remove them and was not kept. Not fixed.
 - **Instruction tests:** five tests the Mac runner skips for CPU features the guest
   CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
 - **Repository settings** for the owner ("Repository settings the owner should apply").

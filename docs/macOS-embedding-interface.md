@@ -366,7 +366,12 @@ Only faults on a host thread that is inside `fexmac_thread_run`, and among those
    pointer, a memory scan) or a host bug reading it is not claimed: resetting `x25` then
    would corrupt a host register and retry the access forever;
 3. a write to the thread's interrupt fault page, which another thread made read-only to
-   stop this one (see "Stopping a thread from another thread");
+   stop this one (see "Stopping a thread from another thread") or to resynchronise it
+   after announced changes (2.4, "Guest memory changed outside the library");
+
+   (2.4) Then, before items 4 to 6: a guest access in translated code that the guest's
+   registration allows but the embedder's limit (`fexmac_memory_limit`) refuses is NOT
+   claimed, with `si_addr` moved into the limited page;
 4. an alignment fault with the PC in translated code: the core rewrites the access. The
    memory is checked first: if the access touches a page holding write-protected code,
    that is item 5; if the host does not allow it, it is the guest's page fault (item 6),
@@ -374,12 +379,17 @@ Only faults on a host thread that is inside `fexmac_thread_run`, and among those
 5. a guest write, from translated code, to a page the library write-protected because
    code on it was translated (see "Self-modifying code");
 6. any other memory access fault (translation or permission fault) with the PC in
-   translated code: the guest's own page fault, delivered as a stop.
+   translated code: the guest's own page fault, delivered as a stop; run again instead
+   when a protection change is being applied, or the host allows the access by the time
+   it is looked at (2.4).
 
 Everything else is not the library's: faults in host code (the embedder, its system call
 callback, a bug in the core), including a host write to a write-protected code page,
 for which the library first writes `fexmac: SIGBUS: host code wrote guest address ...
-bracket such writes with fexmac_memory_write_begin and fexmac_memory_write_end`. With
+bracket such writes with fexmac_memory_write_begin and fexmac_memory_write_end` (and,
+for a read of such a page the host made inaccessible, `host code read guest address ...
+its protection was changed outside the library`; for an access the embedder's own limit
+refuses with no handler to take it, `... was refused by the embedder's own limit`). With
 the library's handlers and nothing installed before, the process dies with the signal;
 with a host handler (installed before, or owning the signals) the host receives it.
 
@@ -605,8 +615,10 @@ protection), `fexmac_memory_protect` (a guest `mprotect` of a registered range),
 `fexmac_memory_unmap`. Protections are `FEXMAC_PROT_READ`, `_WRITE`, `_EXEC`; addresses
 and sizes are multiples of 4K and below 2^47. The library keeps one byte per 4K guest
 page (two-level table, 1GB chunks created on first use, freed with the context) and one
-per 16K host page (whether it write-protected the page for code), read lock-free by the
-fault handler.
+per 16K host page (whether it write-protected the page for code, holds translated code,
+has a forced write window, and the embedder's limit) plus a lock word per host page
+(2.4, "Protection ownership" in `docs/macOS-foreign-memory-design.md`), read lock-free by
+the fault handler.
 
 - **Before the first `fexmac_memory_map`** nothing changes: every address is executable
   code to the translator, nothing is write-protected, guest page faults are described
@@ -616,7 +628,8 @@ fault handler.
   has no write-only pages, so write or execute implies read, and guest memory is never
   executed by the host. The embedder must not `mprotect` registered memory itself (that
   would undo write protection without discarding code) and must report every guest
-  `mmap`, `mprotect` and `munmap`.
+  `mmap`, `mprotect` and `munmap`. Changes it makes on its own account are announced with
+  `fexmac_memory_changed` and `fexmac_memory_limit` (2.4, next section but one).
 
   **The rule.** A guest page needs from its host page: no access (unmapped or
   PROT_NONE), read (R, X or R+X), or read and write (any W). EXEC is checked by the
@@ -687,6 +700,104 @@ fault handler.
   `EFAULT`; with the force flag `fread()` works; afterwards the page is read-only again).
   The instruction-test runner uses it around the one system call it answers with a write
   (`time`), returning `EFAULT` when it is refused.
+
+## Guest memory changed outside the library (2.4)
+
+For an embedder that manages guest memory itself: its own `mmap`, `munmap` or `mprotect`,
+a write-watch with its own fault handler, memory shared with the GPU or another process,
+or a library it does not control. The design and what each case did before is in
+`docs/macOS-foreign-memory-design.md`.
+
+| Call | Where it may be called | What it does | Results |
+|---|---|---|---|
+| `fexmac_memory_changed(context, address, size)` | any thread, any time, **async-signal-safe** (also from a handler that interrupted guest code or the library) | records "contents, mapping or protection of this range changed"; every guest thread resynchronises at its next safe point; returns at once | `OK`; `INVALID_ARGUMENT` (size 0, beyond 2^47); `INVALID_HANDLE` (not the live context, also during or after destroy) |
+| `fexmac_memory_changed_wait(context)` | ordinary context only (not a signal handler, not the log callback: `BUSY`); a guest thread's callback or host function may call it (that thread is not waited for) | processes every change announced before it, then waits until every guest thread executing translated code has passed a safe point | `OK`, `INVALID_HANDLE`, `BUSY` |
+| `fexmac_memory_limit(context, address, size, max_prot)` | any thread, **async-signal-safe** | the embedder's limit on the host protection of these 16K host pages: `READ|WRITE` lifts it, `READ` (write-watch), `NONE`; `EXEC` ignored. The library does the `mprotect`; on return every page is within the limit | `OK`; `INVALID_ARGUMENT` (not 16K-aligned, unknown bits); `INVALID_HANDLE`; `OUT_OF_MEMORY` (no table, nothing changed); `UNSUPPORTED` (recorded, but the host refused an `mprotect`: unmapped memory) |
+
+`FEXMAC_FAULT_HOST_REFUSED` in `fexmac_stop.reserved` of a `FEXMAC_STOP_GUEST_FAULT`: the
+guest's registration allows the access, the host refused it (signal `SIGBUS`,
+`BUS_ADRERR`, `FEXMAC_PF_PRESENT`, as before; the flag is new).
+
+**Async-signal-safety, function by function.** `fexmac_memory_changed` reaches
+`EnterSignalSafeCall` (an atomic counter and a load of the live context), `PostChange`
+(compare-and-swap on 16 slots, an atomic add), `RequestResync` (walks the context's
+thread handles through an immutable list, each with the `StopCallers`/`Dead` protocol of
+`fexmac_thread_request_stop`: atomics and one `mprotect` of the thread's interrupt page).
+`fexmac_memory_limit` reaches the same entry check, `GuestMemory::SetHostBits` (an
+anonymous `mmap` and a compare-and-swap the first time a 1GB table is needed, then a
+compare-and-swap on one byte), `GuestMemory::Apply` (`pthread_sigmask`, atomics, a
+`sched_yield` spin on a misaligned-atomic emulation of another thread and on the page's
+lock word, `HostProtection` (table reads), one `mprotect`), and for a no-read limit the
+two functions above. No allocation, no lock another thread holds across anything but one
+computation and one `mprotect` (the page lock, taken with asynchronous signals blocked, so
+a handler can never wait for its own thread), no logging, no C++ runtime. Context destroy
+waits for calls in progress (`WaitForSignalSafeCalls`).
+
+**Ordering of effects.** `fexmac_memory_changed`: the range is recorded before the
+request is counted, and the threads are asked after; a thread that passes its safe point
+after the call returns discards (or finds discarded) every range announced before.
+`fexmac_memory_limit`: the limit applies to every protection the library computes from
+the moment the bits are set; when the call returns, the host protection of each page
+reflects it, and no protection wider than the state allows lands afterwards. Calls on
+the same pages from several threads apply in some order; each page ends at the state of
+the last call to set its bits.
+
+**Safe points and the bound.** A safe point is the interrupt-page check at the entry of
+every translated block and at every loop back-edge (blocks reached by linked branches and
+by predicted returns included: the return lands right before the return block's entry
+check), and the start of `fexmac_thread_run` and `fexmac_thread_call`. At its safe point
+a thread discards the announced ranges if no other thread has yet (for every thread),
+empties its call/return stack (it may hold return addresses into discarded code) and
+looks its code up anew. After `fexmac_memory_changed` returns, a guest thread runs at most
+the rest of the translated block it is in. The library also forgets its own write
+protection of translated code on host pages whose protection or mapping is no longer the
+one it set, so self-modifying-code detection works there again; it does not touch the
+range's host protection (the embedder's change stands).
+
+**Guest accesses the limit refuses** are the embedder's, also from translated code and
+on a page that holds translated code: not claimed (way 1: passed to the handler installed
+before the library's; way 2: `fexmac_handle_fault` returns 0), with `si_addr` set to the
+first byte of the access in a limited host page (an unaligned store, a `rep movs/stos`
+chunk or a 16- or 32-byte vector store that crosses into the page may be reported by the
+host below it). The context is untouched; the embedder records the access, lifts the limit
+with `fexmac_memory_limit` and returns; the instruction runs again and completes as x86
+would. One fault per page and arming, for every kind of write (`mc-write-watch-*`). A
+guest access its own protection forbids is the guest's fault first. An instruction fetch
+from a no-read page stops the thread with a fetch fault flagged `FEXMAC_FAULT_HOST_REFUSED`
+(translations made from the page before are discarded when the limit is set, and again
+when it is lifted).
+
+**Without an announcement** (the embedder forgot): stale code may run (the library cannot
+see the change) and a raw `mprotect` may undo its code write protection. A guest access
+the registration allows and the host refuses is a flagged guest fault, every time; a
+fetch from guest code the host made unreadable, or a `hlt` or other #GP stop on it, is a
+flagged fetch fault at the instruction, state exact. The process does not end, except for
+a page made inaccessible while another thread is translating code from it (the translator
+reads guest code with ordinary loads).
+
+**Cost.** Nothing in generated code (`git diff macos/v1 -- FEXCore/Source/Interface/Core/JIT
+FEXCore/Source/Interface/IR` is empty; the core change is one call in the frontend). At a
+run's start, two atomic loads; in the fault handler, one load before the limit check;
+when translating, one or more kernel region queries per block (`QueryGuestExecutableRange`
+is asked for every block now). Measured figures: the port status document, "Guest memory
+changed outside the library".
+
+**Tests.** `fexmac_memory_test` (linked like `fexmac_c_test`): `mc-mprotect-same-thread`,
+`mc-mmap-same-thread`, `mc-munmap-same-thread`, `mc-protnone-same-thread`,
+`mc-other-thread-wait`, `-no-wait`, `-no-multiblock`, `-tsodeferred`,
+`mc-from-signal-handler`, `mc-write-watch-installed`, `-host-owns`, `mc-limit-honoured`,
+`mc-limit-no-access-data`, `mc-handlers-chained-three-installed`, `-host-owns`,
+`mc-code-cache` (a cached block for a changed range is not loaded: the cache compares the
+hash of the live guest bytes; unchanged bytes are loaded again), `mc-host-call-in-range`
+(the registration, not the bytes, decides), `mc-mixed-page`, `mc-stress` (4 guest threads
+translating and rewriting their code, 2 host threads and signal handlers announcing and
+limiting; `MC_STRESS_OPS`, `MC_STRESS_GUESTS`, `MC_STRESS_NOTIFIERS`, `MC_STRESS_SMC`,
+`MC_STRESS_SHARED_SMC` vary it), and `mc-forgot-*` (no announcement).
+`fexmac_memory_hook_test` (`fexmac_testing`): a limit call by another thread between the
+library's computing and applying a protection (`fexmac_testing_set_apply_hook`), three
+ways; `MC_BREAK_PAGE_LOCK=1` runs it against a build without the page lock
+(`fexmac_testing_apply_without_page_lock`), which it must catch. `fexmac_memory_bench`
+measures the calls and a write-watch round trip.
 
 ## Guest memory faults
 
@@ -1647,7 +1758,7 @@ alarm kills it.
 | `syscall-prefix` | `48 0F 05` resumes at the next instruction |
 | `syscall-restart` | `RESTART` runs the call again with the state the callback set |
 | `state` | defaults, lossless round trip, registers, flags, XMM and `ds` set from the host and read by the guest, `ud2` and `int3` as guest faults, CPUID |
-| `abi` | sizes 0, smaller, larger and garbage are refused for state, stop records, config and translation counters, with nothing written inside or past the structure (the reviewer's `garb.c`); bad cache fields and a set reserved field; version 2.3 |
+| `abi` | sizes 0, smaller, larger and garbage are refused for state, stop records, config and translation counters, with nothing written inside or past the structure (the reviewer's `garb.c`); bad cache fields and a set reserved field; version 2.4 |
 | `invalidate` | changed code runs after `fexmac_invalidate` |
 | `faults-installed`, `faults-chained`, `faults-hosted` | misaligned `lock xadd` across 16 bytes in each handler arrangement; the host's own fault still reaches the host |
 | `callret-recursion`, `callret-deep-recursion`, `callret-overflow`, `callret-underflow` | recursion 100,000 deep; 1,000,000 deep counting every return (`rec.c`); 200,000 calls never returned; 200,000 returns never called |
@@ -1760,8 +1871,10 @@ round trip. `Scripts/macos_cache_nospace_tests.py --cache-test build/Bin/FEXCore
 - Host calls: x87 (`long double`) and ymm arguments and results are not in the host-call
   record (the host function uses the full state); unwinding across the boundary is
   detected, not supported (see "Unwinding"); a guest call from inside a system call
-  callback is refused; guest memory changed behind the library's back is the subject of
-  `docs/macOS-foreign-memory-design.md`.
+  callback is refused.
+- Guest memory changed behind the library's back (2.4): a page made inaccessible while
+  another thread is translating code from it still ends the process; a limit is per 16K
+  host page.
 
 - Exact state at the fault (running again is right) for the eight entries left in
   `fault_diff_known.txt` (see "Guest memory faults: what is exact"): a 32-byte store whose

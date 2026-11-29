@@ -96,6 +96,42 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    `fexmac_thread_set_state`.
 6. **When guest code changes** outside the guest's own writes (you load or unload a
    module, or patch code), call `fexmac_invalidate` for the range.
+
+   **When you change guest memory yourself** (fexmac 2.4): after your own `mmap`,
+   `munmap` or `mprotect` of registered memory, or anything else that changed its bytes
+   or mapping behind the library (another library, the GPU, another process), call
+   `fexmac_memory_changed(ctx, address, size)`. It is safe from any thread and from a
+   signal handler, and returns at once; each guest thread drops translations of the range
+   before its next translated block. If you need "no thread runs the old code when I go
+   on", follow it with `fexmac_memory_changed_wait(ctx)` (not from a signal handler).
+
+   **Watching writes yourself** (dirty tracking, copy-on-write): do not `mprotect` the
+   pages; set a limit and let the library do it, so its own write protection of
+   translated code and your watch never undo each other:
+
+   ```c
+   fexmac_memory_limit(ctx, page, 0x4000, FEXMAC_PROT_READ);   /* arm: 16K pages */
+   ...
+   static void on_fault(int sig, siginfo_t* info, void* uc) {  /* installed before */
+     uint64_t a = (uint64_t)(uintptr_t)info->si_addr;          /* fexmac's handlers */
+     if (is_watched(a)) {
+       mark_dirty(a);
+       fexmac_memory_limit(ctx, a & ~0x3FFFull, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+       return;                                                 /* the write completes */
+     }
+     /* not yours: chain to what was installed before you */
+   }
+   ```
+
+   Every guest write to a watched page reaches that handler once per arming, whatever the
+   instruction (a vector store, `rep stos`, an atomic, a push), with `si_addr` inside the
+   watched page; your own native writes fault the same way. If you own the signals,
+   `fexmac_handle_fault` returns 0 for such a write. `FEXMAC_PROT_NONE` watches reads too.
+   If you forget to announce a change, the old translations may keep running, and a guest
+   access the host now refuses stops the thread as a guest fault with
+   `FEXMAC_FAULT_HOST_REFUSED` in `stop.reserved` (not the guest's own fault: fix the
+   mapping and run again, or deliver it). Details: the reference, "Guest memory changed
+   outside the library".
 7. **Tear down:** destroy threads, then the context.
 
 Calling a native function on the guest's behalf (a reimplemented system library, for
