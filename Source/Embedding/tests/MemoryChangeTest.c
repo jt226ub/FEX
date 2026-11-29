@@ -377,36 +377,62 @@ static void TestHostReadMessage(void) {
  * IMM; any other value seen after the guarantee is stale code running.
  * ====================================================================================== */
 
-static const fexmac_option MultiblockOption[] = {{"MULTIBLOCK", "1"}};
-static const fexmac_option TSODeferredOptions[] = {{"MULTIBLOCK", "1"}, {"TSODEFERRED", "1"}};
+static const fexmac_option MultiblockOption[] = {{"MULTIBLOCK", "1"}, {"MAXINST", "20000"}};
+static const fexmac_option NoMultiblockOption[] = {{"MAXINST", "20000"}};
+static const fexmac_option TSODeferredOptions[] = {{"MULTIBLOCK", "1"}, {"MAXINST", "20000"}, {"TSODEFERRED", "1"}};
 
 struct LoopGuest {
   struct Guest G;
-  uint8_t* Imm;
-  pthread_t Runner;
+  uint8_t* Imm[2];
+  pthread_t Runner, SpinRunner;
+  fexmac_thread* SpinThread;
+  fexmac_stop SpinStop;
   volatile uint32_t* Value; /* data[0] */
   volatile uint64_t* Count; /* data[8] */
   volatile uint64_t* Done;  /* data[16] */
   fexmac_stop Stop;
 };
 
+/* The loop starts with a long straight run of slow instructions (div of a 128-bit
+ * dividend, no branch, no block entry), so that a thread is usually inside one block for
+ * tens of microseconds: long enough for another thread to process an announcement
+ * before this one reaches its safe point, which is what the wait and the call/return
+ * stack clearing are for. */
+enum { LoopSlowOps = 6000, LoopCodeSize = 7 * 0x4000, LoopChanged = 5 * 0x4000, LoopCallee = 5 * 0x4000, LoopSpinner = 6 * 0x4000 };
 static void WriteLoop(struct LoopGuest* L, uint32_t Value) {
   uint8_t* P = L->G.Code;
   MovImm(&P, RDI, A(L->G.Data));
+  MovImm(&P, RCX, 7);
+  MovImm(&P, RBX, 12345);
   uint8_t* Loop = P;
-  /* call f, f at Code + 0x4000 */
-  const int32_t Rel = (int32_t)((int64_t)A(L->G.Code + 0x4000) - (int64_t)A(P + 5));
+  for (int i = 0; i < LoopSlowOps; ++i) {
+    Put(&P, "48 89 d8 ba 01 00 00 00 48 f7 f1"); /* mov rax, rbx; mov edx, 1; div rcx */
+  }
+  Put(&P, "c7 07");
+  L->Imm[0] = P;
+  Put32(&P, Value);
+  /* call f */
+  const int32_t Rel = (int32_t)((int64_t)A(L->G.Code + LoopCallee) - (int64_t)A(P + 5));
   Put(&P, "e8");
   Put32(&P, (uint32_t)Rel);
   Put(&P, "c7 07");
-  L->Imm = P;
+  L->Imm[1] = P;
   Put32(&P, Value);
   Put(&P, "48 ff 47 08 48 83 7f 10 00");
-  Put(&P, "74");
-  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  Put(&P, "0f 84"); /* je loop (rel32) */
+  const int32_t Back = (int32_t)((int64_t)A(Loop) - (int64_t)A(P + 4));
+  Put32(&P, (uint32_t)Back);
+  Put(&P, "f4");
+  L->G.Code[LoopCallee] = 0xC3;
+  /* The second thread: spin: inc qword [rsi]; cmp qword [rdi+16], 0; je spin; hlt */
+  P = L->G.Code + LoopSpinner;
+  MovImm(&P, RDI, A(L->G.Data));
+  MovImm(&P, RSI, A(L->G.Data) + 0x100);
+  uint8_t* Spin = P;
+  Put(&P, "48 ff 06 48 83 7f 10 00 74");
+  *P = (uint8_t)(int8_t)(Spin - (P + 1));
   ++P;
   Put(&P, "f4");
-  L->G.Code[0x4000] = 0xC3;
 }
 
 static void* LoopRunner(void* Arg) {
@@ -414,35 +440,47 @@ static void* LoopRunner(void* Arg) {
   L->Stop = RunAt(&L->G, A(L->G.Code));
   return NULL;
 }
+static void* SpinRunner(void* Arg) {
+  struct LoopGuest* L = Arg;
+  L->SpinStop = RunFrom(L->SpinThread, A(L->G.Code) + LoopSpinner, A(L->G.Stack) + 0x4000);
+  return NULL;
+}
 
 static void StartLoop(struct LoopGuest* L, const fexmac_option* Options, size_t Count) {
-  SetupGuest(&L->G, 2 * P16K, Options, Count);
+  SetupGuest(&L->G, LoopCodeSize, Options, Count);
   WriteLoop(L, 1);
   RegisterGuest(&L->G);
   fexmac_thread_create(L->G.Context, &L->G.Thread);
+  fexmac_thread_create(L->G.Context, &L->SpinThread);
+  pthread_create(&L->SpinRunner, NULL, SpinRunner, L);
   L->Value = (volatile uint32_t*)L->G.Data;
   L->Count = (volatile uint64_t*)(L->G.Data + 8);
   L->Done = (volatile uint64_t*)(L->G.Data + 16);
   pthread_create(&L->Runner, NULL, LoopRunner, L);
   const uint64_t Start = NowNs();
-  while (*L->Count < 1000 && NowNs() - Start < 5000000000ull) {
+  while (*L->Count < 1000 && NowNs() - Start < 20000000000ull) {
     sched_yield();
   }
-  Check(*L->Count >= 1000, "the guest loop runs (%" PRIu64 " iterations)", *L->Count);
+  const uint64_t Ran = *L->Count;
+  Check(Ran >= 1000, "the guest loop runs (%" PRIu64 " iterations, %.1f us each)", Ran, (NowNs() - Start) / 1000.0 / (double)(Ran ? Ran : 1));
 }
 
 static void StopLoop(struct LoopGuest* L) {
   *L->Done = 1;
   pthread_join(L->Runner, NULL);
-  Check(L->Stop.reason == FEXMAC_STOP_HALT, "the loop ends at its hlt (stop %d)", L->Stop.reason);
+  pthread_join(L->SpinRunner, NULL);
+  Check(L->Stop.reason == FEXMAC_STOP_HALT && L->SpinStop.reason == FEXMAC_STOP_HALT, "both loops end at their hlt (stops %d, %d)", L->Stop.reason,
+        L->SpinStop.reason);
+  fexmac_thread_destroy(L->SpinThread);
   Teardown(&L->G);
 }
 
 /* Change IMM to Value from this thread: the page is write-protected by the library for
  * its translated code, so a raw mprotect first (the embedder's own change). */
 static void ChangeImm(struct LoopGuest* L, uint32_t Value) {
-  mprotect(L->G.Code, P16K, PROT_READ | PROT_WRITE);
-  memcpy(L->Imm, &Value, 4);
+  mprotect(L->G.Code, LoopChanged, PROT_READ | PROT_WRITE);
+  memcpy(L->Imm[0], &Value, 4);
+  memcpy(L->Imm[1], &Value, 4);
 }
 
 /* After the guarantee: the value must become Value and nothing else may be stored. */
@@ -482,7 +520,7 @@ static void LoopFromOtherThread(const fexmac_option* Options, size_t Count, int 
   for (int i = 0; i < Cycles; ++i) {
     const uint32_t Value = 1000 + (uint32_t)i;
     ChangeImm(&L, Value);
-    fexmac_memory_changed(L.G.Context, A(L.G.Code), P16K);
+    fexmac_memory_changed(L.G.Context, A(L.G.Code), LoopChanged);
     if (Wait) {
       CheckResult(fexmac_memory_changed_wait(L.G.Context), FEXMAC_OK, i == 0 ? "fexmac_memory_changed_wait" : "(again)");
     }
@@ -509,16 +547,16 @@ static void LoopFromOtherThread(const fexmac_option* Options, size_t Count, int 
   StopLoop(&L);
 }
 static void TestOtherThreadWait(void) {
-  LoopFromOtherThread(MultiblockOption, 1, 1, 200);
+  LoopFromOtherThread(MultiblockOption, 2, 1, 200);
 }
 static void TestOtherThreadNoWait(void) {
-  LoopFromOtherThread(MultiblockOption, 1, 0, 200);
+  LoopFromOtherThread(MultiblockOption, 2, 0, 200);
 }
 static void TestOtherThreadNoMultiblock(void) {
-  LoopFromOtherThread(NULL, 0, 1, 100);
+  LoopFromOtherThread(NoMultiblockOption, 1, 1, 100);
 }
 static void TestOtherThreadTSODeferred(void) {
-  LoopFromOtherThread(TSODeferredOptions, 2, 1, 100);
+  LoopFromOtherThread(TSODeferredOptions, 3, 1, 100);
 }
 
 /* From a signal handler on the guest's own host thread, interrupting guest code on the
@@ -529,7 +567,7 @@ static void ChangeFromSignal(int Signal) {
   (void)Signal;
   const uint32_t Value = atomic_load(&SignalValue);
   ChangeImm(SignalLoop, Value);
-  fexmac_memory_changed(SignalLoop->G.Context, A(SignalLoop->G.Code), P16K);
+  fexmac_memory_changed(SignalLoop->G.Context, A(SignalLoop->G.Code), LoopChanged);
   atomic_store(&SignalDone, Value);
 }
 static void TestFromSignalHandler(void) {
@@ -540,7 +578,7 @@ static void TestFromSignalHandler(void) {
   memset(&Action, 0, sizeof(Action));
   Action.sa_handler = ChangeFromSignal;
   sigaction(SIGUSR1, &Action, NULL);
-  StartLoop(&L, MultiblockOption, 1);
+  StartLoop(&L, MultiblockOption, 2);
   uint64_t Stale = 0, Missing = 0;
   const int Cycles = 100;
   for (int i = 0; i < Cycles; ++i) {
