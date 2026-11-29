@@ -1023,6 +1023,9 @@ extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* 
   *into_host = fexmac::TestBarriers[0].load();
   *into_guest = fexmac::TestBarriers[1].load();
 }
+extern "C" void fexmac_testing_fail_registry_allocations(int count) {
+  fexmac::registry::TestFailAllocations.store(count, std::memory_order_relaxed);
+}
 extern "C" void fexmac_testing_set_registry_pause(int where, void (*hook)(void)) {
   if (where >= 0 && where < 3) {
     fexmac::registry::TestPause[where].store(hook, std::memory_order_release);

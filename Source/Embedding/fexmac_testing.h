@@ -131,6 +131,10 @@ FEXMAC_EXPORT void fexmac_testing_host_call_registry_counts(uint64_t* reader_loc
  * has read the table; where 2, in a host call right before the binding is read. For tests that change the registry while a reader is there. */
 FEXMAC_EXPORT void fexmac_testing_set_registry_pause(int where, void (*hook)(void));
 
+/* The next `count` allocations of the host-call registry's own memory (its page filter,
+ * table of sites and bindings) fail, as when the process is out of memory. */
+FEXMAC_EXPORT void fexmac_testing_fail_registry_allocations(int count);
+
 #ifdef __cplusplus
 }
 #endif

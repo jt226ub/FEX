@@ -2904,6 +2904,54 @@ static void TestRegistryRemovedWhileEntering(void) {
   fexmac_context_destroy(Context);
 }
 
+/* hc-registry-add-out-of-memory: registrations that run out of memory in the registry (its
+ * filter, a binding) are refused with FEXMAC_ERROR_OUT_OF_MEMORY and change nothing: the
+ * address is not a point (reaching it runs what is there: a fetch fault), and the same
+ * registration made again afterwards works. */
+static void TestRegistryAddOutOfMemory(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  struct Asm A = {M.Code, 0};
+  const uint64_t CallRange = Here(&A);
+  CallTo(&A, Base + 16 * 5);
+  Hlt(&A);
+  A.At = 0x800;
+  const uint64_t CallSingle = Here(&A);
+  CallTo(&A, Base + 0x8000);
+  Hlt(&A);
+  /* A range whose filter cannot be made (the first registration: the filter is empty). */
+  fexmac_testing_fail_registry_allocations(1);
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, 0x400, IndexCountHost, Counts), FEXMAC_ERROR_OUT_OF_MEMORY,
+              "a range with no memory for the filter");
+  fexmac_testing_fail_registry_allocations(0);
+  fexmac_stop S = RunFrom(Thread, CallRange, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && S.instruction_address == Base + 16 * 5 && Counts[5] == 0,
+        "the refused range is not there: stop %s at 0x%" PRIx64 ", %u calls", StopName(S.reason), S.instruction_address, Counts[5]);
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, 0x400, IndexCountHost, Counts), FEXMAC_OK, "the same range again");
+  S = RunFrom(Thread, CallRange, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[5] == 1, "the range works: stop %s, %u calls", StopName(S.reason), Counts[5]);
+  /* A single point whose binding cannot be made. */
+  uint32_t One[1] = {0};
+  fexmac_testing_fail_registry_allocations(1);
+  CheckResult(fexmac_host_call_add(Context, Base + 0x8000, IndexCountHost, One), FEXMAC_ERROR_OUT_OF_MEMORY, "a point with no memory for its binding");
+  fexmac_testing_fail_registry_allocations(0);
+  S = RunFrom(Thread, CallSingle, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && One[0] == 0, "the refused point is not there: stop %s, %u calls", StopName(S.reason), One[0]);
+  CheckResult(fexmac_host_call_add(Context, Base + 0x8000, IndexCountHost, One), FEXMAC_OK, "the same point again");
+  S = RunFrom(Thread, CallSingle, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && One[0] == 1, "the point works: stop %s, %u calls", StopName(S.reason), One[0]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 /* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
  * read the table when another thread makes 200 sites (the table is replaced by larger
  * copies three times); its search must go on in valid memory and the point must still be
@@ -3270,6 +3318,7 @@ static const struct Subtest Subtests[] = {
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
   {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
   {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
+  {"hc-registry-add-out-of-memory", TestRegistryAddOutOfMemory, 0, NULL, NULL, 0},
   {"hc-registry-removed-while-entering", TestRegistryRemovedWhileEntering, 0, NULL, NULL, 0},
   {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif
