@@ -1033,7 +1033,10 @@ the record carries exactly the registers the ABI uses, and nothing else is added
   a nested guest call, end of a run) `dmb ishst`, so the guest's earlier stores are seen
   before the host's; into guest code (return from a host function, start of a nested
   guest call, start of a run, after the callback) `dmb ishld`, so the host's earlier loads
-  come before the guest's. Store-then-load needs nothing (x86 allows it). The reviewer
+  come before the guest's. Store-then-load needs nothing (x86 allows it). Cost, measured
+  in pairs (`--tso on|off`, 5 pairs each, load average 17): an empty host call 47.4 ns
+  against 40.8 on a Super core, 155.8 against 152.6 on an Efficiency core; with a guest
+  FP mode that differs from the host's 60.3 against 57.7 and 217 against 210. The reviewer
   measured the plain-load-then-acquire-load reordering natively on the M6 (50,873 to
   634,719 per 1e9 reads); the guest-level litmus (`hc-ordering-litmus`, message passing
   with the load or the store in a host function, a nested call, or the system call

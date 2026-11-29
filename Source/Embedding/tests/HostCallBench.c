@@ -4,7 +4,7 @@
  * of a nested guest call, of fexmac_thread_call, and of a native arm64 call.
  *
  *   fexmac_hostcall_bench --case NAME [--core super|performance|efficiency|default]
- *                         [--calls N] [--reps R]
+ *                         [--calls N] [--reps R] [--tso on|off]
  *
  * Cases:
  *   native        an indirect call to an empty arm64 function (not inlined)
@@ -46,6 +46,7 @@
 enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7 };
 
 static const char* Case = "d-empty";
+static int TsoOff; /* --tso off: TSOENABLED=0 (no ordering emulation, so no boundary barriers) */
 static unsigned long Calls = 200000, Reps = 11;
 static uint64_t CpusSeen;
 static uint64_t Count;
@@ -143,6 +144,11 @@ static int Measure(void) {
   const int IsNoExec = !strcmp(Case, "b-noexec");
   if (IsSyscall) {
     Config.syscall = SyscallHost;
+  }
+  static const fexmac_option Off[] = {{"TSOENABLED", "0"}};
+  if (TsoOff) {
+    Config.options = Off;
+    Config.option_count = 1;
   }
   fexmac_context* Context = NULL;
   if (fexmac_context_create(&Config, &Context) != FEXMAC_OK) {
@@ -287,6 +293,8 @@ int main(int argc, char** argv) {
       Calls = strtoul(argv[i + 1], NULL, 0);
     } else if (!strcmp(argv[i], "--reps")) {
       Reps = strtoul(argv[i + 1], NULL, 0);
+    } else if (!strcmp(argv[i], "--tso")) {
+      TsoOff = !strcmp(argv[i + 1], "off");
     }
   }
   if (Reps < 1 || Reps > 999 || Calls < 1) {
@@ -324,7 +332,7 @@ int main(int argc, char** argv) {
     return Status;
   }
   qsort(Results, Reps, sizeof(double), Compare);
-  printf("case %s, core %s, %lu calls x %lu reps: median %.1f ns, min %.1f, max %.1f; CPUs seen:", Case, Core, Calls, Reps, Results[Reps / 2], Results[0],
+  printf("case %s%s, core %s, %lu calls x %lu reps: median %.1f ns, min %.1f, max %.1f; CPUs seen:", Case, TsoOff ? " (tso off)" : "", Core, Calls, Reps, Results[Reps / 2], Results[0],
          Results[Reps - 1]);
   for (int c = 0; c < 64; ++c) {
     if (CpusSeen & (1ull << c)) {

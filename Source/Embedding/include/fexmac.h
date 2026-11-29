@@ -704,8 +704,8 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_request_stop(fexmac_thread* thread);
  * ordered as x86 would order it: the guest's accesses before the point are seen by other
  * threads before the host function's, and the host function's before the guest's after
  * the return; the same holds into and out of a nested guest call, the system call
- * callback, and fexmac_thread_run itself (a barrier at each crossing, about 1 ns
- * measured). What the library cannot do is order the host function's accesses AMONG
+ * callback, and fexmac_thread_run itself (a barrier at each crossing: an empty host call
+ * costs 3 to 7 ns more with them, measured on the M6). What the library cannot do is order the host function's accesses AMONG
  * THEMSELVES: that is the host code's own (ARM's ordering). A host function that shares
  * memory with other threads and needs x86's ordering between two of its own accesses
  * (a seqlock read, a flag then data) must use acquire loads and release stores (C11
