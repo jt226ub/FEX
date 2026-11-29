@@ -97,8 +97,26 @@ extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacFinis
   return {reinterpret_cast<uint64_t>(Thread->Thread->CurrentFrame), Thread->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA};
 }
 
+// Called by ChangesTrampoline in ordinary context after a resync found changes announced
+// with fexmac_memory_changed (Memory.cpp, SyncChanges): discard, clear the call/return
+// stack, then re-enter the dispatcher at its fill-state entry at the same guest
+// instruction, which looks its code up anew.
+extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacChangesResume(fexmac_thread* Thread) {
+  fexmac::SyncChanges(Thread);
+  return {reinterpret_cast<uint64_t>(Thread->Thread->CurrentFrame), Thread->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA};
+}
+
 namespace fexmac {
 namespace {
+  // As FinishCodeWriteTrampoline below, for FexmacChangesResume.
+  __attribute__((naked)) void ChangesTrampoline() {
+    asm volatile("bl _FexmacChangesResume\n\t"
+                 "mov x28, x0\n\t"
+                 "mov x2, x1\n\t"
+                 "mov x1, #0\n\t"
+                 "br x2\n\t");
+  }
+
   // Entered with sp at the dispatcher's saved stack location, x0 the fexmac_thread and
   // x1 the address written. STATE is x28 and ENTRY_FILL_SRA_SINGLE_INST_REG is x1 in
   // the core (Arm64Emitter.h).
@@ -620,6 +638,16 @@ namespace {
       }
       SpillGuestState(Current, Context);
       State.__sp = Current->Thread->CurrentFrame->ReturningStackLocation;
+      if (ChangesPending(Current)) {
+        // The embedder announced changed memory (fexmac_memory_changed): this block entry
+        // or back-edge is the thread's safe point. The discarding takes locks, so it is
+        // done after the signal returns, in ordinary context, before any lookup.
+        State.__x[0] = reinterpret_cast<uint64_t>(Current);
+        State.__lr = 0;
+        State.__pc = reinterpret_cast<uint64_t>(&ChangesTrampoline);
+        ClearTranslatorFPCR(Context);
+        return true;
+      }
       State.__x[1] = 0;
       State.__x[28] = reinterpret_cast<uint64_t>(Current->Thread->CurrentFrame);
       State.__pc = Current->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
