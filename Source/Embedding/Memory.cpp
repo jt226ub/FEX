@@ -672,20 +672,57 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   // And readable in the host's own map now: the embedder may have made the memory
   // inaccessible, or unmapped it, without telling the library (2.4). The translator would
   // otherwise read it and the process would die of the host fault; this way the guest
-  // gets an instruction fetch fault. (The frontend asks again for every block.)
+  // gets an instruction fetch fault. The range is cut at the first unreadable byte on
+  // either side of Page (the frontend asks again for every block).
   {
-    mach_vm_address_t RegionStart = Page;
-    mach_vm_size_t RegionSize = 0;
-    vm_region_basic_info_data_64_t Region {};
-    mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t Object = MACH_PORT_NULL;
-    if (mach_vm_region(mach_task_self(), &RegionStart, &RegionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Region), &Count,
-                       &Object) != KERN_SUCCESS ||
-        RegionStart > Page || !(Region.protection & VM_PROT_READ)) {
+    const auto Region = [](uint64_t At, uint64_t* Start, uint64_t* End, bool* Readable) {
+      mach_vm_address_t RegionStart = At;
+      mach_vm_size_t RegionSize = 0;
+      vm_region_basic_info_data_64_t Basic {};
+      mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t Object = MACH_PORT_NULL;
+      if (mach_vm_region(mach_task_self(), &RegionStart, &RegionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Basic), &Count,
+                         &Object) != KERN_SUCCESS) {
+        return false;
+      }
+      *Start = RegionStart;
+      *End = RegionStart + RegionSize;
+      *Readable = (Basic.protection & VM_PROT_READ) != 0;
+      return true;
+    };
+    uint64_t Start, Stop;
+    bool Readable;
+    if (!Region(Page, &Start, &Stop, &Readable) || Start > Page || !Readable) {
       return {0, 0, false};
     }
-    Begin = std::max<uint64_t>(Begin, RegionStart);
-    End = std::min<uint64_t>(End, RegionStart + RegionSize);
+    // Forward from Page's region.
+    uint64_t Cursor = Stop;
+    while (Cursor < End) {
+      if (!Region(Cursor, &Start, &Stop, &Readable) || Start > Cursor || !Readable) {
+        End = Cursor;
+        break;
+      }
+      Cursor = Stop;
+    }
+    // From Begin up to Page: the range starts after the last unreadable byte.
+    uint64_t NewBegin = Begin;
+    Cursor = Begin;
+    while (Cursor < Page) {
+      if (!Region(Cursor, &Start, &Stop, &Readable)) {
+        NewBegin = Page;
+        break;
+      }
+      if (Start > Cursor) {
+        NewBegin = Start;
+        Cursor = Start;
+        continue;
+      }
+      if (!Readable) {
+        NewBegin = Stop;
+      }
+      Cursor = Stop;
+    }
+    Begin = std::min(std::max(Begin, NewBegin & ~(GuestMemory::GuestPage - 1)), Page);
   }
   FEXCore::HLE::ExecutableRangeInfo Info {Begin, End - Begin, Writable};
   Info.CheckCode = Check;
