@@ -1031,6 +1031,19 @@ the four misaligned message-passing tests went from 0.3 seconds each to 55 to 63
 would make every misaligned access that crosses 16 bytes hundreds of times slower in real
 programs. Neither is done; the gap is upstream's design and is kept.
 
+Round 4 (task A8, M6, measured for the owner's decision; neither remedy is in the code):
+emulating every time costs nothing where no access is misaligned and is unusable where one
+is: with every ordering setting on, the benchmark's `rep_movs` makes 241 million misaligned
+acquire/release accesses per run and went from 150 ms to 22.9 s (the headline +32% from that
+kernel alone). The stub remedy's steady-state code (a `nop` before every scalar acquire load,
+12 bytes of stub per access) showed no slowdown within this machine's noise (about ±4%); its
+misaligned path was not built. A native reproduction that rewrites a `nop; stlur` or
+`ldapur; nop` pair hundreds of millions of times while other threads execute it saw no
+barrier-less reordering (0 in 200 million tries over 450 million rewrites), while the same
+harness with the barrier-less form fixed in place saw 32 to 28,624 per 50 million: this chip
+has not shown the gap, which the architecture permits. Details: the umbrella's round 4
+report (tasks A1 and A8).
+
 ## Guest program and benchmark (criteria 7 and 8)
 
 `unittests/macOS/Bench/` holds a benchmark written for the port: 18 kernels (CRC and
