@@ -148,14 +148,16 @@ and the guest stops with a fetch fault flagged `FEXMAC_FAULT_HOST_REFUSED`.
 
 ## Reading guest code bytes
 
-The library reads guest code in three places, each now guarded: the `hlt` test at a #GP
-stop (`SynchronousExceptionHandler`: if the byte is not readable, a fetch fault), the
-`rep` prefix scan in the fault handler (`RepStringFaultAddress`: each 4K page checked with
-the kernel's region query before it is read), and the translator through
-`QueryGuestExecutableRange`, whose answer now stops at the first byte the host does not
-let it read (the kernel's region map), asked again for every block (a one-line change in
-the core's frontend). Left: a page made inaccessible WHILE another thread is translating
-from it still ends the process (the translator reads with ordinary loads).
+The library and the core read guest code through one guarded routine,
+`FEXCore::Utils::GuardedCopy` (round 5, after the first review: D1): plain loads between
+two labels, which the library's fault handler resumes at a fixup that returns false. The
+translator's every read (decoder, recorded bytes, shift-opcode probe, disassembly, code
+cache key, hash and validation) and the library's `hlt` test and code-page probe use it;
+the signal handler's `rep` prefix scan has the kernel copy the bytes
+(`mach_vm_read_overwrite`). A byte that cannot be read is not executable, so a page made
+inaccessible WHILE a thread translates from it is a guest fetch fault, and the process
+lives. `QueryGuestExecutableRange` no longer asks the kernel's region map (three queries
+per translation, 2 to 4 times the translation time with one block per translation: D2).
 
 ## Not built, by decision
 

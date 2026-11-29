@@ -126,8 +126,18 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    Every guest write to a watched page reaches that handler once per arming, whatever the
    instruction (a vector store, `rep stos`, an atomic, a push), with `si_addr` inside the
    watched page; your own native writes fault the same way. If you own the signals,
-   `fexmac_handle_fault` returns 0 for such a write. `FEXMAC_PROT_NONE` watches reads too.
-   If you forget to announce a change, the old translations may keep running, and a guest
+   `fexmac_handle_fault` returns 0 for such a write (and if you own the signals, call
+   `fexmac_handle_fault` first for EVERY SIGBUS and SIGSEGV: the translator's reads of
+   guest code that a no-access limit catches are the library's to undo).
+   `FEXMAC_PROT_NONE` watches reads too; `fexmac_fault_access(sig, info, uc)` says whether
+   the guest instruction reads or writes. Writes the library makes for the guest
+   (`fexmac_thread_call`'s arguments on a watched stack) reach the handler the same way.
+   Limit only memory you registered (`INVALID_ARGUMENT` otherwise). If you replace the
+   memory under a limit (munmap and mmap at the same address), announce it with
+   `fexmac_memory_changed` and the limit is applied to the new mapping. If you suspend
+   guest threads (a profiler, a stop-the-world collector), do not set limits until you
+   resume them: a limit call waits for a protection change the suspended thread was in
+   the middle of. If you forget to announce a change, the old translations may keep running, and a guest
    access the host now refuses stops the thread as a guest fault with
    `FEXMAC_FAULT_HOST_REFUSED` in `stop.reserved` (not the guest's own fault: fix the
    mapping and run again, or deliver it). Details: the reference, "Guest memory changed

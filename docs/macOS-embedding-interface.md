@@ -712,7 +712,8 @@ or a library it does not control. The design and what each case did before is in
 |---|---|---|---|
 | `fexmac_memory_changed(context, address, size)` | any thread, any time, **async-signal-safe** (also from a handler that interrupted guest code or the library) | records "contents, mapping or protection of this range changed"; every guest thread resynchronises at its next safe point; returns at once | `OK`; `INVALID_ARGUMENT` (size 0, beyond 2^47); `INVALID_HANDLE` (not the live context, also during or after destroy) |
 | `fexmac_memory_changed_wait(context)` | ordinary context only (not a signal handler, not the log callback: `BUSY`); a guest thread's callback or host function may call it (that thread is not waited for) | processes every change announced before it, then waits until every guest thread executing translated code has passed a safe point | `OK`, `INVALID_HANDLE`, `BUSY` |
-| `fexmac_memory_limit(context, address, size, max_prot)` | any thread, **async-signal-safe** | the embedder's limit on the host protection of these 16K host pages: `READ|WRITE` lifts it, `READ` (write-watch), `NONE`; `EXEC` ignored. The library does the `mprotect`; on return every page is within the limit | `OK`; `INVALID_ARGUMENT` (not 16K-aligned, unknown bits); `INVALID_HANDLE`; `OUT_OF_MEMORY` (no table, nothing changed); `UNSUPPORTED` (recorded, but the host refused an `mprotect`: unmapped memory) |
+| `fexmac_memory_limit(context, address, size, max_prot)` | any thread, **async-signal-safe** | the embedder's limit on the host protection of these 16K host pages of registered guest memory: `READ|WRITE` lifts it, `READ` (write-watch), `NONE`; `EXEC` ignored. The library does the `mprotect`; on return every mapped page is within the limit | `OK`; `INVALID_ARGUMENT` (not 16K-aligned, unknown bits, or a page never registered: nothing changed); `INVALID_HANDLE`; `OUT_OF_MEMORY` (no table, nothing changed); `UNSUPPORTED` (part of the range is not mapped on the host: the limit is recorded for every page and applied to every mapped one) |
+| `fexmac_fault_access(signal, info, ucontext)` (2.4, round 5) | in a fault handler, **async-signal-safe** | for a fault `fexmac_handle_fault` left to the embedder: `FEXMAC_ACCESS_WRITE` or `_READ` as x86 counts it, from the faulting instruction (the hardware syndrome says "read" for a misaligned atomic's alignment fault and for an atomic on an inaccessible page); 0 outside translated code | the access kind, or 0 |
 
 `FEXMAC_FAULT_HOST_REFUSED` in `fexmac_stop.reserved` of a `FEXMAC_STOP_GUEST_FAULT`: the
 guest's registration allows the access, the host refused it (signal `SIGBUS`,
@@ -728,10 +729,45 @@ anonymous `mmap` and a compare-and-swap the first time a 1GB table is needed, th
 compare-and-swap on one byte), `GuestMemory::Apply` (`pthread_sigmask`, atomics, a
 `sched_yield` spin on a misaligned-atomic emulation of another thread and on the page's
 lock word, `HostProtection` (table reads), one `mprotect`), and for a no-read limit the
-two functions above. No allocation, no lock another thread holds across anything but one
-computation and one `mprotect` (the page lock, taken with asynchronous signals blocked, so
-a handler can never wait for its own thread), no logging, no C++ runtime. Context destroy
-waits for calls in progress (`WaitForSignalSafeCalls`).
+two functions above. No allocation, no logging, no C++ runtime, and no lock that
+ordinary code holds. They do WAIT for other threads (the review of 1b, D7): for a page lock
+word held by another thread's `Apply` (one computation and one `mprotect`) or
+`ApplyRange` (at most 64 pages' computations and the batch's `mprotect`s; before round 5
+every page lock of a whole range across all its `mprotect`s, 0.65 ms for 1GB), and,
+unless the call interrupted this thread's own fault handling, for misaligned-atomic
+emulations in progress on other threads (one emulated access each). Every holder runs
+with asynchronous signals blocked, so a signal handler never waits for its own thread
+(the emulation blocks them before its access check, since round 5: D9, a handler that
+interrupted the check could narrow the page and the emulation faulted inside the fault
+handler). A guest fault on memory whose protection is being changed waits for the change
+too (below). A thread SUSPENDED inside such a section (`thread_suspend` by a profiler, a
+garbage collector stopping the world, a debugger) makes these waits last until it is
+resumed: an embedder that suspends guest threads must not call `fexmac_memory_limit`
+meanwhile. This cannot be designed out without giving up the ordering (a waiter that
+timed out and applied its own protection could land a wider protection after a narrower
+call returned, the very defect the lock removes). A fork child inherits a lock word or
+count held by a thread it does not have; `fexmac_after_fork(context, 1)` clears them
+(`fexmac_memory_hook_test mc-hook-fork-during-apply`: the child's limit call returned;
+without the reset it waits for ever). Context destroy waits for calls in progress
+(`WaitForSignalSafeCalls`).
+
+**Guest faults on allowed accesses** (round 5, review of 1b, D0 and D3). A guest access
+the registration allows that the host refused may be stale: a protection change was in
+progress (the library's, or the embedder's limit from another thread). The fault handler
+classifies it instead of counting retries (`RunAgainIfStale`): while a change is being
+applied (`GuestMemory::Appliers`) it waits until it, or another change, is done, and runs
+the instruction again; with none in progress it runs it again if the host allows the
+access now, once per completed change (`GuestMemory::ChangeGeneration`, raised by every
+applied change and every announcement): the same instruction faulting on the same address
+with no change since is a fault the host can never satisfy (a read past the end of a
+mapped file, a hardware error) and is reported; a change that completes during the
+classification (a limit lifted after the host was asked) makes it run again too.
+Before, a retry budget of 100,000 per thread, reset only when a fault was reported, ran
+down over the thread's life and then reported an allowed store to the guest as its own
+fault (`fexmac_memory_hook_test mc-hook-stale-fault-during-lift`, eight rounds of a lift
+held 200 ms by the apply hook: rounds 3, 5 and 7 stopped with a guest fault; now none), and
+a read past the end of a mapped file was retried 100,000 times, 290 to 384 ms per access
+(`fexmac_memory_review_test r1-file-past-eof`: now 0.1 to 0.2 ms, two faults).
 
 **Ordering of effects.** `fexmac_memory_changed`: the range is recorded before the
 request is counted, and the threads are asked after; a thread that passes its safe point
@@ -740,7 +776,16 @@ after the call returns discards (or finds discarded) every range announced befor
 the moment the bits are set; when the call returns, the host protection of each page
 reflects it, and no protection wider than the state allows lands afterwards. Calls on
 the same pages from several threads apply in some order; each page ends at the state of
-the last call to set its bits.
+the last call to set its bits. A range with pages not mapped on the host (a hole):
+`UNSUPPORTED`, the limit is recorded for every page, and every mapped page has it applied
+(a batch whose `mprotect` fails is applied page by page; before the review the mapped
+pages were left writable: `r1-limit-hole`). A limit belongs to the address: memory the
+embedder maps there later gets it when the change is announced and processed (by
+`fexmac_memory_changed_wait` or at a thread's next safe point; before the review a remap
+under a read-only limit left the page writable and the guest's stores unseen even with the
+announcement and the wait: `r1-limit-remap`). Memory never registered cannot be limited
+(`INVALID_ARGUMENT`): the library computes a page's protection from its registration and
+had made read-only memory writable when a limit on it was lifted (`r1-limit-untracked`).
 
 **Safe points and the bound.** A safe point is the interrupt-page check at the entry of
 every translated block and at every loop back-edge (blocks reached by linked branches and
@@ -761,8 +806,20 @@ first byte of the access in a limited host page (an unaligned store, a `rep movs
 chunk or a 16- or 32-byte vector store that crosses into the page may be reported by the
 host below it). The context is untouched; the embedder records the access, lifts the limit
 with `fexmac_memory_limit` and returns; the instruction runs again and completes as x86
-would. One fault per page and arming, for every kind of write (`mc-write-watch-*`). A
-guest access its own protection forbids is the guest's fault first. An instruction fetch
+would. One fault per page and arming, for every kind of write (`mc-write-watch-*`). The
+pages an access touches come from its host instruction (`AccessSize`): every memory
+instruction the translator emits is decoded (plain, unscaled, ordered, exclusive and
+atomic loads and stores, pairs, AdvSIMD multiple and single structures including the lane
+stores `movhps` and `pextrb` use, `DC ZVA`); an unknown one counts as one byte, so no page
+the access cannot touch is reported (before the review lane stores counted as 64 bytes,
+and a code-write fault at the end of a page handed the embedder a fault on the untouched
+guard page after it: `r1-watch-spurious-guard`). A crossing store may fault on the HIGHER
+page first (a 32-byte store is two 16-byte halves, high half first; x86 does not specify
+the order either). Faults on limited pages also come from host code inside `fexmac_*`
+calls that access guest memory for the guest (`fexmac_thread_call`'s stack writes): the
+embedder's handler sees them as any fault in its process (`fexmac_fault_access` returns 0)
+and lifts the limit as for the guest's own (`r1-watch-library-writes`). A guest access its
+own protection forbids is the guest's fault first. An instruction fetch
 from a no-read page stops the thread with a fetch fault flagged `FEXMAC_FAULT_HOST_REFUSED`
 (translations made from the page before are discarded when the limit is set, and again
 when it is lifted).
@@ -771,16 +828,51 @@ when it is lifted).
 see the change) and a raw `mprotect` may undo its code write protection. A guest access
 the registration allows and the host refuses is a flagged guest fault, every time; a
 fetch from guest code the host made unreadable, or a `hlt` or other #GP stop on it, is a
-flagged fetch fault at the instruction, state exact. The process does not end, except for
-a page made inaccessible while another thread is translating code from it (the translator
-reads guest code with ordinary loads).
+flagged fetch fault at the instruction, state exact. The process does not end, also for a
+page made inaccessible while a thread is translating code from it (below).
 
-**Cost.** Nothing in generated code (`git diff macos/v1 -- FEXCore/Source/Interface/Core/JIT
-FEXCore/Source/Interface/IR` is empty; the core change is one call in the frontend). At a
-run's start, two atomic loads; in the fault handler, one load before the limit check;
-when translating, one or more kernel region queries per block (`QueryGuestExecutableRange`
-is asked for every block now). Measured figures: the port status document, "Guest memory
-changed outside the library".
+**Guest code made inaccessible during translation** (round 5, review of 1b, D1). The
+translator reads guest code only through `FEXCore::Utils::GuardedCopy`: plain loads
+between two labels, and a fault handler that finds its pc there resumes at a fixup that
+returns false (`fexmac_handle_fault` does, first, on any thread; with way 2 the embedder's
+handler must pass the fault to it, as every SIGBUS and SIGSEGV). Every read goes through
+it: the decoder's byte and field reads (a byte it cannot read is not executable: the guest
+gets a fetch fault at the first such byte, rip at the instruction, state exact, as for a
+non-executable page), the recorded-bytes gap fill, the shift-opcode probe, the
+disassembly, the code cache's prefix key, full-bytes hash and validation diff (an
+unreadable range is no match), the library's `hlt` check and its probe of a page before
+write-protecting it. Byte-checked blocks take each instruction's checksum from the bytes
+the decoder read (`DecodedInst::CodeCRC`), not from memory read again. The signal handler's
+own read of a stopped instruction (`RepStringFaultAddress`) has the kernel copy the bytes
+(`mach_vm_read_overwrite`), so there is no gap between a check and the read. So a limit to
+no access from another thread or from a signal handler on the translating thread, or the
+embedder's own `mprotect` or `munmap`, at any moment of a translation, ends as a guest
+fetch fault, and the process lives (`fexmac_memory_review_test
+r1-limit-none-while-translating-other`, `-self`: before, SIGBUS in `Decoder::ReadData`
+within 14 to 28 ms, 6 of 6 runs; now 49,705 and 67,139 fetch faults in 6 s, no death). A
+limit's fetch fault is not handed to the embedder's handler (the guest did not fetch yet:
+the translator read ahead), and the guest's own fetch then stops as described above. The
+core no longer prints `NoExec`/`PartialDecode instruction in entry block` for these
+ordinary guest faults (it did on standard error).
+
+**Cost.** Nothing in generated code for pages that are not byte-checked. At a run's start,
+two atomic loads; in the fault handler, one load before the limit check; when
+translating, a call per guest-code read (`GuardedCopy`) and a table lookup of at most eight
+guest pages either way per block (`QueryGuestExecutableRange` is asked for every block,
+because whether a page is byte-checked can change between blocks), and no kernel query.
+Before the review the library asked the kernel's region map three times per translation
+on registered memory and once on unregistered memory: with one block per translation
+(`TR_INDIRECT=1` in the review's `TrBench.c`, every indirect target, return target and
+called function in real code), 1.3 to 1.6 µs per block became 3.1 to 3.8 µs on one
+thread and 5.2 to 5.4 µs became 21.8 to 26.3 µs wall on 8 (the review measured; the
+author's own benchmark put about 500 blocks in one translation and so measured nothing).
+Now, alternated with `macos/v1`, three rounds, load 14 to 16 (`r5-logs/1b/trbench-review-
+tool.log`): one thread 1.16 to 1.20 µs (`macos/v1`) and 1.25 to 1.30 µs (this branch) on
+registered memory, 1.17 to 1.22 and 1.22 to 1.27 on unregistered memory; eight threads on
+registered RWX memory 5.70 to 5.73 and 6.19 to 6.29 µs wall (the difference there is the
+byte checks of self-modifying-code detection with several threads, "Self-modifying code"
+below), on unregistered memory 5.63 to 5.68 and 5.70 to 5.77. Measured figures: the port
+status document, "Guest memory changed outside the library".
 
 **Tests.** `fexmac_memory_test` (linked like `fexmac_c_test`): `mc-mprotect-same-thread`,
 `mc-mmap-same-thread`, `mc-munmap-same-thread`, `mc-protnone-same-thread`,
@@ -797,7 +889,18 @@ limiting; `MC_STRESS_OPS`, `MC_STRESS_GUESTS`, `MC_STRESS_NOTIFIERS`, `MC_STRESS
 library's computing and applying a protection (`fexmac_testing_set_apply_hook`), three
 ways; `MC_BREAK_PAGE_LOCK=1` runs it against a build without the page lock
 (`fexmac_testing_apply_without_page_lock`), which it must catch. `fexmac_memory_bench`
-measures the calls and a write-watch round trip.
+measures the calls and a write-watch round trip. Round 5, second request:
+`fexmac_memory_test mc-smc-*` (self-modifying code with several threads, above);
+`fexmac_memory_hook_test` `mc-hook-request-during-code-write-finish`,
+`-smc-conversion-while-writing`, `-stale-fault-during-lift`, `-range-before-count`
+(`fexmac_testing_set_post_change_hook`: the range is stored before the count that
+publishes it), `-late-limit-handed-on` (`fexmac_testing_set_fault_hook`: a limit set
+inside the fault handling still hands the fault on), `-fork-during-apply`,
+`-range-limit-during-unprotect` (a multi-page limit during the library's own change);
+`fexmac_memory_review_test`, the first review's probes adopted (`r1-*`: limits over holes,
+remaps, unregistered memory, reads past the end of a file, straddling fetches, limits
+while translating, safe points of callbacks and host functions, 40 announcements into 16
+slots, write-watch forms, two signal storms).
 
 ## Guest memory faults
 
@@ -838,10 +941,10 @@ fixed on macOS only (other platforms' tables and code are upstream's):
   a return to rip 0 and returned to host address 0. A hit now needs non-zero host code:
   one `cbnz` more on the return path.
 - With nothing registered every address counted as executable, and the translator read
-  unmapped memory. It now asks the host's map (`mach_vm_region`) for the region holding
-  the address; an unreadable one is a fetch fault. The answer is cached by the frontend
-  until it leaves the range or code is invalidated. Writable stays true (the code cache
-  key uses it).
+  unmapped memory. It asked the host's map (`mach_vm_region`) for the region holding the
+  address; since round 5 the translator's reads are guarded instead (`GuardedCopy`, "Guest
+  code made inaccessible during translation"), and a byte it cannot read is a fetch fault,
+  with no kernel query. Writable stays true (the code cache key uses it).
 
 Tests: `transfer-to-zero` and `transfer-to-zero-registered` (13 transfers, each fresh,
 after other code and after invalidating slot 0, multiblock on and off, ordering on,
@@ -1560,18 +1663,43 @@ faulting store runs) is writable for every thread, protection being per process 
 macOS, so another thread's write to its own code in that window was not seen and that
 thread ran code translated from bytes older than its own store (on `macos/v1`, two
 threads rewriting their own code on one 16K page ran stale code in up to 19,900 of
-20,000 iterations; `fexmac_memory_test mc-smc-*`). From the second guest thread on,
-guest-writable code is not write-protected: blocks translated from it check their guest
-bytes before every instruction (the mixed-page mechanism above), so each thread's next
-instruction from the page sees every write, its own at once, and no window exists. When
-the second thread is created, every page then write-protected for code moves to byte
-checks and its translations are discarded, and every thread empties its call/return
-stack at its next safe point; a code write that still arrives with several threads moves
-its page too. Pages that moved stay so for the context's life. Cost: code on such pages
-runs as mixed-page code does (1.7 to 2.1 times); a rewrite of a function and a call to it,
-33 to 46 us per iteration with write protection (a fault, a discard and a translation
-each), is about 21 us per thread with two threads (`r5-logs/1b/smc-bench.log`). Code on
-pages the guest may not write is never affected.
+20,000 iterations; `fexmac_memory_test mc-smc-*`). With several guest threads, guest-
+writable code is BYTE-CHECKED: blocks translated from it check their guest bytes before
+every instruction (the mixed-page mechanism above), so each thread's next instruction from
+the page sees every write, its own at once, and no window exists. The move, per host page
+(GuestMemory::HostSMCChecked), never opens a writable gap:
+
+1. When the second guest thread is created, every page then write-protected for code is
+   marked, its translations are discarded and every thread is asked to look its code up
+   again at its next safe point (and to empty its call/return stack). The page STAYS
+   write-protected: a thread may still be running a translation without checks until its
+   next safe point, and a store it makes must fault. A page first translated with several
+   threads is marked and write-protected the same way (a translation that began before
+   the second thread was counted may lack the checks; step 1 discards it).
+2. The first store to a marked page faults as a code write. The storing thread, in ordinary
+   context and holding nothing, waits until every other thread running translated code
+   has passed a safe point since step 1 (`WaitForSafePoints`, as `fexmac_memory_changed_
+   wait`; it catches up itself on every round, so two such writers cannot wait for each
+   other), then makes the page writable for good and runs the store. From then on no
+   translation without checks can exist for the page.
+
+Before the review the conversion made the page writable first and discarded its
+translations after: a thread running translated code in between stored without a fault
+and called the old translation, still in its lookup cache (`fexmac_memory_hook_test
+mc-hook-smc-conversion-while-writing`, which holds the conversion for 50 ms: 63 to 67
+stale iterations of 1,500 with that order, 0 now). A code write with several threads
+also waits like `fexmac_memory_changed_wait` (step 2): a thread blocked in the embedder's
+own fault handler is waited for. Pages that moved stay so for the context's life; one
+thread alone keeps write protection unchanged. Cost: code on such pages runs as
+mixed-page code does (1.7 to 2.1 times); a rewrite of a function and a call to it, 33 to
+46 µs per iteration with write protection (a fault, a discard and a translation each),
+is about 21 µs per thread with two threads (`r5-logs/1b/smc-bench.log`). Code on pages
+the guest may not write is never affected; an embedder that registers all guest memory
+RWX gets byte checks on all of it once a second thread exists (map code R+X where the
+guest does). Translating a byte-checked block of N instructions was quadratic in N in the
+core (`CreateNewCodeBlockAtEnd` walked the IR block list from the current block each
+time: 0.6 s for 6,000 instructions, which made `mc-other-thread-wait` hang once its loop's
+page was byte-checked); it now starts from the last block appended.
 
 Two races in the core, found on the way and fixed (both let a thread reach a translation
 another thread had just discarded): `ExitFunctionLink` linked an exit to a block it had
@@ -1898,16 +2026,7 @@ round trip. `Scripts/macos_cache_nospace_tests.py --cache-test build/Bin/FEXCore
   record (the host function uses the full state); unwinding across the boundary is
   detected, not supported (see "Unwinding"); a guest call from inside a system call
   callback is refused.
-- Guest memory changed behind the library's back (2.4): a page made inaccessible while
-  another thread is translating code from it still ends the process. The core reads guest
-  code with ordinary loads in at least seven places after the executable-range check (the
-  decoder's byte and field reads, the recorded-bytes gap fill, the shift-opcode probe for
-  the flags undo record, the per-instruction checksum of byte-checked blocks, the code
-  cache's prefix key, its full-bytes hash and its validation diff), while holding the
-  invalidation lock shared and pooled buffers; a fault there cannot be unwound without
-  leaking them, so the sound remedy is to translate from a private copy of the bytes made
-  with one fault-tolerant read routine (a fixup the handler recognises), a restructuring
-  of the frontend not done here. A limit is per 16K host page.
+- Guest memory changed behind the library's back (2.4): a limit is per 16K host page.
 
 - Exact state at the fault (running again is right) for the eight entries left in
   `fault_diff_known.txt` (see "Guest memory faults: what is exact"): a 32-byte store whose
