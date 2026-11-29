@@ -2866,6 +2866,44 @@ static void TestRegistryBindingKept(void) {
   fexmac_context_destroy(Context);
 }
 
+/* hc-registry-removed-while-entering: a thread has entered a point's translation, but not
+ * yet read its binding, when another thread removes the point. Removal must take effect
+ * for it: the host function is not called, and the thread runs what is at the address now
+ * (inaccessible memory here: a fetch fault there). Round 4's mutant M17 (removal keeps the
+ * binding) is caught here since round 5, when translation stopped consulting bindings. */
+static void TestRegistryRemovedWhileEntering(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(2, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  Check(WaitPaused(), "the guest thread entered the point's translation");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove");
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(2, NULL);
+  Check(Calls[0] == 0, "the removed point's host function was called %u times (0 wanted)", Calls[0]);
+  Check(R.Stop.reason == FEXMAC_STOP_GUEST_FAULT && R.Stop.instruction_address == Point,
+        "the thread ran what is at the address: stop %s at 0x%" PRIx64 " (a fault at 0x%" PRIx64 " wanted)", StopName(R.Stop.reason),
+        R.Stop.instruction_address, Point);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
 /* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
  * read the table when another thread makes 200 sites (the table is replaced by larger
  * copies three times); its search must go on in valid memory and the point must still be
@@ -3232,6 +3270,7 @@ static const struct Subtest Subtests[] = {
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
   {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
   {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
+  {"hc-registry-removed-while-entering", TestRegistryRemovedWhileEntering, 0, NULL, NULL, 0},
   {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif
 };

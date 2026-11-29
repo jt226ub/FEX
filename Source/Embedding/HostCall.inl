@@ -137,8 +137,9 @@ namespace {
   std::atomic<uint64_t> TestRegistry[2] {};
 #define FEXMAC_COUNT_REGISTRY(i) fexmac::TestRegistry[i].fetch_add(1, std::memory_order_relaxed)
   // fexmac_testing_set_registry_pause: 0, in HostCallEntry right after the site's binding
-  // is read; 1, in a lock-free site search right after the table is read.
-  std::atomic<void (*)(void)> TestRegistryPause[2] {};
+  // is read; 1, in a lock-free site search right after the table is read; 2, in
+  // HostCallEntry right before the binding is read.
+  std::atomic<void (*)(void)> TestRegistryPause[3] {};
 #define FEXMAC_REGISTRY_PAUSE(i)                                                    \
   do {                                                                              \
     if (auto* Pause = fexmac::TestRegistryPause[i].load(std::memory_order_acquire)) { \
@@ -480,6 +481,7 @@ void HostCallEntry(void* Argument) {
   if (Site->ReturnPoint) {
     ReturnPointReached(Thread, Frame, Site->Address);
   }
+  FEXMAC_REGISTRY_PAUSE(2);
   HostCallBinding* Binding = Site->Binding.load(std::memory_order_acquire);
   FEXMAC_REGISTRY_PAUSE(0);
   if (!Binding) {
@@ -1209,7 +1211,9 @@ extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* 
   *into_guest = fexmac::TestBarriers[1].load();
 }
 extern "C" void fexmac_testing_set_registry_pause(int where, void (*hook)(void)) {
-  fexmac::TestRegistryPause[where & 1].store(hook, std::memory_order_release);
+  if (where >= 0 && where < 3) {
+    fexmac::TestRegistryPause[where].store(hook, std::memory_order_release);
+  }
 }
 extern "C" void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups) {
   if (reader_locks) {
