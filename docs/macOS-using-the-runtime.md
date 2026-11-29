@@ -46,6 +46,38 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
 3. **Give the guest memory.** Map it yourself at the addresses the guest expects, then
    tell the library with `fexmac_memory_map` (and `fexmac_memory_protect` /
    `fexmac_memory_unmap` when it changes). Guest addresses are host addresses.
+
+   **Where it can go.** Your own process already occupies parts of the address space
+   (the program, dyld's shared cache, malloc's regions, thread stacks, the library's
+   reserved return page at 0x7ff000000000 by default), and a plain process can already
+   have something at a "round" address such as 0x200000000. Below 4GB is never
+   available, and macOS keeps about 64GB to 448GB for the GPU. So never `MAP_FIXED` an
+   address you have not reserved yourself. Either let the kernel choose
+   (`mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0)` for one large guest
+   arena, then carve it up), or, for a guest image that must sit at a fixed address, ask
+   for it as a hint without `MAP_FIXED` and check that the result is the address asked
+   for; if it is not, unmap and fail cleanly (or relocate). On the M6 (macOS 27.2) a walk
+   of a plain process's regions (`mach_vm_region`) finds nothing mapped above about
+   0x7e00000000 (the dyld shared cache sits from 0x180000000, so 0x200000000 is taken);
+   reserving the whole guest layout once at start-up somewhere from 0x100000000000 to
+   0x700000000000, checked as above, and mapping inside the reservation with `MAP_FIXED`
+   afterwards, avoids the problem. `mach_vm_region` is also the way to find a free range
+   at run time. `fexmac_context_return_address` tells you the one page the
+   library keeps for itself (`fexmac_config.return_page_address` moves it).
+
+   **Protections are per 16K host page.** Guest pages are 4K; the library refuses a
+   protection change it cannot enforce on the 16K host page (`FEXMAC_ERROR_UNSUPPORTED`)
+   unless you accept that with `FEXMAC_PROT_ALLOW_UNENFORCED`. For example, a fault
+   handler that wants to make one 4K page of a read-only 16K page writable must widen
+   the change to the whole host page:
+
+   ```c
+   uint64_t page = fault_address & ~0x3FFFull;           /* the 16K host page */
+   fexmac_memory_protect(ctx, page, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+   /* or, keeping the other three 4K pages read-only in the library's view only: */
+   fexmac_memory_protect(ctx, fault_address & ~0xFFFull, 0x1000,
+                         FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_ALLOW_UNENFORCED);
+   ```
 4. **Create a thread** on each host thread that will run guest code:
    `fexmac_thread_create`. Fill a `fexmac_x86_state` (instruction pointer, stack pointer,
    registers, `fs`/`gs` base) and apply it with `fexmac_thread_set_state`.
@@ -79,8 +111,11 @@ guest function back on the same thread (`fexmac_thread_call`: a comparator, a ca
 which may itself call native functions, up to 64 levels deep. `fexmac_thread_call` is
 also how you start a guest function from your own code, on any host thread, including
 one that never ran guest code: create a `fexmac_thread`, set `rsp`, call. Do not
-`longjmp` or throw across the boundary: the library detects it and stops the thread
-(`FEXMAC_STOP_HOST_UNWOUND`, `FEXMAC_STOP_GUEST_UNWOUND`) instead of corrupting it.
+`longjmp` or throw across the boundary. The library catches a C++ exception and notices
+a host `longjmp` out of a host function (`FEXMAC_STOP_HOST_UNWOUND`), and it detects most
+guest `longjmp`s out of a nested call (`FEXMAC_STOP_GUEST_UNWOUND`, after which you can
+let the jump complete); the header lists the guest cases it cannot see, which pile up
+nested calls until `FEXMAC_ERROR_TOO_DEEP`.
 Details: the reference, "Host calls and guest calls".
 
 ## Choices you have to make
@@ -110,10 +145,23 @@ Details: the reference, "Host calls and guest calls".
 - **16K pages.** Guest software assumes 4K. Protection finer than 16K cannot always be
   enforced; the library tells you when it cannot (`FEXMAC_DONE_UNENFORCED`).
 - **One context per process.**
-- **Floating-point mode.** Your callbacks run in your own floating-point mode, never the
-  guest's. A handler you install for an asynchronous signal (a timer, a profiler) can
-  interrupt guest code and then runs in the guest's mode: set FPCR there if it does
-  floating-point work.
+- **Floating-point mode.** Your callbacks and host functions run in your own
+  floating-point mode (FPCR and the sticky FPSR flags), never the guest's. A handler you
+  install for an asynchronous signal (a timer, a profiler) can interrupt guest code and
+  then runs in the guest's mode: if it does floating-point work, call
+  `fexmac_host_fp_mode_enter` first and `fexmac_host_fp_mode_leave` before it returns
+  (async-signal-safe; both do nothing when the signal did not interrupt guest code).
+- **Messages.** Without a log callback (`fexmac_config.log`) the core's messages,
+  informational ones included, go to standard error. To silence them, or to route them,
+  give a callback and drop the levels you do not want (`FEXMAC_LOG_INFO`,
+  `FEXMAC_LOG_DEBUG`).
+- **Host-call points are translated at every launch.** A point's own small translation is
+  never stored in the code cache, so a program whose guest reaches many imports makes
+  those translations again in every process: measured, 40,000 points (one range) each
+  reached once cost 38 to 47 ms and 40,001 translations on the M6 (about 1 µs a point,
+  load average 3). Pre-translation, as designed, does not cover them either; making them
+  cacheable (relocating the per-point record the translation refers to) is possible
+  later. The code around the points is cached as usual.
 - **fork.** Call `fexmac_before_fork` / `fexmac_after_fork` around it (the reference says
   why); threads created before the fork must not run in the child.
 - **Apple silicon and macOS only.**

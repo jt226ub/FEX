@@ -1762,6 +1762,184 @@ static fexmac_host_call_action AdoptingHost(fexmac_thread* Thread, fexmac_host_c
   return FEXMAC_HOST_CALL_RETURN;
 }
 
+/* ---- A longjmp out of a nested call, then calls from deeper frames (final review F4) ----
+ *
+ * After the final review's reproducer (review-r4-final/hc/g.asm): the guest "setjmp"s
+ * (saves rsp and a resume address), calls a host "qsort" that calls a guest comparator
+ * as a nested call; the comparator "longjmp"s back; the resumed code calls the same
+ * routine again from a deeper frame, 70 times; then a side-effect host call and exit.
+ * Variants of what the resumed code does before its next host call:
+ *   0 the reviewer's pattern (calls again at once);
+ *   1 pushes 40 words first (frames written over the call's slot);
+ *   2 moves rsp 4K down with one `sub` and nothing written (a LIMIT: not detectable);
+ *   3 the comparator jumps onto another, lower stack (a LIMIT: not detectable);
+ * and 4, the error-callback pattern: the setjmp is in a function that returns normally
+ * after the longjmp; its caller then makes a host call from a shallower frame. */
+struct Deeper {
+  uint64_t Data, Jumper, Side;
+  int Entries, Unwound, MaxDepth, SideCalls, SideDepth, Problems;
+};
+static struct Deeper DP;
+static fexmac_host_call_action DeeperQsort(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)UserData;
+  ++DP.Entries;
+  const int Depth = (int)fexmac_thread_call_depth(Thread);
+  if (Depth > DP.MaxDepth) {
+    DP.MaxDepth = Depth;
+  }
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = Call->args[0];
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  const fexmac_result R = fexmac_thread_call(Thread, &C, &Stop);
+  if (R == FEXMAC_OK && Stop.reason == FEXMAC_STOP_GUEST_UNWOUND) {
+    ++DP.Unwound;
+    /* Let the longjmp complete: abandon, set the unwound state, JUMP. */
+    fexmac_x86_state U = GetState(Thread);
+    fexmac_thread_call_abandon(Thread);
+    SetState(Thread, &U);
+    return FEXMAC_HOST_CALL_JUMP;
+  }
+  if (R != FEXMAC_OK) {
+    ++DP.Problems;
+  }
+  Call->rax = (uint64_t)-1;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action DeeperSide(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Call;
+  (void)UserData;
+  ++DP.SideCalls;
+  DP.SideDepth = (int)fexmac_thread_call_depth(Thread);
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void LongjmpCase(int Variant) {
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  memset(&DP, 0, sizeof(DP));
+  const uint64_t Q = (uint64_t)(uintptr_t)M.Hole + 0x100, Side = Q + 0x10;
+  fexmac_host_call_add(Context, Q, DeeperQsort, NULL);
+  fexmac_host_call_add(Context, Side, DeeperSide, NULL);
+  const uint64_t Data = (uint64_t)(uintptr_t)M.Data + 0x100;
+  const uint64_t OtherStack = (uint64_t)(uintptr_t)M.Stack + 0x8000; /* far below the thread's stack top */
+  memset(M.Data + 0x100, 0, 64);
+  const int Rounds = Variant == 4 ? 1 : 70;
+  struct Asm A = {M.Code, 0x800};
+  /* jumper: rsp = [Data] (or the other stack), jmp [Data+8] */
+  const uint64_t Jumper = Here(&A);
+  MovImm(&A, RAX, Data);
+  if (Variant == 3) {
+    MovImm(&A, RSP, OtherStack);
+  } else {
+    Bytes(&A, "48 8b 20"); /* mov rsp, [rax] */
+  }
+  Bytes(&A, "ff 60 08"); /* jmp [rax+8] */
+  /* work: sub rsp,8; [Data] = rsp; [Data+8] = after; qsort(jumper); exit */
+  A.At = 0x100;
+  const uint64_t Work = Here(&A);
+  SubRsp(&A, 8);
+  MovImm(&A, RAX, Data);
+  Bytes(&A, "48 89 20"); /* mov [rax], rsp */
+  const size_t LeaAt = A.At;
+  Bytes(&A, "48 8d 0d");
+  D32(&A, 0); /* lea rcx, [rip + after] */
+  Bytes(&A, "48 89 48 08"); /* mov [rax+8], rcx */
+  MovImm(&A, RDI, Jumper);
+  CallTo(&A, Q);
+  if (Variant == 4) {
+    /* qsort returned normally: return from work, rax = 0 */
+    AddRsp(&A, 8);
+    Ret(&A);
+  } else {
+    MovImm(&A, RAX, 60);
+    Syscall(&A);
+    Hlt(&A);
+  }
+  const uint64_t After = Here(&A);
+  const uint32_t Disp = (uint32_t)(After - ((uint64_t)(uintptr_t)M.Code + LeaAt + 7));
+  memcpy(M.Code + LeaAt + 3, &Disp, 4);
+  if (Variant == 4) {
+    /* the setjmp returned "1": work returns normally to its caller */
+    AddRsp(&A, 8);
+    Ret(&A);
+  } else {
+    if (Variant == 1) {
+      for (int i = 0; i < 40; ++i) {
+        Push(&A, RAX);
+      }
+    } else if (Variant == 2) {
+      Bytes(&A, "48 81 ec 00 10 00 00"); /* sub rsp, 0x1000 */
+    }
+    MovImm(&A, RAX, Data);
+    Bytes(&A, "48 ff 40 10");    /* inc qword [rax+16] */
+    Bytes(&A, "48 83 78 10");    /* cmp qword [rax+16], Rounds */
+    B(&A, (uint8_t)Rounds);
+    B(&A, 0x0F);
+    B(&A, 0x83);
+    const size_t JaeAt = A.At;
+    D32(&A, 0); /* jae done */
+    CallTo(&A, Work);
+    const uint64_t Done = Here(&A);
+    const uint32_t JDisp = (uint32_t)(Done - ((uint64_t)(uintptr_t)M.Code + JaeAt + 4));
+    memcpy(M.Code + JaeAt, &JDisp, 4);
+    CallTo(&A, Side);
+    MovImm(&A, RAX, 60);
+    Syscall(&A);
+    Hlt(&A);
+  }
+  /* main: call work; (variant 4: then the side call from the shallower frame) ; hlt */
+  A.At = 0;
+  CallTo(&A, Work);
+  if (Variant == 4) {
+    CallTo(&A, Side);
+  }
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  const uint64_t Longjmps = *(uint64_t*)(M.Data + 0x110);
+  printf("  variant %d: qsort entries %d, unwound %d, max depth %d, side calls %d (depth %d), longjmps %" PRIu64 ", stop %s, depth after %u\n", Variant,
+         DP.Entries, DP.Unwound, DP.MaxDepth, DP.SideCalls, DP.SideDepth, Longjmps, StopName(Stop.reason), fexmac_thread_call_depth(Thread));
+  if (Variant <= 1) {
+    Check(DP.Unwound == DP.Entries && DP.Entries == Rounds && DP.MaxDepth == 0 && DP.SideCalls == 1 && DP.SideDepth == 0 &&
+            Stop.reason == FEXMAC_STOP_SYSCALL && fexmac_thread_call_depth(Thread) == 0 && DP.Problems == 0,
+          "%s: every longjmp out of the comparator is reported and completed; the side effect runs once at the top level",
+          Variant == 0 ? "the reviewer's pattern" : "frames pushed over the slot");
+  } else if (Variant == 4) {
+    Check(DP.Unwound == 1 && DP.SideCalls == 1 && DP.SideDepth == 0 && Stop.reason == FEXMAC_STOP_HALT && fexmac_thread_call_depth(Thread) == 0,
+          "error-callback pattern: reported at the caller's next host call, completed, the side effect once");
+  } else if (Variant == 3) {
+    /* The first jump onto the other stack shows neither sign (a LIMIT); each later one
+     * lands above the slot of the call made from that stack and is reported. */
+    Check(DP.Unwound == DP.Entries - 1 && DP.MaxDepth == 1 && DP.SideCalls == 1 && Stop.reason == FEXMAC_STOP_SYSCALL,
+          "another, lower stack: the first jump onto it is missed (as documented), every later one reported (unwound %d of %d, max depth %d)",
+          DP.Unwound, DP.Entries, DP.MaxDepth);
+    while (fexmac_thread_call_depth(Thread)) {
+      fexmac_thread_call_abandon(Thread);
+    }
+  } else {
+    /* The documented limit: neither sign is there, so the calls pile up to the depth
+     * limit. Recorded, so a change shows up here. */
+    Check(DP.Unwound == 0 && DP.MaxDepth == FEXMAC_CALL_DEPTH_LIMIT, "LIMIT (rsp moved below the slot without writing it): not detected, as documented (unwound %d, max depth %d)",
+          DP.Unwound, DP.MaxDepth);
+    while (fexmac_thread_call_depth(Thread)) {
+      fexmac_thread_call_abandon(Thread);
+    }
+  }
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+static void TestUnwindLongjmpDeeper(void) {
+  fexmac_install_fault_handlers();
+  for (int V = 0; V < 5; ++V) {
+    LongjmpCase(V);
+  }
+}
+
 static void TestUnwindGuestAdopt(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -2710,6 +2888,7 @@ static const struct Subtest Subtests[] = {
   {"unwind-guest-syscall", TestUnwindGuestSyscall, 0, NULL, NULL, 0},
   {"unwind-guest-adopt", TestUnwindGuestAdopt, 0, NULL, NULL, 0},
   {"unwind-fiber", TestUnwindFiber, 0, NULL, NULL, 0},
+  {"unwind-longjmp-deeper", TestUnwindLongjmpDeeper, 0, NULL, NULL, 0},
   {"unwind-host", TestUnwindHost, 0, NULL, NULL, 0},
   {"hc-misaligned-stack", TestMisalignedStack, 0, NULL, NULL, 0},
 #ifdef HOSTCALL_HOOKS

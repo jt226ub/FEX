@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <mach/vm_param.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_set>
@@ -818,7 +819,10 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
   }
   if (config->return_page_address &&
       (config->return_page_address % GuestMemory::HostPage || config->return_page_address < (4ull << 30) ||
-       config->return_page_address > GuestMemory::AddressLimit - GuestMemory::HostPage)) {
+       config->return_page_address > GuestMemory::AddressLimit - GuestMemory::HostPage ||
+       // Above what macOS lets a process map (MACH_VM_MAX_ADDRESS, 0x7ffffe000000 on Apple
+       // silicon): a configuration error, not a busy address.
+       config->return_page_address > MACH_VM_MAX_ADDRESS - GuestMemory::HostPage)) {
     return FEXMAC_ERROR_BAD_CONFIG;
   }
   if ((config->cache_build_identity != nullptr) != (config->cache_build_identity_size != 0) || config->cache_build_identity_size > 256 ||
@@ -1346,6 +1350,7 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
   }
   thread->Levels.clear();
   thread->Levels.shrink_to_fit();
+  thread->CallDepth.store(0, std::memory_order_relaxed);
   delete[] thread->HostFrames;
   thread->HostFrames = nullptr;
   if (thread->CallRetAllocation) {

@@ -914,7 +914,10 @@ how it is implemented, why, what it costs and how it is tested.
   point that was reached, and each registration's binding, are kept until the context is
   destroyed (a thread may still hold them): about 92 bytes per add-and-remove cycle of a
   reached point. A point's own translation is never cached, so each process translates
-  each point it reaches once (the code around it is cached as usual).
+  each point it reaches once (the code around it is cached as usual): 40,000 points each
+  reached once cost 38 to 47 ms and 40,001 translations on the M6 (`fexmac_hostcall_bench
+  --case reach-points --calls 40000`, load average 3). Pre-translation does not cover
+  them as designed.
 - **Details of the return.** `set_state` inside a host function followed by `RETURN`:
   the state set is kept, `rsp` included (the return pops from it), except `rip` (replaced
   by the popped return address) and `rax`, `rdx`, `xmm0`, `xmm1` (from the record); to
@@ -1075,27 +1078,36 @@ the record carries exactly the registers the ABI uses, and nothing else is added
 
 Unwinding across the boundary is out of scope. Two unsupported cases are detected:
 
-- **Guest code leaving a nested guest call's frame** (a guest `longjmp` to a frame of
-  the code that made the host call). The outer level's frames are at and above the
-  host-call point's `rsp`; a nested call whose guest code has `rsp` in [that `rsp`, that
-  `rsp` + 8M) is taken to have left. It is reported as `FEXMAC_STOP_GUEST_UNWOUND` by
-  that nested call at the next host call or system call (before it is made), or at any
-  other stop it reaches (fault, `hlt`, stop request, untranslatable instruction), with
-  that stop's details kept and its reason in the record's `reserved` field
-  (`unwind-guest`, `unwind-guest-syscall`, `rv-unwind-undetected`). At every level a
-  return to the library's address with `rsp` not right above the slot it pushed is
-  reported too. A top-level call has no host frame to unwind across and is not checked
-  otherwise (`rv-unwind-continue`: a top-level call on a fiber stack above its own,
-  which could never complete before). Continuing a call after such a stop disarms both
-  checks for it; `FEXMAC_CALL_NO_UNWIND_CHECK` switches them off from the start
-  (`unwind-fiber`: a nested call on a fiber stack 4K above the point is reported once
-  and then completes; with the flag, not reported). Not detected: a jump further than 8M
-  above the point, or guest code that returns, exits or loops without a host call,
-  system call or stop. **What to do with it:** abandoning the call rolls back to the
-  host-call point (guest code that ran meanwhile has run, and will run again after the
-  return); to let the longjmp complete, read the state, abandon, set that state and
-  return `FEXMAC_HOST_CALL_JUMP` from the host function (`unwind-guest-adopt`: the outer
-  code after the jump runs once).
+- **Guest code leaving a nested guest call** (a guest `longjmp` to a frame of the code
+  that made the host call: a qsort comparator, a libpng-style error callback). Two signs,
+  either enough, checked at the call's next host call or system call (before it is made)
+  and at every other stop it reaches: `rsp` above the slot where the call pushed the
+  library's return address (and less than 8M above the host-call point's `rsp`), which
+  the call's own code never has, since only the stack arguments and the red zone lie
+  between; or that slot no longer holding the library's return address, because code
+  that jumped out pushed over it. The first catches the final review's F4 pattern (jump
+  out, then call the same routine again from a deeper frame, 70 times: before this fix
+  nothing was reported, 64 nested calls piled up and the guest's one exit system call
+  went to the wrong host functions; `unwind-longjmp-deeper`, case 0); the second catches
+  a jump after which frames were pushed below the slot (case 1). Reported as
+  `FEXMAC_STOP_GUEST_UNWOUND` by that nested call, with a stop's own details kept and its
+  reason in `reserved` (`unwind-guest`, `unwind-guest-syscall`, `rv-unwind-undetected`).
+  At every level a return to the library's address with `rsp` not right above its slot
+  is reported too. A stop request that lands exactly at the library's return address
+  after the call's own `ret` is not taken for unwinding (`rv-stop-stress` found that).
+  **Not seen** (neither sign): a jump landing more than 8M above the point; the first
+  jump onto another stack below the slot (case 3: later jumps back onto that stack are
+  seen, 69 of 70); a jump after which the guest moves `rsp` below the slot with one
+  `sub` and writes nothing over it before the next check (case 2: the calls pile up to
+  the depth limit); and guest code that returns, exits or loops without a host call,
+  system call or stop. A top-level call has no host frame to unwind across and is only
+  checked for the wrong-frame return (`rv-unwind-continue`). Continuing a call after such
+  a stop disarms both checks for it; `FEXMAC_CALL_NO_UNWIND_CHECK` switches them off
+  from the start (`unwind-fiber`). **What to do with it:** abandoning the call rolls
+  back to the host-call point; to let the longjmp complete, read the state, abandon, set
+  that state and return `FEXMAC_HOST_CALL_JUMP` (`unwind-guest-adopt`; the F4 cases 0, 1
+  and 4 do this for every jump and the side-effect host call then runs once, at the top
+  level).
 - **Host code leaving a host function without returning.** A C++ exception is caught by
   the library around the call (the library is compiled with exceptions; translated code
   has no unwind information, so it must never be crossed). A `longjmp` is noticed by
@@ -1144,7 +1156,7 @@ functions, the unwinding defects and the return page.
 | `hc-host-fault-recovered`, `hc-host-fault-unhandled` | a fault in a host function goes to the embedder's handler, or kills the process without a library message |
 | `tc-top`, `tc-foreign-host-thread`, `tc-pending`, `tc-refusals` | top-level calls (results, alignment, whole state put back, a given stack, a stack the guest may not write refused), from a host thread that never ran guest code, pending calls continued and abandoned, refusals |
 | `nest-basic`, `nest-depth`, `nest-fault`, `nest-stop-request`, `nest-syscall` | a host function calling a guest comparator twice which makes host calls itself; 64 levels work, the 65th is `TOO_DEEP`, host stack per level; a fault in a nested call abandoned, fixed and continued, or left pending; stop requests during the host function and the nested call; the system call callback from nested code (which may not call itself) |
-| `unwind-guest`, `unwind-guest-syscall`, `unwind-guest-adopt`, `unwind-fiber`, `unwind-host` | see "Unwinding" |
+| `unwind-guest`, `unwind-guest-syscall`, `unwind-guest-adopt`, `unwind-fiber`, `unwind-longjmp-deeper`, `unwind-host` | see "Unwinding" |
 | `hc-ordering-litmus`, `hc-boundary-barriers` (hook build), `hc-stop-callret` (hook build) | see "Ordering"; `STOP` pops the call/return stack's entry only when it is that call's |
 | `nest-callret`, `nest-code-buffer-switch` (hook build) | the call/return stack pointer after a nested call; a nested call that moves translation to a new code buffer |
 | `g0-*` | guest memory changed behind the library's back (`docs/macOS-foreign-memory-design.md`) |
