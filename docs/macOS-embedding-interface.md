@@ -994,7 +994,7 @@ also landed on Performance CPUs 8 to 11; CPUs recorded in `r4-logs/B/bench/`):
 | native arm64 indirect call | 0.4 ns | 0.7 ns | 3.1 ns |
 | (d) empty host call | 35.5 ns | 41.0 ns | 174 ns |
 | (d) host call reading six arguments | 36.4 ns | 40.2 ns | 178 ns |
-| (d) empty, guest MXCSR not the host's mode | 54.4 ns | 61.1 ns | 245 ns |
+| (d) empty, guest MXCSR not the host's mode (FTZ/DAZ: common in games) | 54.4 ns | 61.1 ns | 245 ns |
 | (d) host call doing a full `fexmac_thread_get_state` | 81.4 ns | 112 ns | 412 ns |
 | (d) host call making a nested guest call of `ret` | 206 ns | 256 ns | 1,065 ns |
 | `fexmac_thread_call` of `ret`, top level | 164 ns | 198 ns | 845 ns |
