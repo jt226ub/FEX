@@ -12,6 +12,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -161,6 +162,12 @@ public:
   // This is the only CodeBuffer that data may be written to.
   fextl::shared_ptr<CodeBuffer> GetLatest();
 
+  // The latest CodeBuffer if it changed since *Seen (a generation the caller keeps,
+  // updated here), else null without taking the lock: what every translation checks,
+  // so the common case is one atomic load (round 4 review: GetLatest's lock on every
+  // translation was a third of the samples with 8 threads translating).
+  fextl::shared_ptr<CodeBuffer> GetLatestIfChanged(uint64_t* Seen);
+
   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
@@ -189,6 +196,8 @@ private:
   // Held only to read or replace the pointer and while a replacement buffer is made.
   std::mutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  // Raised (release, under LatestMutex) after each replacement of Latest.
+  std::atomic<uint64_t> LatestGeneration {1};
 
   // With LatestMutex held.
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size, bool AllowFailure = false);

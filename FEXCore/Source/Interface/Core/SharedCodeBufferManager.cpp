@@ -158,6 +158,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size, 
 #endif
 
   Latest = Buffer;
+  LatestGeneration.fetch_add(1, std::memory_order_release);
 
   OnCodeBufferAllocated(Buffer);
 
@@ -176,6 +177,18 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   if (!Latest) {
     AllocateNew(INITIAL_CODE_SIZE);
   }
+  return Latest;
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatestIfChanged(uint64_t* Seen) {
+  if (LatestGeneration.load(std::memory_order_acquire) == *Seen) {
+    return nullptr;
+  }
+  std::lock_guard Lock {LatestMutex};
+  if (!Latest) {
+    AllocateNew(INITIAL_CODE_SIZE);
+  }
+  *Seen = LatestGeneration.load(std::memory_order_relaxed);
   return Latest;
 }
 

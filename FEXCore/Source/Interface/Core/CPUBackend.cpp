@@ -330,8 +330,8 @@ namespace CPU {
   }
 
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
-    auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
-    if (CurrentCodeBuffer != NewCodeBuffer) {
+    auto NewCodeBuffer = SharedCodeBuffers.GetLatestIfChanged(&SeenCodeBufferGeneration);
+    if (NewCodeBuffer && CurrentCodeBuffer != NewCodeBuffer) {
       RegisterForSignalHandler(CurrentCodeBuffer);
       return std::exchange(CurrentCodeBuffer, NewCodeBuffer);
     }
