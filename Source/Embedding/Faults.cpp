@@ -744,6 +744,86 @@ namespace {
     return true;
   }
 
+  // ---- The embedder's limit (fexmac_memory_limit, 2.4) ----
+
+  // The number of bytes a load or store instruction accesses, for telling which pages an
+  // access that faulted touches. An instruction not recognised here counts as 64 bytes
+  // (the largest access the translator emits, DC ZVA's cache line).
+  uint64_t AccessSize(uint32_t Inst) {
+    // CASP and LDXP/STXP: two registers of 4 << bit 30 bytes (as HandleMisalignedAtomic).
+    if ((Inst & 0x3F200000) == 0x08200000) {
+      return 2 * (4ULL << ((Inst >> 30) & 1));
+    }
+    // Exclusive, ordered, CAS: size in bits 31:30.
+    if ((Inst & 0x3F000000) == 0x08000000) {
+      return 1ULL << (Inst >> 30);
+    }
+    // LDAPR/STLUR (unscaled): size in bits 31:30.
+    if ((Inst & 0x3B200C00) == 0x19000000) {
+      return 1ULL << (Inst >> 30);
+    }
+    // Load/store pair: opc in bits 31:30; general registers 4 or 8 bytes, SIMD 4 << opc.
+    if ((Inst & 0x3A000000) == 0x28000000) {
+      const uint32_t Opc = Inst >> 30;
+      const bool SIMD = (Inst >> 26) & 1;
+      return 2 * (SIMD ? (4ULL << Opc) : (Opc == 2 ? 8 : 4));
+    }
+    // Load/store register, every addressing form, and the LSE atomics: size in bits
+    // 31:30; a SIMD register with size 0 and opc bit 1 set is 16 bytes.
+    if ((Inst & 0x3A000000) == 0x38000000) {
+      const bool SIMD = (Inst >> 26) & 1;
+      if (SIMD && (Inst >> 30) == 0 && ((Inst >> 23) & 1)) {
+        return 16;
+      }
+      return 1ULL << (Inst >> 30);
+    }
+    // AdvSIMD load/store multiple structures (LD1/ST1 and the others): registers by
+    // opcode (bits 15:12), 8 or 16 bytes each (Q, bit 30).
+    if ((Inst & 0xBFBF0000) == 0x0C000000 || (Inst & 0xBFA00000) == 0x0C800000) {
+      const uint32_t Opcode = (Inst >> 12) & 0xF;
+      const uint64_t Registers = Opcode == 0x7 ? 1 : Opcode == 0xA ? 2 : Opcode == 0x6 ? 3 : 4;
+      return Registers * (((Inst >> 30) & 1) ? 16 : 8);
+    }
+    return 64;
+  }
+
+  // A guest access in translated code that the guest's own protection allows but the
+  // embedder's limit refuses is the embedder's (fexmac.h, "Guest accesses the limit
+  // refuses"): not claimed, with si_addr moved to the first byte of the access in a host
+  // page whose limit refuses it (the host may report an address below that page for an
+  // access that crosses into it). The pieces of the access are checked in address order,
+  // as x86 checks them: a piece the guest may not access comes first and is the guest's
+  // fault (claimed below as usual). Checked before the misaligned-atomic and code-write
+  // handling, so that the embedder sees the access first; when it lifts the limit and the
+  // instruction runs again, those handle it as usual. One load when no limit was ever set.
+  bool LeftToEmbedder(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context) {
+    const auto& Memory = Current->Context->Memory;
+    if (!Memory.AnyLimit.load(std::memory_order_acquire) || (Kind.Kind != FaultKind::Access && Kind.Kind != FaultKind::Alignment)) {
+      return false;
+    }
+    const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+    if (!Current->Thread->CTX->IsAddressInCodeBuffer(Current->Thread, PC)) {
+      return false;
+    }
+    const bool Write = IsWriteFault(Kind, PC);
+    const uint64_t Address = reinterpret_cast<uint64_t>(Info->si_addr);
+    const uint64_t Size = AccessSize(*reinterpret_cast<const uint32_t*>(PC));
+    for (uint64_t Piece = Address; Piece < Address + Size; Piece = (Piece & ~(GuestMemory::GuestPage - 1)) + GuestMemory::GuestPage) {
+      if (Memory.Tracking()) {
+        const uint8_t Page = Memory.Page(Piece);
+        const bool Allowed = (Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask));
+        if (!Allowed) {
+          return false;
+        }
+      }
+      if (LimitForbids(Memory, Piece, Write)) {
+        Info->si_addr = reinterpret_cast<void*>(Piece);
+        return true;
+      }
+    }
+    return false;
+  }
+
   // ---- The library's own signal handler ----
 
   // Whether the signal was sent (kill, pthread_kill, raise) rather than raised by a fault.
@@ -1117,8 +1197,12 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
   const auto Kind = fexmac::ClassifyFault(Context);
   int Handled = 0;
   if (fexmac::HandleScratchBufferOverflow(Current, Kind, info, Context) || fexmac::HandleCallRetStackGuard(Current, Kind, info, Context) ||
-      fexmac::HandleInterruptPage(Current, Kind, info, Context) || fexmac::HandleMisalignedAtomic(Current, Kind, info, Context) ||
-      fexmac::HandleCodeWrite(Current, Kind, info, Context) || fexmac::HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
+      fexmac::HandleInterruptPage(Current, Kind, info, Context)) {
+    Handled = 1;
+  } else if (fexmac::LeftToEmbedder(Current, Kind, info, Context)) {
+    Handled = 0;
+  } else if (fexmac::HandleMisalignedAtomic(Current, Kind, info, Context) || fexmac::HandleCodeWrite(Current, Kind, info, Context) ||
+             fexmac::HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
     Handled = 1;
   }
   (void)Thread;
