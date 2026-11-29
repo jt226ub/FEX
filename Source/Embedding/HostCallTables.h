@@ -132,11 +132,18 @@ public:
   }
 
   // True if the page was held (one registration fewer now).
+  // False, at once, for a page it does not hold (an empty slot ends the probe; the table
+  // is never full, and the probe is bounded by its size in any case).
   bool Remove(uint64_t Page) {
+    if (!Slots) {
+      return false;
+    }
     const uint64_t Key = Page + 1;
     uint64_t i = Home(Key);
-    while (Slots[i].Key != Key) {
-      i = (i + 1) & Mask;
+    for (uint64_t Probes = 0; Slots[i].Key != Key; i = (i + 1) & Mask) {
+      if (Slots[i].Key == 0 || ++Probes > Mask) {
+        return false;
+      }
     }
     if (--Slots[i].Count) {
       return true;
