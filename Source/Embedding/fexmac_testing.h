@@ -152,6 +152,10 @@ FEXMAC_EXPORT void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_conte
  * handler: async-signal-safe calls only). NULL removes it. */
 FEXMAC_EXPORT void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address));
 
+/* Whether code translated from address now would check its guest bytes before every
+ * instruction (QueryGuestExecutableRange's answer): 1 yes, 0 no. */
+FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t address);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1736,6 +1736,39 @@ static void TestCheckedFetchLimit(void) {
   CheckedFetch(1);
 }
 
+
+/* Round 5, second review, E1: memory the embedder unregistered (fexmac_memory_unmap),
+ * unmapped and reused for another mapping is not the library's any more: no announcement,
+ * write window or limit may change that mapping's protection, and a limit on it is
+ * refused. (Before the fix an announcement re-applied the old limit and made the foreign
+ * mapping inaccessible, and a new limit there was accepted.) */
+static void TestLimitAfterUnmap(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  G.Code[0] = 0xF4;
+  RegisterGuest(&G);
+  uint8_t* Page = MapGuestMemory(P16K);
+  CheckResult(fexmac_memory_map(G.Context, A(Page), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "map the page");
+  CheckResult(fexmac_memory_limit(G.Context, A(Page), P16K, FEXMAC_PROT_READ), FEXMAC_OK, "limit it read-only");
+  CheckResult(fexmac_memory_unmap(G.Context, A(Page), P16K), FEXMAC_OK, "unregister it");
+  munmap(Page, P16K);
+  uint8_t* Foreign = mmap(Page, P16K, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  Check(Foreign == Page, "another mapping at the address");
+  CheckResult(fexmac_memory_changed(G.Context, A(Page), P16K), FEXMAC_OK, "an announcement covering it");
+  CheckResult(fexmac_memory_changed_wait(G.Context), FEXMAC_OK, "processed");
+  Check(HostProt(Page) == 3, "the foreign mapping keeps its protection after the announcement (%s)", ProtName(HostProt(Page)));
+  fexmac_memory_write_begin_ex(G.Context, A(Page), P16K, FEXMAC_WRITE_FORCE, NULL);
+  fexmac_memory_write_end(G.Context, A(Page), P16K);
+  Check(HostProt(Page) == 3, "and after a write window over it (%s)", ProtName(HostProt(Page)));
+  CheckResult(fexmac_memory_limit(G.Context, A(Page), P16K, FEXMAC_PROT_NONE), FEXMAC_ERROR_INVALID_ARGUMENT, "a limit on it");
+  Check(HostProt(Page) == 3, "and after the refused limit (%s)", ProtName(HostProt(Page)));
+  Foreign[0] = 1; /* its owner's access: the process lives */
+  /* Mapped as guest memory again: a fresh life, no old limit. */
+  CheckResult(fexmac_memory_map(G.Context, A(Page), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "registered again");
+  Check(HostProt(Page) == 3, "registered again without the old limit (%s)", ProtName(HostProt(Page)));
+  Teardown(&G);
+}
+
 /* One thread alone: write protection as before (every write a code write), right results. */
 static void TestSMCSingleThread(void) {
   fexmac_install_fault_handlers();
@@ -1875,6 +1908,7 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-smc-shared-page-cache", TestSMCSharedPageCache, 0, NULL, NULL, 0},
   {"mc-smc-cross-thread", TestSMCCrossThread, 0, NULL, NULL, 0},
   {"mc-smc-second-thread-later", TestSMCSecondThreadLater, 0, NULL, NULL, 0},
+  {"mc-limit-after-unmap", TestLimitAfterUnmap, 0, NULL, NULL, 0},
   {"mc-smc-checked-fetch-protnone", TestCheckedFetchProtNone, 0, NULL, NULL, 0},
   {"mc-smc-checked-fetch-limit", TestCheckedFetchLimit, 0, NULL, NULL, 0},
   {"mc-smc-single-thread", TestSMCSingleThread, 0, NULL, NULL, 0},

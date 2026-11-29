@@ -1433,6 +1433,11 @@ extern "C" void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page, v
   fexmac::TestApplyHook.store(hook);
 }
 
+extern "C" int fexmac_testing_code_checked(fexmac_context* context, uint64_t address) {
+  const auto Info = context->Syscalls->QueryGuestExecutableRange(nullptr, address);
+  return Info.Size != 0 && Info.CheckCode ? 1 : 0;
+}
+
 extern "C" void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context* context)) {
   fexmac::TestPostChangeHook.store(hook);
 }

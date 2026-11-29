@@ -563,6 +563,70 @@ static void TestForkDuringApply(void) {
 }
 
 
+
+/* Round 5, second review of 1b, E3: with two guest threads, guest-writable code that is
+ * never written as code is translated WITHOUT byte checks (full speed: write protection
+ * detects a write); only a page written as code moves to byte checks, and only that page.
+ * The first version byte-checked all guest-writable code once a second thread existed
+ * (1.46 times the headline). */
+static void TestSMCOnlyWrittenPages(void) {
+  uint8_t* Code = MapGuestMemory(3 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  /* Page 0: a loop that never writes code (inc qword [rsi]; dec ecx; jnz; then a store to
+   * page 1's slot; call it; hlt). Page 1: the slot. Page 2: other code, never written. */
+  uint8_t* Slot = Code + P16K;
+  Slot[0] = 0xB8;
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  Code[2 * P16K] = 0xC3;
+  uint8_t* P = Code;
+  const uint64_t S = (uint64_t)(uintptr_t)Slot, D = (uint64_t)(uintptr_t)Data, O = (uint64_t)(uintptr_t)(Code + 2 * P16K);
+  *P++ = 0x48, *P++ = 0xBE, memcpy(P, &D, 8), P += 8;             /* mov rsi, data */
+  *P++ = 0x48, *P++ = 0xBA, memcpy(P, &O, 8), P += 8;             /* mov rdx, other */
+  *P++ = 0xFF, *P++ = 0xD2;                                       /* call rdx */
+  *P++ = 0xB9, *P++ = 0x40, *P++ = 0x42, *P++ = 0x0F, *P++ = 0x00; /* mov ecx, 1000000 */
+  uint8_t* Loop = P;
+  *P++ = 0x48, *P++ = 0xFF, *P++ = 0x06;                          /* inc qword [rsi] */
+  *P++ = 0xFF, *P++ = 0xC9;                                       /* dec ecx */
+  *P++ = 0x75, *P = (uint8_t)(int8_t)(Loop - (P + 1)), ++P;        /* jnz loop */
+  *P++ = 0xF4;                                                    /* hlt */
+  uint8_t* Writer = P;
+  *P++ = 0x48, *P++ = 0xBF, memcpy(P, &S, 8), P += 8;             /* mov rdi, slot */
+  *P++ = 0xFF, *P++ = 0xD7;                                       /* call rdi */
+  *P++ = 0xC6, *P++ = 0x47, *P++ = 0x01, *P++ = 0x07;             /* mov byte [rdi+1], 7 */
+  *P++ = 0xFF, *P++ = 0xD7;                                       /* call rdi */
+  *P++ = 0xF4;                                                    /* hlt */
+  fexmac_install_fault_handlers();
+  HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Code, 3 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Data, P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Stack, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread* T = CreateThreadAt(HookContext, (uint64_t)(uintptr_t)Code, (uint64_t)(uintptr_t)Stack + 0x8000);
+  fexmac_thread* Idle = NULL;
+  fexmac_thread_create(HookContext, &Idle);
+  const fexmac_stop First = Run(T);
+  const int Page0 = fexmac_testing_code_checked(HookContext, (uint64_t)(uintptr_t)Code);
+  const int Page1Before = fexmac_testing_code_checked(HookContext, S);
+  printf("  two threads, nothing written as code: run stop %d; page 0 checked %d, slot page checked %d\n", First.reason, Page0, Page1Before);
+  Check(First.reason == FEXMAC_STOP_HALT && Page0 == 0 && Page1Before == 0, "guest-writable code never written as code is not byte-checked");
+  fexmac_x86_state St = GetState(T);
+  St.rip = (uint64_t)(uintptr_t)Writer;
+  SetState(T, &St);
+  const fexmac_stop Second = Run(T);
+  const uint64_t Eax = GetState(T).gpr[RAX];
+  const int Page1 = fexmac_testing_code_checked(HookContext, S);
+  const int Page0After = fexmac_testing_code_checked(HookContext, (uint64_t)(uintptr_t)Code);
+  const int Page2 = fexmac_testing_code_checked(HookContext, O);
+  printf("  after a code write to the slot page: stop %d, eax %llu; slot page checked %d, page 0 %d, page 2 %d\n", Second.reason,
+         (unsigned long long)Eax, Page1, Page0After, Page2);
+  Check(Second.reason == FEXMAC_STOP_HALT && Eax == 7, "the write is seen (eax 7)");
+  Check(Page1 == 1 && Page0After == 0 && Page2 == 0, "only the page written as code moved to byte checks");
+  fexmac_thread_destroy(Idle);
+  fexmac_thread_destroy(T);
+  fexmac_context_destroy(HookContext);
+}
+
 static const struct Subtest Subtests[] = {
   {"mc-hook-request-during-code-write-finish", TestRequestDuringCodeWriteFinish, 0, NULL, NULL, 0},
   {"mc-hook-smc-conversion-while-writing", TestSMCConversionWhileWriting, 0, NULL, NULL, 0},
@@ -570,6 +634,7 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-range-before-count", TestRangeBeforeCount, 0, NULL, NULL, 0},
   {"mc-hook-late-limit-handed-on", TestLateLimitHandedOn, 0, NULL, NULL, 0},
   {"mc-hook-fork-during-apply", TestForkDuringApply, 0, NULL, NULL, 0},
+  {"mc-hook-smc-only-written-pages", TestSMCOnlyWrittenPages, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-range-limit-during-unprotect", TestRangeLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},

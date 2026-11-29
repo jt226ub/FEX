@@ -435,6 +435,10 @@ int main(int argc, char** argv) {
   // an embedder that maps all guest memory RWX does (round 5: self-modifying-code
   // detection treats guest-writable code differently).
   bool CodeRWX = false;
+  // --extra-thread: create a second guest thread handle that never runs (an embedder that
+  // makes its thread pool up front); the policies that depend on the number of guest
+  // threads then apply from the start.
+  bool ExtraThread = false;
   for (int i = 1; i < argc; ++i) {
     const std::string Arg = argv[i];
     if (Arg == "--option" && i + 1 < argc) {
@@ -443,6 +447,8 @@ int main(int argc, char** argv) {
       CacheDir = argv[++i];
     } else if (Arg == "--code-rwx") {
       CodeRWX = true;
+    } else if (Arg == "--extra-thread") {
+      ExtraThread = true;
     } else if (Arg == "--quick") {
       Flags |= FlagQuick;
     } else if (Arg == "--literal") {
@@ -551,6 +557,10 @@ int main(int argc, char** argv) {
   if (fexmac_thread_create(Context, &MainThread) != FEXMAC_OK) {
     Die("cannot create the main guest thread");
   }
+  fexmac_thread* IdleThread = nullptr;
+  if (ExtraThread && fexmac_thread_create(Context, &IdleThread) != FEXMAC_OK) {
+    Die("cannot create the extra guest thread");
+  }
   fexmac_x86_state State;
   fexmac_x86_state_init(&State);
   fexmac_thread_get_state(MainThread, &State);
@@ -612,6 +622,9 @@ int main(int argc, char** argv) {
     _exit(ExitContractBroken);
   }
   fexmac_thread_destroy(MainThread);
+  if (IdleThread) {
+    fexmac_thread_destroy(IdleThread);
+  }
   fexmac_context_destroy(Context);
   {
     std::string List;
