@@ -485,6 +485,7 @@ static void TestLoops(void) {
 }
 
 
+
 /* A branch to a nearby point inside a multiblock unit leaves the unit (the frontend does
  * not decode the point's bytes, int3 here). */
 static void TestMultiblockBranch(void) {
@@ -999,6 +1000,82 @@ static void FillSumCall(fexmac_guest_call* C, uint64_t F, const uint64_t* StackA
 }
 static const uint64_t SumStack[2] = {7, 8};
 static const uint64_t SumExpected = 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64;
+
+/* Round 4 integration: host-call points reached with rsp misaligned (legal x86) while
+ * the stack accesses are ordered (TSOENABLED, the default, and the best full set): the
+ * guest's `call` pushes its return address with a release store that crosses 16 bytes
+ * (rsp = 4 mod 16) and so takes the alignment fault and is back-patched; the host reads
+ * that return address and returns there. Reached by `call X`, by a tail `jmp X` from a
+ * called function, and by `push X; ret` (the pushed address of the continuation below it
+ * is the return address). Also with rsp = 12 mod 16 (misaligned, not across 16) and 3
+ * mod 16, and with TSODEFERRED. A guest function run by fexmac_thread_call on a
+ * misaligned given stack must still start with rsp + 8 16-aligned. */
+static void MisalignedStackCase(const fexmac_option* Options, int Count, const char* What, int Skew) {
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContextWithOptions(Options, Count, NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t X = (uint64_t)(uintptr_t)M.Code + 0x300;
+  const uint64_t T = (uint64_t)(uintptr_t)M.Code + 0x200;
+  MovImm(&A, RBX, 0);
+  MovImm(&A, RDI, 1);
+  MovImm(&A, RSI, 2);
+  CallTo(&A, X); /* by call: rax 3 */
+  AddReg(&A, RBX, RAX);
+  MovImm(&A, RDI, 10);
+  MovImm(&A, RSI, 20);
+  CallTo(&A, T); /* T: jmp X, a tail call: rax 30 */
+  AddReg(&A, RBX, RAX);
+  MovImm(&A, RDI, 100);
+  MovImm(&A, RSI, 200);
+  Bytes(&A, "48 8d 05 0d 00 00 00"); /* lea rax, [rip + 13]: the add below */
+  Push(&A, RAX);                    /* 1 byte */
+  MovImm(&A, RCX, X);               /* 10 bytes */
+  Push(&A, RCX);                    /* 1 byte */
+  Ret(&A);                          /* 1 byte: to X, which returns to the add */
+  AddReg(&A, RBX, RAX);             /* rax 300 */
+  Hlt(&A);
+  A.At = 0x200;
+  JmpTo(&A, X);
+  A.At = 0x400;
+  const uint64_t F = WriteSum8(&A); /* written before anything is translated */
+  CheckResult(fexmac_host_call_add(Context, X, AddHost, NULL), FEXMAC_OK, "a host-call point");
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  for (int Pass = 0; Pass < 2; ++Pass) { /* the second pass runs back-patched code */
+    const uint64_t Rsp = M.StackTop - 0x1000 + (uint64_t)Skew;
+    const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, Rsp);
+    const fexmac_x86_state S = GetState(Thread);
+    Check(Stop.reason == FEXMAC_STOP_HALT && S.gpr[RBX] == 333 && S.gpr[RSP] == Rsp,
+          "%s, rsp %% 16 = %d, pass %d: call, tail jmp and ret reached the host function (%s, rbx %" PRIu64 ", rsp back %d)", What, Skew, Pass,
+          StopName(Stop.reason), S.gpr[RBX], S.gpr[RSP] == Rsp);
+  }
+  /* fexmac_thread_call on a misaligned given stack. */
+  fexmac_guest_call C;
+  FillSumCall(&C, F, SumStack);
+  C.stack = M.StackTop - 0x2000 + (uint64_t)Skew;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  CheckResult(fexmac_thread_call(Thread, &C, &Stop), FEXMAC_OK, "call on a misaligned stack");
+  Check(Stop.reason == FEXMAC_STOP_RETURNED && C.rax == SumExpected && C.xmm_result[1][0] == 8,
+        "%s, stack %% 16 = %d: the guest function returned its sum and started with rsp + 8 16-aligned (%" PRIu64 ")", What, Skew, C.xmm_result[1][0]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+static void TestMisalignedStack(void) {
+  fexmac_install_fault_handlers();
+  const int Skews[] = {4, 12, 3};
+  for (int i = 0; i < 3; ++i) {
+    MisalignedStackCase(NULL, 0, "defaults (scalar ordering)", Skews[i]);
+    const fexmac_option Best[] = {{"TSOENABLED", "1"},      {"VECTORTSOENABLED", "1"}, {"MEMCPYSETTSOENABLED", "1"}, {"VECTORTSOSPLIT", "3"},
+                                  {"TSOBARRIERMERGE", "1"}, {"MEMCPYSETTSOWIDE", "1"}, {"VECTORTSOPREFETCH", "1"}};
+    MisalignedStackCase(Best, 7, "best full ordering", Skews[i]);
+    const fexmac_option Deferred[] = {{"TSOENABLED", "1"}, {"TSODEFERRED", "1"}};
+    MisalignedStackCase(Deferred, 2, "TSODEFERRED", Skews[i]);
+  }
+}
 
 static void TestCallTop(void) {
   fexmac_install_fault_handlers();
@@ -2634,6 +2711,7 @@ static const struct Subtest Subtests[] = {
   {"unwind-guest-adopt", TestUnwindGuestAdopt, 0, NULL, NULL, 0},
   {"unwind-fiber", TestUnwindFiber, 0, NULL, NULL, 0},
   {"unwind-host", TestUnwindHost, 0, NULL, NULL, 0},
+  {"hc-misaligned-stack", TestMisalignedStack, 0, NULL, NULL, 0},
 #ifdef HOSTCALL_HOOKS
   {"nest-callret", TestCallRetAfterNesting, 0, NULL, NULL, 0},
   {"nest-code-buffer-switch", TestNestCodeBufferSwitch, 0, NULL, NULL, 0},

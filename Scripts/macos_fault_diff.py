@@ -253,6 +253,24 @@ CASES += [
     ("stk-movntdqa-none", "FAULT: movntdqa xmm0, [r15]\nhlt", 0),
 ]
 
+# Round 4 integration: real faults at and near address 0 in the ordered stack forms
+# (ldapur/stlur, also back-patched when misaligned) and in a failing compare-exchange
+# (casal/caspal and the dmb after it), which the sent-signal check (Faults.cpp,
+# IsLoadStoreAt) must take for guest faults, not for signals sent from another thread.
+CASES += [
+    ("zero-push-rsp8", "mov rsp, 8\nFAULT: push rax\nhlt", 0, False),
+    ("zero-push-mis16", "mov rsp, 0x14\nFAULT: push rax\nhlt", 0, False),
+    ("zero-call-rsp8", "mov rsp, 8\nFAULT: call 1f\n1: hlt", 0, False),
+    ("zero-pop-rsp0", "mov rsp, 0\nFAULT: pop rax\nhlt", 0, False),
+    ("zero-pop-mis16", "mov rsp, 0xc\nFAULT: pop rax\nhlt", 0, False),
+    ("zero-ret-rsp0", "mov rsp, 0\nFAULT: ret\nhlt", 0, False),
+    ("zero-leave-rbp0", "mov rbp, 0\nFAULT: leave\nhlt", 0, False),
+    ("zero-load-rsp0", "mov rsp, 0\nFAULT: mov rax, [rsp]\nhlt", 0, False),
+    ("zero-cmpxchg-fail", "xor ecx, ecx\nmov rax, -1\nFAULT: lock cmpxchg [rcx], rdx\nhlt", 0, False),
+    ("zero-cmpxchg16b", "xor esi, esi\nFAULT: lock cmpxchg16b [rsi]\nhlt", 0, False),
+    ("zero-cmpxchg8b-0x10", "mov esi, 0x10\nFAULT: lock cmpxchg8b [rsi]\nhlt", 0, False),
+]
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the

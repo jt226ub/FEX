@@ -146,6 +146,54 @@ static void TestWithinNone(void) {
   RunWithin("none", 0);
 }
 
+/* Round 4 integration: the same with the stack instructions, which are release stores
+ * and acquire loads with ordering on (the default). P0's code is mov eax, imm32; push rax;
+ * pop rax; hlt (8 bytes); the writer replaces all 8 bytes with one `push` whose rsp points
+ * just past them (lea rsp, [rdi + 8]; push rsi; hlt), a guest store to read-only P0 that
+ * the mixed host page lets through. The next run must execute the new bytes. */
+static uint32_t RunCodeWithStack(fexmac_context* Context, uint8_t* P) {
+  fexmac_thread* T = CreateThreadAt(Context, (uint64_t)P, 0);
+  fexmac_x86_state S = GetState(T);
+  S.gpr[RSP] = (uint64_t)P + 0x3800; /* in P3, data */
+  SetState(T, &S);
+  const fexmac_stop Stop = Run(T);
+  S = GetState(T);
+  fexmac_thread_destroy(T);
+  return Stop.reason == FEXMAC_STOP_HALT ? (uint32_t)S.gpr[RAX] : 0xFFFFFFFFu;
+}
+
+static void RunWithinStack(const char* SMC) {
+  fexmac_install_fault_handlers();
+  uint8_t* P = MapRegion();
+  const uint8_t Old[8] = {0xB8, 1, 0, 0, 0, 0x50, 0x58, 0xF4};
+  const uint8_t New[8] = {0xB8, 3, 0, 0, 0, 0x50, 0x58, 0xF4};
+  memcpy(P, Old, 8);
+  const uint8_t Writer[] = {0x48, 0x8D, 0x67, 0x08, 0x56, 0xF4};
+  memcpy(P + WRITER, Writer, sizeof Writer);
+  fexmac_context* Context = Create(SMC, NULL);
+  Register(Context, P, 0);
+  Check(RunCodeWithStack(Context, P) == 1, "SMCCHECKS %s: P0 (push, pop) runs (eax 1)", SMC);
+  uint64_t Value;
+  memcpy(&Value, New, 8);
+  fexmac_thread* T = CreateThreadAt(Context, (uint64_t)P + WRITER, 0);
+  fexmac_x86_state S = GetState(T);
+  S.gpr[RDI] = (uint64_t)P;
+  S.gpr[RSI] = Value;
+  SetState(T, &S);
+  const fexmac_stop Stop = Run(T);
+  fexmac_thread_destroy(T);
+  printf("  SMCCHECKS %s: push into read-only P0 on the mixed host page: stop reason %d\n", SMC, Stop.reason);
+  const uint32_t After = RunCodeWithStack(Context, P);
+  Check(Stop.reason != FEXMAC_STOP_HALT || After == 3, "SMCCHECKS %s: no stale translation after the push (eax %u)", SMC, After);
+  fexmac_context_destroy(Context);
+}
+static void TestStackMtrack(void) {
+  RunWithinStack("mtrack");
+}
+static void TestStackFull(void) {
+  RunWithinStack("full");
+}
+
 static fexmac_translation_counters Counters(fexmac_context* Context) {
   fexmac_translation_counters C;
   fexmac_translation_counters_init(&C);
@@ -286,6 +334,8 @@ const struct Subtest MixedPageSubtests[] = {
   {"mixed-page-smc-mtrack", TestWithinMtrack, 0, NULL, NULL, 0},
   {"mixed-page-smc-full", TestWithinFull, 0, NULL, NULL, 0},
   {"mixed-page-smc-none", TestWithinNone, 0, NULL, NULL, 0},
+  {"mixed-page-stack-mtrack", TestStackMtrack, 0, NULL, NULL, 0},
+  {"mixed-page-stack-full", TestStackFull, 0, NULL, NULL, 0},
   {"mixed-page-cache", TestAcrossRuns, 0, NULL, NULL, 0},
   {"mixed-page-cost", TestCost, 0, NULL, NULL, 0},
 };
