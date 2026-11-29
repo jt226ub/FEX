@@ -50,7 +50,10 @@
  * structures, a field of fexmac_config (return_page_address; a 2.2 config is still
  * accepted), the result FEXMAC_ERROR_TOO_DEEP and stop reasons 6 to 9, which can only
  * happen once the embedder registers host-call points or makes guest calls (then also
- * from fexmac_thread_run).
+ * from fexmac_thread_run). 2.4 adds fexmac_memory_changed, fexmac_memory_changed_wait and
+ * fexmac_memory_limit ("Guest memory changed outside the library") and the flag
+ * FEXMAC_FAULT_HOST_REFUSED in fexmac_stop.reserved of a guest fault; no structure
+ * changed.
  */
 #ifndef FEXMAC_H
 #define FEXMAC_H
@@ -72,7 +75,7 @@ extern "C" {
 /* Version of this header. fexmac_version() returns the version the library was built
  * with; see "Versions" above. */
 #define FEXMAC_VERSION_MAJOR 2
-#define FEXMAC_VERSION_MINOR 3
+#define FEXMAC_VERSION_MINOR 4
 #define FEXMAC_VERSION ((FEXMAC_VERSION_MAJOR << 16) | FEXMAC_VERSION_MINOR)
 
 typedef struct fexmac_context fexmac_context;
@@ -582,7 +585,8 @@ typedef struct fexmac_stop {
    * other stops. */
   uint32_t access;
   /* 0, except for FEXMAC_STOP_GUEST_UNWOUND (2.3): the reason of the stop that revealed
-   * the unwinding (0 when it was found at a host call, system call or return). */
+   * the unwinding (0 when it was found at a host call, system call or return); and for
+   * FEXMAC_STOP_GUEST_FAULT (2.4): FEXMAC_FAULT_HOST_REFUSED or 0. */
   uint32_t reserved;
 } fexmac_stop;
 
@@ -985,6 +989,8 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  * After registering, the embedder must change protections only with these functions,
  * not with mprotect (which would undo the write protection without discarding
  * translations). It maps and unmaps memory itself (mmap/munmap) and reports it here.
+ * Changes it makes on its own account (not the guest's) are announced with
+ * fexmac_memory_changed and fexmac_memory_limit (2.4, below).
  *
  * Writes by the embedder. A write by host code (the embedder, or a kernel call it makes
  * for the guest, such as read() into guest memory) to a write-protected page would fault
@@ -1047,6 +1053,112 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_write_begin_ex(fexmac_context* context
 FEXMAC_EXPORT uint64_t fexmac_memory_unenforced_count(fexmac_context* context);
 /* Number of guest writes to write-protected code the library has handled. */
 FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
+
+/* ---------------------------------------------------------------------------------
+ * Guest memory changed outside the library (2.4)
+ *
+ * An embedder that changes guest memory itself (its own mmap, munmap or mprotect, a
+ * write-watch, memory shared with the GPU or another process, a library it does not
+ * control) tells the library with two calls. Both are ASYNC-SIGNAL-SAFE and may be made
+ * from any thread at any time, also from a signal handler that interrupted guest code,
+ * the library's own code or the other call: they take no lock, allocate nothing (except
+ * an anonymous mmap for the library's table of a 1GB region the first time a limit is
+ * set in it) and never log. Each needs the context to exist: called during or after
+ * fexmac_context_destroy they return FEXMAC_ERROR_INVALID_HANDLE (the destroy waits for
+ * calls in progress).
+ *
+ * fexmac_memory_changed: "the contents, the mapping or the host protection of
+ * [address, address + size) changed and the library was not told". Translated code from
+ * those bytes must not run again. The call records the range and asks every guest
+ * thread to resynchronise; it returns at once. THE GUARANTEE: after it returns, each
+ * guest thread runs at most the rest of the translated block it is in (the instructions
+ * up to its next block entry or loop back-edge) before its next SAFE POINT; at the safe
+ * point it discards (or finds discarded) every translation of every range announced
+ * before, empties its call/return stack, and looks its code up anew. Safe points are the
+ * check at the entry of every translated block (also the blocks reached by a linked
+ * branch or a predicted return, which do not pass through the dispatcher) and at every
+ * loop back-edge, and the start of fexmac_thread_run and fexmac_thread_call. A thread in
+ * its system call callback, in a host function or stopped runs no translated code: it
+ * passes a safe point before its next guest instruction. The library also forgets its
+ * own write protection of translated code on host pages of the range whose protection
+ * or mapping is no longer the one it set, so self-modifying-code detection works there
+ * again; it does not change the host protection of the range itself (the embedder's
+ * change stands). The range need not be aligned; it is widened to whole 16K host pages.
+ * Results: FEXMAC_OK, FEXMAC_ERROR_INVALID_ARGUMENT (size 0 or the range not below
+ * 2^47), FEXMAC_ERROR_INVALID_HANDLE.
+ *
+ * fexmac_memory_changed_wait: for an embedder that needs "no guest thread is executing
+ * stale translated code when I go on". NOT async-signal-safe (it takes the library's
+ * locks and sleeps); from ordinary context on any host thread, also a guest thread's
+ * system call callback or host function (that thread itself is not waited for: it is
+ * not executing translated code). It processes every change announced before it, then
+ * waits until every guest thread that is executing translated code has passed a safe
+ * point. FEXMAC_ERROR_BUSY from the log callback.
+ *
+ * fexmac_memory_limit: "I protect [address, address + size) on my own account": the
+ * embedder's LIMIT on the host protection of those 16K host pages (address and size
+ * multiples of 16K). max_prot is FEXMAC_PROT_READ | FEXMAC_PROT_WRITE (no limit: lifts
+ * it), FEXMAC_PROT_READ (read only: a write-watch) or FEXMAC_PROT_NONE (no access);
+ * FEXMAC_PROT_EXEC is ignored (guest execute permission is the library's, per 4K page).
+ * The library does the mprotect itself (the embedder must NOT call mprotect on those
+ * pages): it sets every host page to what it needs for its own reasons (the guest's
+ * registered protection, its write protection of translated code, write windows)
+ * intersected with the limit, and from then on it never sets a protection wider than the
+ * limit for any reason, until the limit is lifted. On return the host protection of
+ * every page of the range is within the limit. The library's own protection changes and
+ * concurrent limit calls, including one from a signal handler that interrupted the
+ * library while it was changing the same page, never overwrite one another: the last
+ * protection applied to a page is always computed from all of them (see "Protection
+ * ownership" in docs/macOS-embedding-interface.md). A no-access limit also discards
+ * translated code from the range as fexmac_memory_changed does. Results: FEXMAC_OK,
+ * FEXMAC_ERROR_INVALID_ARGUMENT, FEXMAC_ERROR_INVALID_HANDLE, FEXMAC_ERROR_OUT_OF_MEMORY
+ * (no table; nothing changed), FEXMAC_ERROR_UNSUPPORTED (the limit is recorded but the
+ * host refused an mprotect: memory not mapped, for example).
+ *
+ * Guest accesses the limit refuses. A guest load or store in translated code that the
+ * guest's own registered protection allows but the limit refuses is NOT claimed by the
+ * library, even on a page that also holds translated code: with
+ * fexmac_install_fault_handlers it is passed to the handler that was installed before
+ * the library's; with way 2, fexmac_handle_fault returns 0. Before that, the library
+ * sets the signal's si_addr to the first byte of the access that lies in a host page
+ * whose limit refuses it (the host may report an address below that page for an access
+ * that crosses into it: an unaligned store, a rep movs/stos chunk, a 16- or 32-byte
+ * vector store). The signal context is untouched: the guest state is the one in the
+ * middle of the faulting instruction's translation, which nothing may change. The
+ * embedder's handler records what it needs (for a write-watch: the page is dirty),
+ * lifts or widens the limit with fexmac_memory_limit and returns: the host instruction
+ * runs again and the guest instruction completes as if nothing had happened (one fault
+ * per page and arming, whatever the instruction: a misaligned atomic, a rep string, a
+ * push, a vector store). If it returns without lifting the limit, the instruction faults
+ * again (as with any handler that returns without fixing the cause). It may instead
+ * leave with siglongjmp, as from any fault. A guest access the
+ * guest's own protection does not allow is the guest's fault first (FEXMAC_STOP_GUEST_
+ * FAULT, as x86 orders it), whatever the limit. An instruction fetch from a host page
+ * whose limit forbids reading cannot fault in the host (the translator reads code, it
+ * does not execute it): the thread stops with FEXMAC_STOP_GUEST_FAULT, access
+ * FEXMAC_ACCESS_EXECUTE, signal SIGBUS, si_code BUS_ADRERR and FEXMAC_FAULT_HOST_REFUSED
+ * in `reserved`, before any byte of it runs.
+ *
+ * Without an announcement (the embedder forgot): the library cannot see the change.
+ * Translated code from changed bytes keeps running (stale), and its write protection of
+ * translated code may be undone by a raw mprotect, so later guest writes there are not
+ * detected either. A guest access that the guest's registration allows but the host
+ * refuses is reported as FEXMAC_STOP_GUEST_FAULT with SIGBUS, BUS_ADRERR and
+ * FEXMAC_PF_PRESENT (what Linux reports for a mapped page it cannot back) and
+ * FEXMAC_FAULT_HOST_REFUSED in `reserved`, every time it happens; an instruction fetch
+ * from guest code the host made unreadable is that too, with FEXMAC_ACCESS_EXECUTE, and
+ * so is a `hlt` (or any other stop that needs its instruction's bytes) on such code.
+ * The process does not end, with one exception that cannot be closed from user space: a
+ * page made inaccessible WHILE another thread is translating code from it (the
+ * translator reads guest code with ordinary loads).
+ * --------------------------------------------------------------------------------- */
+FEXMAC_EXPORT fexmac_result fexmac_memory_changed(fexmac_context* context, uint64_t address, uint64_t size);
+FEXMAC_EXPORT fexmac_result fexmac_memory_changed_wait(fexmac_context* context);
+FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_t address, uint64_t size, uint32_t max_prot);
+/* In fexmac_stop.reserved for FEXMAC_STOP_GUEST_FAULT (2.4): the guest's registered
+ * protection allows the access and the host refused it (an embedder limit on an
+ * instruction fetch, or a protection the library was not told about). */
+#define FEXMAC_FAULT_HOST_REFUSED 1u
 
 /* ---------------------------------------------------------------------------------
  * Host fault handling
