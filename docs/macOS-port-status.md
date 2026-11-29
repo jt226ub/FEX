@@ -1572,7 +1572,7 @@ Of the platform (macOS on Apple silicon):
   refused unless the embedder passes `FEXMAC_PROT_ALLOW_UNENFORCED`, and are then not
   enforced ("Fault handling for an embedder", last row; `fexmac.h`). Code on such a page
   that the guest may not write is translated with a byte check before every instruction
-  (round 4), so it never runs stale, at about 1.6 to 1.7 times the cost there.
+  (round 4), so it never runs stale, at about 1.7 to 2.1 times the cost there.
 - **No hardware x86 memory ordering for ordinary processes.** The ordering is emulated in
   software, which is most of the gap to Rosetta 2 ("Guest program and benchmark").
 - **`mprotect` inside a `MAP_JIT` mapping is refused**, so self-modifying code inside

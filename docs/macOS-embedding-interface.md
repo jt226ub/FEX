@@ -1074,8 +1074,11 @@ stack reached through other registers), whose accesses would then need no orderi
   old translation, compiled in the run or loaded from the code cache. Now blocks from such
   pages check their guest bytes before every instruction (the core's
   `ForceFullSMCDetection`, what `SMCCHECKS full` does everywhere), and that is part of
-  the code cache key, so the new bytes always run; code there costs about 1.6 to 1.7
-  times as much (a short ALU loop, load about 7), code on every other page nothing.
+  the code cache key, so the new bytes always run (a cache filled while the page was not
+  mixed is not used for it: `mixed-page-cache-then-mixed`); code there costs 1.7 to 2.0
+  times as much on Performance cores and 1.9 to 2.1 times on Efficiency cores (a short
+  ALU loop, `FEXMAC_QOS=user-interactive|background fexmac_library_test
+  mixed-page-cost`, load about 11), code on every other page nothing.
   Across runs the cache never stood in for other bytes (entries are matched against the
   guest bytes at lookup). With `SMCCHECKS none` nothing is detected anywhere, on these
   pages either. Tests: `fexmac_library_test mixed-page-*`.

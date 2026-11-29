@@ -652,7 +652,7 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_request_stop(fexmac_thread* thread);
  *   Self-modifying code there: a guest page that is not writable for the guest but
  *   shares a host page with a writable one cannot be write-protected, so with SMCCHECKS
  *   mtrack (the default) blocks translated from it check their guest bytes before every
- *   instruction (as SMCCHECKS full does everywhere; such code runs about 1.6 to 1.7 times
+ *   instruction (as SMCCHECKS full does everywhere; such code runs about 1.7 to 2.1 times
  *   slower), and a store the guest makes to it, which x86 would have refused, is seen at
  *   the next instruction. Still enforced everywhere:
  *   mapped/unmapped and protection reporting (fexmac_memory_query and the fault
