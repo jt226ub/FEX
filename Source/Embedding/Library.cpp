@@ -1264,6 +1264,10 @@ fexmac_result fexmac_after_fork(fexmac_context* context, int child) {
   if (child) {
     // See ProtectJITInForkChild (also run by the atfork handler; harmless twice).
     ProtectJITInForkChild();
+    // An asynchronous-signal-safe call (fexmac_memory_limit, _changed) from a signal
+    // handler on another thread may have been inside a page's protection change at the
+    // fork.
+    context->Memory.ResetInForkChild();
   }
   context->CTX->UnlockAfterFork(nullptr, child != 0);
   context->Memory.Mutex.unlock();

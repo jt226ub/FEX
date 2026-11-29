@@ -121,6 +121,27 @@ bool GuestMemory::CodeProtected(uint64_t Address) const {
   return HostBits(Address) & HostCodeProtected;
 }
 
+void GuestMemory::ResetInForkChild() {
+  // The child has one thread, the one that forked: a page lock word, or a count of
+  // changes or emulations in progress, inherited from a thread the child does not have
+  // would make every later protection change on that page wait for ever (review of 1b,
+  // D7). Nothing in the child holds them.
+  Appliers.store(0, std::memory_order_seq_cst);
+  Emulations.store(0, std::memory_order_seq_cst);
+  ProtectionChanges.store(0, std::memory_order_seq_cst);
+  if (!Chunks) {
+    return;
+  }
+  for (size_t i = 0; i < ChunkCount; ++i) {
+    if (auto* Chunk = Chunks[i].load(std::memory_order_relaxed)) {
+      auto* Locks = reinterpret_cast<uint32_t*>(Chunk + PageLockOffset);
+      for (size_t Page = 0; Page < (1ULL << ChunkShift) / HostPage; ++Page) {
+        __atomic_store_n(&Locks[Page], 0, __ATOMIC_RELEASE);
+      }
+    }
+  }
+}
+
 uint32_t* GuestMemory::PageLock(uint64_t HostPageAddress) {
   uint8_t* Chunk = this->Chunk(HostPageAddress, true);
   if (!Chunk) {
@@ -216,11 +237,16 @@ int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
 }
 
 int GuestMemory::ApplyRange(uint64_t Start, uint64_t End) {
-  // As Apply, for many host pages at once (a large limit): every page's lock is taken in
-  // address order (single-page appliers never wait while holding one, and every
-  // multi-page applier takes them in the same order, so nobody waits for ever), each
-  // page's protection computed under its lock, and runs of equal protection applied with
-  // one mprotect each. The caller has blocked the asynchronous signals.
+  // As Apply, for many host pages at once (a large limit), in batches of at most
+  // ApplyBatch pages: every page's lock of a batch is taken in address order (single-page
+  // appliers never wait while holding one, and every multi-page applier takes them in the
+  // same order, so nobody waits for ever), each page's protection computed under its
+  // lock, runs of equal protection applied with one mprotect each, and the batch's locks
+  // released: a lock is never held across more than one batch's mprotects (review of 1b,
+  // D7). A run whose mprotect fails (part of it is not mapped) is applied page by page, so
+  // that every page that is mapped gets its protection (D4); the result is -1 if any page
+  // could not be changed. The caller has blocked the asynchronous signals.
+  constexpr uint64_t ApplyBatch = 64;
   ProtectionChanges.fetch_add(1, std::memory_order_seq_cst);
   if (!InFaultHandling()) {
     while (Emulations.load(std::memory_order_seq_cst) != 0) {
@@ -232,30 +258,43 @@ int GuestMemory::ApplyRange(uint64_t Start, uint64_t End) {
 #else
   constexpr bool UseLock = true;
 #endif
-  for (uint64_t Page = Start; Page < End && UseLock; Page += HostPage) {
-    uint32_t* Lock = PageLock(Page);
-    uint32_t Free = 0;
-    while (Lock && !__atomic_compare_exchange_n(Lock, &Free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      Free = 0;
-      sched_yield();
-    }
-  }
   int Result = 0;
-  uint64_t RunStart = Start;
-  int RunProt = -1;
-  for (uint64_t Page = Start; Page <= End; Page += HostPage) {
-    const int Prot = Page < End ? HostProtection(Page) : -2;
-    if (Prot != RunProt) {
-      if (RunProt >= 0 && ::mprotect(reinterpret_cast<void*>(RunStart), Page - RunStart, RunProt) != 0) {
+  const auto Protect = [&](uint64_t From, uint64_t To, int Prot) {
+    if (::mprotect(reinterpret_cast<void*>(From), To - From, Prot) == 0) {
+      return;
+    }
+    for (uint64_t Page = From; Page < To; Page += HostPage) {
+      if (::mprotect(reinterpret_cast<void*>(Page), HostPage, Prot) != 0) {
         Result = -1;
       }
-      RunStart = Page;
-      RunProt = Prot;
     }
-  }
-  for (uint64_t Page = Start; Page < End && UseLock; Page += HostPage) {
-    if (uint32_t* Lock = PageLock(Page)) {
-      __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
+  };
+  for (uint64_t BatchStart = Start; BatchStart < End; BatchStart += ApplyBatch * HostPage) {
+    const uint64_t BatchEnd = std::min(End, BatchStart + ApplyBatch * HostPage);
+    for (uint64_t Page = BatchStart; Page < BatchEnd && UseLock; Page += HostPage) {
+      uint32_t* Lock = PageLock(Page);
+      uint32_t Free = 0;
+      while (Lock && !__atomic_compare_exchange_n(Lock, &Free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        Free = 0;
+        sched_yield();
+      }
+    }
+    uint64_t RunStart = BatchStart;
+    int RunProt = -1;
+    for (uint64_t Page = BatchStart; Page <= BatchEnd; Page += HostPage) {
+      const int Prot = Page < BatchEnd ? HostProtection(Page) : -2;
+      if (Prot != RunProt) {
+        if (RunProt >= 0) {
+          Protect(RunStart, Page, RunProt);
+        }
+        RunStart = Page;
+        RunProt = Prot;
+      }
+    }
+    for (uint64_t Page = BatchStart; Page < BatchEnd && UseLock; Page += HostPage) {
+      if (uint32_t* Lock = PageLock(Page)) {
+        __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
+      }
     }
   }
   ProtectionChanges.fetch_sub(1, std::memory_order_seq_cst);
@@ -827,6 +866,7 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
 
 #ifdef FEXMAC_TESTING
 std::atomic<void (*)()> TestSMCConvertHook {};
+std::atomic<void (*)(fexmac_context*)> TestPostChangeHook {};
 #endif
 
 void EnterMultiThreadedSMC(fexmac_context* Context) {
@@ -1064,6 +1104,12 @@ namespace {
     const uint64_t First = Start / GuestMemory::HostPage;
     const uint64_t Last = (End + GuestMemory::HostPage - 1) / GuestMemory::HostPage;
     const uint64_t Packed = PackRange(First, Last - First);
+#ifdef FEXMAC_TESTING
+    // Before the range is stored (and so before the count that publishes it is raised).
+    if (auto Hook = TestPostChangeHook.load()) {
+      Hook(Context);
+    }
+#endif
     bool Stored = false;
     for (auto& Slot : Context->PendingChanges) {
       uint64_t Expected = 0;
@@ -1146,6 +1192,15 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
       (MaxProt & ~uint32_t {FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC}) != 0) {
     return FEXMAC_ERROR_INVALID_ARGUMENT;
   }
+  auto& Memory = Context->Memory;
+  // Only registered guest memory: the library computes a page's protection from its
+  // registration, and for memory it knows nothing of, lifting a limit would give it read
+  // and write whatever it had before (review of 1b, D8: read-only memory became writable).
+  for (uint64_t Page = Address; Page < Address + Size; Page += GuestMemory::HostPage) {
+    if (!(Memory.HostBits(Page) & GuestMemory::HostRegistered)) {
+      return FEXMAC_ERROR_INVALID_ARGUMENT;
+    }
+  }
   uint8_t Set = 0;
   if (!(MaxProt & FEXMAC_PROT_READ)) {
     Set = GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite;
@@ -1153,7 +1208,6 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
     Set = GuestMemory::HostLimitNoWrite;
   }
   const uint8_t Clear = (GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite) & ~Set;
-  auto& Memory = Context->Memory;
   // Every table first, so that a failure changes nothing.
   for (uint64_t Page = Address; Page < Address + Size; Page = (Page | ((1ULL << GuestMemory::ChunkShift) - 1)) + 1) {
     if (!Memory.SetHostBits(Page, 0, 0)) {
@@ -1255,6 +1309,14 @@ void ProcessChanges(fexmac_context* Context) {
             }
           }
         }
+        // The embedder's limit is its stated intent for the address: memory it remapped
+        // there (and announced) gets it again (review of 1b, D5). Asynchronous signals are
+        // blocked here already.
+        if (Memory.HostBits(Page) & (GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite)) {
+          Memory.BeginChange();
+          Memory.Apply(Page, false);
+          Memory.EndChange();
+        }
         Page += GuestMemory::HostPage;
       }
     }
@@ -1294,6 +1356,10 @@ void SyncChanges(fexmac_thread* Thread) {
 extern "C" void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page, void* user_data), void* user_data) {
   fexmac::TestApplyHookData.store(user_data);
   fexmac::TestApplyHook.store(hook);
+}
+
+extern "C" void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context* context)) {
+  fexmac::TestPostChangeHook.store(hook);
 }
 
 extern "C" void fexmac_testing_set_smc_convert_hook(void (*hook)(void)) {

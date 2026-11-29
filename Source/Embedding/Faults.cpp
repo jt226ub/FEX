@@ -94,6 +94,7 @@ extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacCodeW
 #ifdef FEXMAC_TESTING
 namespace fexmac {
 std::atomic<void (*)(fexmac_thread*)> TestFinishCodeWriteHook {};
+std::atomic<void (*)(void*)> TestFaultHook {};
 }
 #endif
 
@@ -252,6 +253,15 @@ namespace {
       const uint32_t Opc = (Inst >> 22) & 3;
       const bool Vector = Inst & (1U << 26);
       return Opc == 0 || (Vector && Opc == 2);
+    }
+    // AdvSIMD load/store multiple and single structures: L (bit 22) clear is a store.
+    if ((Inst & 0xBFBF0000) == 0x0C000000 || (Inst & 0xBFA00000) == 0x0C800000 || (Inst & 0xBF9F0000) == 0x0D000000 ||
+        (Inst & 0xBF800000) == 0x0D800000) {
+      return !(Inst & (1U << 22));
+    }
+    // DC ZVA writes zeros.
+    if ((Inst & 0xFFFFFFE0) == 0xD50B7420) {
+      return true;
     }
     return false;
   }
@@ -486,6 +496,28 @@ namespace {
     const bool Write = IsWriteFault(Kind, PC);
     auto* Embedding = Current->Context;
     auto& Memory = Embedding->Memory;
+    // Asynchronous signals blocked from before the access check until the emulation is
+    // done (also when the host owns the signals and installed its handler with a narrower
+    // mask): a handler that interrupted the check could otherwise narrow this very page
+    // with fexmac_memory_limit, which cannot wait for this thread's emulation (it
+    // interrupted it), and the emulation would fault inside this handler (review of 1b,
+    // D9). Nor may such a handler leave with siglongjmp or suspend the thread while the
+    // emulation holds the core's locks and the thread's JIT write mode.
+    // pthread_sigmask is async-signal-safe.
+    struct SignalsBlocked {
+      sigset_t Old;
+      SignalsBlocked() {
+        sigset_t Block;
+        sigfillset(&Block);
+        for (int Synchronous : SynchronousSignals) {
+          sigdelset(&Block, Synchronous);
+        }
+        pthread_sigmask(SIG_BLOCK, &Block, &Old);
+      }
+      ~SignalsBlocked() {
+        pthread_sigmask(SIG_SETMASK, &Old, nullptr);
+      }
+    } Blocked;
     Memory.Emulations.fetch_add(1, std::memory_order_seq_cst);
     struct EmulationGuard {
       GuestMemory& Memory;
@@ -563,17 +595,6 @@ namespace {
         }
       }
     }
-    // Asynchronous signals stay blocked while the emulation holds the core's locks, also
-    // when the host owns the signals and installed its handler with a wider mask (an
-    // asynchronous handler that left with siglongjmp or suspended the thread would leave
-    // the lock and the thread's JIT write mode held). pthread_sigmask is
-    // async-signal-safe.
-    sigset_t Block, Old;
-    sigfillset(&Block);
-    for (int Synchronous : SynchronousSignals) {
-      sigdelset(&Block, Synchronous);
-    }
-    pthread_sigmask(SIG_BLOCK, &Block, &Old);
 #ifdef FEXMAC_TESTING
     if (void* Page = TestProtectBeforeEmulation.load()) {
       ::mprotect(Page, FEXCore::Utils::FEX_HOST_PAGE_SIZE, PROT_NONE);
@@ -586,7 +607,6 @@ namespace {
     const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(
       Thread, FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier, PC, &State.__x[0]);
     SetKey(EmulatingKey, 0);
-    pthread_sigmask(SIG_SETMASK, &Old, nullptr);
     if (!Result.has_value()) {
       return false;
     }
@@ -814,6 +834,7 @@ namespace {
     const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
     const uint8_t Page = Memory.Page(FaultAddress);
     const bool GuestAllows = !Memory.Tracking() || ((Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)));
+    const uint64_t Generation = Memory.ChangeGeneration.load(std::memory_order_seq_cst);
     // An access the guest's registration allows, refused by the host: a protection being
     // changed (the library's own, or the embedder's limit from another thread) may have
     // refused it, and then it is not the guest's fault. One the registration forbids is the
@@ -829,6 +850,13 @@ namespace {
     if (LeftToEmbedder(Current, Kind, Info, Context)) {
       return false;
     }
+    // A change that completed during this classification (an embedder's limit lifted
+    // after the host was asked and before the limit was looked at) makes the answers
+    // inconsistent: run the instruction again rather than report an allowed access.
+    if (GuestAllows && (Memory.ChangeGeneration.load(std::memory_order_seq_cst) != Generation || Memory.Appliers.load(std::memory_order_seq_cst) != 0)) {
+      Current->StalePC = 0;
+      return true;
+    }
     SpillGuestState(Current, Context);
     fexmac_stop Stop {};
     Stop.instruction_address = Current->Thread->CurrentFrame->State.rip;
@@ -842,9 +870,36 @@ namespace {
   // ---- The embedder's limit (fexmac_memory_limit, 2.4) ----
 
   // The number of bytes a load or store instruction accesses, for telling which pages an
-  // access that faulted touches. An instruction not recognised here counts as 64 bytes
-  // (the largest access the translator emits, DC ZVA's cache line).
+  // access that faulted touches. Every memory instruction the translator emits is
+  // decoded (JIT/MemoryOps.cpp and the others: plain, unscaled, ordered, exclusive and
+  // atomic loads and stores of every size, pairs including no-allocate ones, AdvSIMD
+  // multiple and single structures including lane stores and replicating loads, DC ZVA);
+  // one not recognised here (SVE, which the translator uses only where the host has it)
+  // counts as 1 byte: only the reported address is checked, so no page the access may not
+  // touch is ever reported (review of 1b, D6: a lane store counted as 64 bytes reported a
+  // fault on the untouched page after it).
   uint64_t AccessSize(uint32_t Inst) {
+    // DC ZVA: one cache line (DCZID_EL0 says 64 bytes on Apple silicon).
+    if ((Inst & 0xFFFFFFE0) == 0xD50B7420) {
+      return 64;
+    }
+    // AdvSIMD load/store single structure (lane: ST1 {v.b}[i] for pextrb, movhps's
+    // 64-bit lane; LD1R replicate): no offset or post-index. Registers from opcode bit 0
+    // and R, element size from opcode bits 2:1 (and size for 32 or 64 bits; for LD1R
+    // size alone).
+    if ((Inst & 0xBF9F0000) == 0x0D000000 || (Inst & 0xBF800000) == 0x0D800000) {
+      const uint32_t Opcode = (Inst >> 13) & 7;
+      const uint32_t SizeBits = (Inst >> 10) & 3;
+      const uint64_t Registers = (((Opcode & 1) << 1) | ((Inst >> 21) & 1)) + 1;
+      uint64_t Element;
+      switch (Opcode >> 1) {
+      case 0: Element = 1; break;
+      case 1: Element = 2; break;
+      case 2: Element = (SizeBits & 1) ? 8 : 4; break;
+      default: Element = 1ULL << SizeBits; break;
+      }
+      return Registers * Element;
+    }
     // CASP and LDXP/STXP: two registers of 4 << bit 30 bytes (as HandleMisalignedAtomic).
     if ((Inst & 0x3F200000) == 0x08200000) {
       return 2 * (4ULL << ((Inst >> 30) & 1));
@@ -879,7 +934,7 @@ namespace {
       const uint64_t Registers = Opcode == 0x7 ? 1 : Opcode == 0xA ? 2 : Opcode == 0x6 ? 3 : 4;
       return Registers * (((Inst >> 30) & 1) ? 16 : 8);
     }
-    return 64;
+    return 1;
   }
 
   // A guest access in translated code that the guest's own protection allows but the
@@ -1329,14 +1384,42 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
     Handled = 1;
   } else if (fexmac::LeftToEmbedder(Current, Kind, info, Context)) {
     Handled = 0;
-  } else if (fexmac::HandleMisalignedAtomic(Current, Kind, info, Context) || fexmac::HandleCodeWrite(Current, Kind, info, Context) ||
-             fexmac::HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
-    Handled = 1;
+  } else {
+#ifdef FEXMAC_TESTING
+    // Between the first look at the embedder's limit and the handling that follows.
+    if (auto Hook = fexmac::TestFaultHook.load()) {
+      Hook(info->si_addr);
+    }
+#endif
+    if (fexmac::HandleMisalignedAtomic(Current, Kind, info, Context) || fexmac::HandleCodeWrite(Current, Kind, info, Context) ||
+        fexmac::HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
+      Handled = 1;
+    }
   }
   (void)Thread;
 
   fexmac::LeaveOwnCode();
   return Handled;
+}
+
+int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext) {
+  if ((signal != SIGBUS && signal != SIGSEGV) || !info || !ucontext) {
+    return 0;
+  }
+  const auto* Context = static_cast<const ucontext_t*>(ucontext);
+  if (fexmac::IsSentSignal(info, Context)) {
+    return 0;
+  }
+  auto* Current = fexmac::GetCurrentThread();
+  const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+  if (!Current || !Current->Thread->CTX->IsAddressInCodeBuffer(Current->Thread, PC)) {
+    return 0;
+  }
+  const auto Kind = fexmac::ClassifyFault(const_cast<ucontext_t*>(Context));
+  if (Kind.Kind != fexmac::FaultKind::Access && Kind.Kind != fexmac::FaultKind::Alignment) {
+    return 0;
+  }
+  return fexmac::IsWriteFault(Kind, PC) ? FEXMAC_ACCESS_WRITE : FEXMAC_ACCESS_READ;
 }
 
 fexmac_result fexmac_install_fault_handlers(void) {
@@ -1396,6 +1479,10 @@ void fexmac_testing_log_from_fault_handler(int enable) {
 
 void fexmac_testing_log(const char* message) {
   LogMan::Msg::IFmt("{}", message);
+}
+
+void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address)) {
+  fexmac::TestFaultHook.store(hook);
 }
 
 void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac_thread* thread)) {

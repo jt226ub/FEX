@@ -266,6 +266,10 @@ private:
   uint8_t* Chunk(uint64_t Address, bool Create);
   const uint8_t* ChunkIfAny(uint64_t Address) const;
   uint32_t* PageLock(uint64_t HostPageAddress);
+public:
+  // In a fork child (fexmac_after_fork): no lock word or count in progress is held.
+  void ResetInForkChild();
+private:
   static constexpr size_t ChunkCount = AddressLimit >> ChunkShift;
   static constexpr size_t GuestBytesPerChunk = (1ULL << ChunkShift) / GuestPage;
   static constexpr size_t HostBytesPerChunk = (1ULL << ChunkShift) / HostPage;

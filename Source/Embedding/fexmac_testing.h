@@ -142,6 +142,16 @@ FEXMAC_EXPORT void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac
  * held. NULL removes it. */
 FEXMAC_EXPORT void fexmac_testing_set_smc_convert_hook(void (*hook)(void));
 
+/* Called inside fexmac_memory_changed's announcement (Memory.cpp, PostChange) before the
+ * range is stored and the count that publishes it is raised; may call the library
+ * (fexmac_memory_changed_wait, say). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context* context));
+
+/* Called inside fexmac_handle_fault after its first look at the embedder's limit found
+ * the fault not the embedder's, before the library's own handling (in the signal
+ * handler: async-signal-safe calls only). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address));
+
 #ifdef __cplusplus
 }
 #endif
