@@ -745,28 +745,29 @@ namespace {
     if (Kind.Kind != FaultKind::Access || !Current->Thread->CTX->IsAddressInCodeBuffer(Current->Thread, PC)) {
       return false;
     }
+    const bool Write = IsWriteFault(Kind, PC);
     // A protection change is being applied (GuestMemory::Appliers: the library's own, or
     // the embedder's limit from another thread): this fault may come from the protection
     // that is about to be replaced (an embedder's limit lifted but not yet applied, say).
     // Run the instruction again rather than report it; bounded, so that a change that
-    // never ends cannot hold the thread for ever.
-    if (Current->Context->Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Current->StaleRetries < 100000) {
+    // never ends cannot hold the thread for ever. Only for an access the guest's
+    // registration allows: one it forbids is the guest's fault whatever the host does, and
+    // is reported at once also while an embedder changes limits elsewhere.
+    const auto& Memory = Current->Context->Memory;
+    const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
+    const uint8_t Page = Memory.Page(FaultAddress);
+    const bool GuestAllows = !Memory.Tracking() || ((Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)));
+    if (GuestAllows && Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Current->StaleRetries < 100000) {
       ++Current->StaleRetries;
       return true;
     }
-    const bool Write = IsWriteFault(Kind, PC);
     // The guest may make the access and the host refused it: unless the host allows it
     // now. A change applied between the fault and the check above (a limit lifted just
     // before Appliers was read) makes the fault stale: run the instruction again.
-    {
-      const auto& Memory = Current->Context->Memory;
-      const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
-      const uint8_t Page = Memory.Page(FaultAddress);
-      if (Memory.Tracking() && (Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)) &&
-          HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write) && Current->StaleRetries < 100000) {
-        ++Current->StaleRetries;
-        return true;
-      }
+    if (Memory.Tracking() && GuestAllows && HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write) &&
+        Current->StaleRetries < 100000) {
+      ++Current->StaleRetries;
+      return true;
     }
     Current->StaleRetries = 0;
     // An embedder's limit set since the fault was first looked at (it came from another
