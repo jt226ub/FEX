@@ -1283,6 +1283,9 @@ public:
     if (Mask & Core::CPUState::UNDO_RSP) {
       _StoreContextGPR(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RSP), offsetof(Core::CPUState, UndoRSP));
     }
+    if (Mask & Core::CPUState::UNDO_RBP) {
+      _StoreContextGPR(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RBP), offsetof(Core::CPUState, UndoRBP));
+    }
     _StoreContextGPR(OpSize::i32Bit, Constant(Mask), offsetof(Core::CPUState, UndoMask));
   }
   // For flags computed after a store (store-first read-modify-writes): a copy of a

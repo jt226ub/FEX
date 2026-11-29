@@ -240,11 +240,13 @@ struct alignas(64) CPUState {
   static constexpr uint32_t UNDO_FLAGS = 1;
   static constexpr uint32_t UNDO_RSP = 2;
   static constexpr uint32_t UNDO_PFAF = 4; ///< PF and AF too (not for rotates, which keep them).
+  static constexpr uint32_t UNDO_RBP = 8; ///< rbp (enter; round 4 review).
   uint32_t UndoMask {};
   uint32_t UndoNZCV {};
   uint32_t UndoPF {};
   uint32_t UndoAF {};
   uint64_t UndoRSP {};
+  uint64_t UndoRBP {};
 #endif
 
   // PF/AF are statically mapped as-if they were r16/r17 (which do not exist in

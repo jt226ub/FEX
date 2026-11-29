@@ -262,7 +262,10 @@ CASES += [
     ("rv-enter-l1-push2-ro", "lea rsp, [r15+0x4008]\nFAULT: enter 16, 1\nhlt", 1),
     ("rv-enter-l2-push3-ro", "lea rsp, [r15+0x4010]\nlea rbp, [r15+0x4100]\nFAULT: enter 16, 2\nhlt", 1),
     ("rv-enter16-l1-push2-ro", "lea rsp, [r15+0x4002]\nFAULT: data16 enter 16, 1\nhlt", 1),
-    ("rv-callfar-push2-ro", "lea rsp, [r15+0x4008]\nmov dword ptr [rdi], 0x1000\nmov word ptr [rdi+4], 0x33\nFAULT: call fword ptr [rdi]\nhlt", 1, False),
+    # (The review's 32-bit form, call fword ptr, pushes two 4-byte values that both fit, and
+    # then faults fetching at its target 0x1000, as x86 does: not a push fault. With REX.W
+    # the pushes are 8 bytes and the second faults.)
+    ("rv-callfar64-push2-ro", "lea rsp, [r15+0x4008]\nmov dword ptr [rdi], 0x1000\nmov word ptr [rdi+4], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False),
     ("rv-retfq-pop2-none", "lea rsp, [r15-8]\nFAULT: .byte 0x48, 0xcb\nhlt", 0, False),
     ("rv-iretq-pop5-none", "lea rsp, [r15-32]\nFAULT: iretq\nhlt", 0, False),
     ("rv-ret16-cross-none", "lea rsp, [r15-4]\nFAULT: ret 16\nhlt", 0, False),
