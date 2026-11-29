@@ -47,7 +47,10 @@ namespace {
   //    call, ret, enter, leave) are acquire loads and release stores; with vector ordering,
   //    vector accesses through RSP and movntdqa/vmovntdqa loads are ordered too.
   // 9: round 4 task A9: a DMB ISH on the failure path of lock cmpxchg/cmpxchg8b/cmpxchg16b.
-  constexpr uint32_t PortCacheRevision = 9;
+  // 10: round 4 review fixes: a failing compare-exchange fences and then retries; masked
+  //    vector loads/stores and gathers ordered under vector ordering; rep cmps's rsi load
+  //    ordered; undo records for iretq, enter and far call.
+  constexpr uint32_t PortCacheRevision = 10;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
