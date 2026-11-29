@@ -727,13 +727,45 @@ namespace {
     return Element > PageStart ? Element : PageStart;
   }
 
+  uint64_t AccessSize(uint32_t Inst);
+  bool LeftToEmbedder(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context);
+
   // Any other memory access fault in translated code is the guest's own page fault.
   bool HandleGuestMemoryFault(fexmac_thread* Current, int Signal, const Classification& Kind, siginfo_t* Info, ucontext_t* Context) {
     const uint64_t PC = Context->uc_mcontext->__ss.__pc;
     if (Kind.Kind != FaultKind::Access || !Current->Thread->CTX->IsAddressInCodeBuffer(Current->Thread, PC)) {
       return false;
     }
+    // A protection change is being applied (GuestMemory::Appliers: the library's own, or
+    // the embedder's limit from another thread): this fault may come from the protection
+    // that is about to be replaced (an embedder's limit lifted but not yet applied, say).
+    // Run the instruction again rather than report it; bounded, so that a change that
+    // never ends cannot hold the thread for ever.
+    if (Current->Context->Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Current->StaleRetries < 100000) {
+      ++Current->StaleRetries;
+      return true;
+    }
     const bool Write = IsWriteFault(Kind, PC);
+    // The guest may make the access and the host refused it: unless the host allows it
+    // now. A change applied between the fault and the check above (a limit lifted just
+    // before Appliers was read) makes the fault stale: run the instruction again.
+    {
+      const auto& Memory = Current->Context->Memory;
+      const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
+      const uint8_t Page = Memory.Page(FaultAddress);
+      if (Memory.Tracking() && (Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)) &&
+          HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write) && Current->StaleRetries < 100000) {
+        ++Current->StaleRetries;
+        return true;
+      }
+    }
+    Current->StaleRetries = 0;
+    // An embedder's limit set since the fault was first looked at (it came from another
+    // cause, the library's code write protection, and the limit landed meanwhile): the
+    // access is the embedder's now.
+    if (LeftToEmbedder(Current, Kind, Info, Context)) {
+      return false;
+    }
     SpillGuestState(Current, Context);
     fexmac_stop Stop {};
     Stop.instruction_address = Current->Thread->CurrentFrame->State.rip;
