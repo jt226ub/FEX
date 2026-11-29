@@ -310,7 +310,7 @@ int GuestMemory::HostProtection(uint64_t HostPageAddress) const {
         Prot |= Info & ProtMask;
       }
     }
-    if ((Bits & HostCodeProtected) && !(Bits & HostCodeWriteAllowed)) {
+    if ((Bits & HostCodeProtected) && !(Bits & HostCodeWriteAllowed) && !(Bits & HostSMCChecked)) {
       Prot &= ~FEXMAC_PROT_WRITE;
     }
     // x86 has no write-only or execute-only pages: writable or executable implies readable.
@@ -702,8 +702,12 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
     }
     return false;
   };
+  // And, with more than one guest thread, guest-writable code (GuestMemory::HostSMCChecked:
+  // it is not write-protected then).
+  const bool SeveralThreads = Memory.MultiThreadedSMC();
   const auto CheckCode = [&](uint64_t Other) {
-    return Context->WriteProtectCode && !(Memory.Page(Other) & FEXMAC_PROT_WRITE) && HostWritable(Other);
+    return Context->WriteProtectCode && ((!(Memory.Page(Other) & FEXMAC_PROT_WRITE) && HostWritable(Other)) ||
+                                         (Memory.HostBits(Other) & GuestMemory::HostSMCChecked) || (SeveralThreads && HostWritable(Other)));
   };
   const bool Check = CheckCode(Page);
   const auto Same = [&](uint64_t Other) {
@@ -800,7 +804,8 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
     return;
   }
   for (uint64_t HostPage = First; HostPage <= Last; HostPage += GuestMemory::HostPage) {
-    if (Memory.CodeProtected(HostPage) || Memory.Writers.contains(HostPage)) {
+    // A page under byte checks (GuestMemory::HostSMCChecked) is not write-protected.
+    if (Memory.CodeProtected(HostPage) || Memory.Writers.contains(HostPage) || (Memory.HostBits(HostPage) & GuestMemory::HostSMCChecked)) {
       continue;
     }
     bool Writable = false;
@@ -810,6 +815,11 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
       Writable |= (Info & GuestMemory::Mapped) && (Info & FEXMAC_PROT_WRITE);
     }
     if (!Writable) {
+      continue;
+    }
+    if (Memory.MultiThreadedSMC()) {
+      // Translated with byte checks (QueryGuestExecutableRange): not write-protected.
+      Memory.SetHostBits(HostPage, GuestMemory::HostSMCChecked, 0);
       continue;
     }
     // Nothing was read from a page the host does not let anyone read (the core also
@@ -843,8 +853,18 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
   FinishCodeWrite(Thread);
   auto* Context = Thread->Context;
   const uint64_t HostPage = Address & ~HostPageMask;
+  bool Checked = false;
   WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
+    // With more than one guest thread the window below would make the page writable for
+    // all of them, and a write another thread makes to its own code meanwhile would go
+    // unseen (round 5: two threads rewriting their own code on one host page ran stale
+    // code in most iterations). Such a page leaves write protection for byte checks, for
+    // good (GuestMemory::HostSMCChecked). Under ThreadsMutex (WithCodeLocked).
+    if ((Context->Threads.size() > 1 || Memory.MultiThreadedSMC()) && !(Memory.HostBits(HostPage) & GuestMemory::HostSMCChecked)) {
+      Memory.SetHostBits(HostPage, GuestMemory::HostSMCChecked, 0);
+      Checked = true;
+    }
     ++Memory.Writers[HostPage];
     // Write access first, then the mark: a fault handler that finds the page not marked
     // (HandleMisalignedAtomic, HandleCodeWrite) must find it writable (within the
@@ -858,9 +878,50 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
     Start = HostPage;
     End = HostPage + GuestMemory::HostPage;
   });
+  if (Checked) {
+    // Every thread drops what it translated from the page without checks and empties its
+    // call/return stack (which may return into such code) at its next safe point, as for
+    // an announced change.
+    NotifyChanged(Context, HostPage, GuestMemory::HostPage);
+    Context->Memory.SMCCheckedPages.fetch_add(1, std::memory_order_relaxed);
+  }
   Thread->PendingCodeWritePage = HostPage;
   Thread->PendingCodeWriteChecks = 2;
   ProtectInterruptPage(Thread, true);
+}
+
+void EnterMultiThreadedSMC(fexmac_context* Context) {
+  auto& Memory = Context->Memory;
+  if (!Context->WriteProtectCode || !Memory.Tracking()) {
+    return;
+  }
+  uint64_t First = GuestMemory::AddressLimit, Last = 0;
+  WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
+    for (uint64_t Region = 0; Region < GuestMemory::AddressLimit; Region += 1ULL << GuestMemory::ChunkShift) {
+      if (!Memory.HasTable(Region)) {
+        continue;
+      }
+      for (uint64_t HostPage = Region; HostPage < Region + (1ULL << GuestMemory::ChunkShift); HostPage += GuestMemory::HostPage) {
+        if (!(Memory.HostBits(HostPage) & GuestMemory::HostCodeProtected)) {
+          continue;
+        }
+        Memory.BeginChange();
+        Memory.SetHostBits(HostPage, GuestMemory::HostSMCChecked | GuestMemory::HostCodeWriteAllowed, 0);
+        Memory.Apply(HostPage, false);
+        Memory.SetHostBits(HostPage, 0, GuestMemory::HostCodeProtected | GuestMemory::HostCodeWriteAllowed);
+        Memory.EndChange();
+        Memory.SMCCheckedPages.fetch_add(1, std::memory_order_relaxed);
+        First = std::min(First, HostPage);
+        Last = std::max(Last, HostPage + GuestMemory::HostPage);
+      }
+    }
+    Start = First < Last ? First : 0;
+    End = First < Last ? Last : 0;
+  });
+  if (First < Last) {
+    // And every thread empties its call/return stack at its next safe point.
+    NotifyChanged(Context, First, Last - First);
+  }
 }
 
 void FinishCodeWrite(fexmac_thread* Thread) {

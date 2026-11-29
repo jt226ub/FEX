@@ -131,6 +131,15 @@ public:
   // The embedder's limit (fexmac_memory_limit): no write, no access.
   static constexpr uint8_t HostLimitNoWrite = 32;
   static constexpr uint8_t HostLimitNoRead = 64;
+  // Self-modifying code on this host page with more than one guest thread (round 5): the
+  // library no longer write-protects it for translated code; every block translated from
+  // it checks its guest bytes before each instruction instead (as SMCCHECKS full does
+  // everywhere). Write protection needs a window in which the page is writable for every
+  // thread while one thread's store runs, and another thread's write to its own code in
+  // that window would go unseen: with the checks, each thread's next instruction from the
+  // page sees every write, its own at once. Set once, never cleared (the context's
+  // lifetime).
+  static constexpr uint8_t HostSMCChecked = 128;
 
   static constexpr uint64_t GuestPage = 0x1000;
   static constexpr uint64_t HostPage = 0x4000;
@@ -222,8 +231,18 @@ public:
   // of a host page: host pages whose 4K guest pages do not all agree (relaxed).
   std::atomic<uint64_t> UnenforcedChanges {};
 
+  // Guest threads of the context (fexmac_thread_create/_destroy), read without a lock by
+  // the code-translation queries: with more than one, guest-writable code is checked by
+  // its bytes, not write-protected (HostSMCChecked).
+  std::atomic<uint32_t> GuestThreads {};
+  bool MultiThreadedSMC() const {
+    return GuestThreads.load(std::memory_order_acquire) > 1;
+  }
+
   // Number of writes to write-protected code handled (statistics, relaxed).
   std::atomic<uint64_t> CodeWriteFaults {};
+  // Host pages moved to byte checks (HostSMCChecked; statistics, relaxed).
+  std::atomic<uint64_t> SMCCheckedPages {};
 
   // When the context is destroyed: every host page the library changed for its own
   // purposes (write-protected for translated code, or made writable by a
@@ -596,6 +615,10 @@ inline bool ChangesPending(fexmac_thread* Thread) {
 }
 // The thread's call/return stack emptied (Library.cpp). Async-signal-safe.
 void ClearCallRetStack(fexmac_thread* Thread);
+// The context gained its second guest thread: every host page the library write-protects
+// for translated code moves to byte checks, its translations are discarded (Memory.cpp).
+// Ordinary context, no lock held.
+void EnterMultiThreadedSMC(fexmac_context* Context);
 // The 2.4 entry points' work (Memory.cpp); the exported functions are in Library.cpp.
 fexmac_result NotifyChanged(fexmac_context* Context, uint64_t Address, uint64_t Size);
 fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size, uint32_t MaxProt);

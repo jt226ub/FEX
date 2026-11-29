@@ -1330,6 +1330,11 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
     std::lock_guard RegistryLock {RegistryMutex};
     LiveThreads.insert(Thread);
   }
+  // The second guest thread: guest-writable code is checked by its bytes from now on
+  // (Memory.cpp, GuestMemory::HostSMCChecked).
+  if (context->Memory.GuestThreads.fetch_add(1, std::memory_order_acq_rel) == 1) {
+    EnterMultiThreadedSMC(context);
+  }
   *out_thread = Thread;
   return FEXMAC_OK;
 }
@@ -1372,6 +1377,7 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
     // threads for ever in one context grows by that much each time.
     Context->DeadThreads.push_back(thread);
   }
+  Context->Memory.GuestThreads.fetch_sub(1, std::memory_order_acq_rel);
   thread->Levels.clear();
   thread->Levels.shrink_to_fit();
   thread->CallDepth.store(0, std::memory_order_relaxed);
