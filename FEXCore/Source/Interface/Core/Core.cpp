@@ -31,6 +31,7 @@ $end_info$
 #include "Utils/Allocator.h"
 #include "Utils/Allocator/HostAllocator.h"
 #include "Utils/crc32.h"
+#include <FEXCore/Utils/GuardedCopy.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 #include "Utils/variable_length_integer.h"
 
@@ -678,7 +679,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
 #ifdef ZYDIS_DISASSEMBLER
         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-          const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
+          std::array<uint8_t, 16> InstCopy {};
+          const uint8_t* InstBytes = InstCopy.data();
+          // Guarded: the bytes may be inaccessible by now (unreadable ones read as 0).
+          (void)FEXCore::Utils::GuardedCopy(InstCopy.data(), reinterpret_cast<const uint8_t*>(InstAddress),
+                                            std::min<size_t>(DecodedInfo->InstSize, InstCopy.size()));
           ZydisDisassembledInstruction ZydisInst;
           if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
             LogMan::Msg::IFmt("    {:#x}: {}", InstAddress, ZydisInst.text);
@@ -776,7 +781,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           // By an immediate (C0/C1) or by 1 (D0/D1), not by cl (D2/D3): the opcode byte
           // after the prefixes.
           const auto ShiftOpcode = [&] {
-            const auto* Bytes = reinterpret_cast<const uint8_t*>(InstAddress);
+            // A guarded copy (the bytes may be inaccessible by now): unreadable bytes read
+            // as 0, which counts as not by a constant (the flags are saved).
+            std::array<uint8_t, 16> Copy {};
+            if (!FEXCore::Utils::GuardedCopy(Copy.data(), reinterpret_cast<const uint8_t*>(InstAddress),
+                                             std::min<size_t>(DecodedInfo->InstSize, Copy.size()))) {
+              return uint8_t {0xD2};
+            }
+            const auto* Bytes = Copy.data();
             size_t i = 0;
             while (i < DecodedInfo->InstSize &&
                    (Bytes[i] == 0x66 || Bytes[i] == 0x67 || Bytes[i] == 0xF0 || Bytes[i] == 0xF2 || Bytes[i] == 0xF3 || Bytes[i] == 0x26 ||
@@ -848,7 +860,24 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
+#ifdef __APPLE__
+          // From the bytes the decoder read (X86Tables.h, DecodedInst::CodeCRC); if it did
+          // not take it, from a guarded copy (the bytes may be inaccessible by now: then a
+          // checksum of zeros, and the check at run time faults or translates again).
+          uint32_t Value;
+          if (DecodedInfo->HasCodeCRC) {
+            Value = DecodedInfo->CodeCRC;
+          } else {
+            std::array<uint8_t, 64> Copy {};
+            const size_t Size = std::min<size_t>(DecodedInfo->InstSize, Copy.size());
+            if (!FEXCore::Utils::GuardedCopy(Copy.data(), ExistingCodePtr, Size)) {
+              Copy.fill(0);
+            }
+            Value = FEXCore::Utils::crc32(Copy.data(), DecodedInfo->InstSize <= Copy.size() ? DecodedInfo->InstSize : 0);
+          }
+#else
           auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
+#endif
           auto CRC = WantsDiskCachePatching ?
                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
                        Thread->OpDispatcher->Constant(Value);

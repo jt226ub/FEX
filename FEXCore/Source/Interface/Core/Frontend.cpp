@@ -6,6 +6,8 @@ desc: Extracts instruction & block meta info, frontend multiblock logic
 $end_info$
 */
 
+#include <FEXCore/Utils/GuardedCopy.h>
+#include "Utils/crc32.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
@@ -176,8 +178,10 @@ void Decoder::EndRecordingBytes() {
   DecodedBytes.resize(Size);
   RecordKnown.resize(Size);
   for (uint64_t i = 0; i < Size; ++i) {
-    if (!RecordKnown[i]) {
-      DecodedBytes[i] = reinterpret_cast<const uint8_t*>(RecordBase)[i];
+    // Guarded: see PeekByte. Bytes that cannot be read now make the copy unusable.
+    if (!RecordKnown[i] && !FEXCore::Utils::GuardedCopy(&DecodedBytes[i], reinterpret_cast<const uint8_t*>(RecordBase) + i, 1)) {
+      DecodedBytesConsistent = false;
+      return;
     }
   }
 }
@@ -186,7 +190,18 @@ void Decoder::EndRecordingBytes() {
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
   if (CheckRangeExecutable(ByteAddress, 1) == 1) {
+#ifdef __APPLE__
+    // Guest code may become inaccessible while it is translated (an embedder's limit or
+    // mprotect from another thread or a signal handler, fexmac 2.4): the read is one the
+    // fault handler can undo, and a byte it cannot read is not executable.
+    uint8_t Byte;
+    if (!FEXCore::Utils::GuardedCopy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
+      return std::nullopt;
+    }
+    return Byte;
+#else
     return InstStream.AdjustedInstStream[InstructionSize + Offset];
+#endif
   } else {
     return std::nullopt;
   }
@@ -200,11 +215,30 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   auto ReadableSize = CheckRangeExecutable(Address, Size);
+#ifdef __APPLE__
+  // See PeekByte.
+  if (ReadableSize == Size && !FEXCore::Utils::GuardedCopy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
+    // As for a range that is not executable: the number of bytes that could be read,
+    // negated, so that the fetch fault is reported at the first byte that could not.
+    int32_t Readable = 0;
+    uint8_t Byte;
+    while (Readable < Size && FEXCore::Utils::GuardedCopy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Readable], 1)) {
+      ++Readable;
+    }
+    Res = 0;
+    ReadableSize = -Readable;
+  }
+#endif
   if (ReadableSize == Size) {
+#ifndef __APPLE__
     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+#endif
 #ifdef __APPLE__
     for (uint8_t i = 0; i < Size; ++i) {
       RecordByte(Address + i, static_cast<uint8_t>(Res >> (i * 8)));
+      if (InstructionSize + i < MAX_INST_SIZE) {
+        Instruction[InstructionSize + i] = static_cast<uint8_t>(Res >> (i * 8));
+      }
     }
 #endif
   } else {
@@ -732,6 +766,15 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
   LOGMAN_THROW_A_FMT(Bytes == 0, "Inst at 0x{:x}: 0x{:04x} '{}' Had an instruction of size {} with {} remaining", DecodeInst->PC,
                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
   DecodeInst->InstSize = InstructionSize;
+#ifdef __APPLE__
+  // Every byte of an instruction is read through ReadByte or ReadData, which keep it in
+  // Instruction (a thunk's payload is skipped unread and exceeds MAX_INST_SIZE).
+  DecodeInst->HasCodeCRC = false;
+  if ((InstructionInCheckedRange || ExecutableRangeCheckCode || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) && InstructionSize <= MAX_INST_SIZE) {
+    DecodeInst->CodeCRC = FEXCore::Utils::crc32(Instruction.data(), InstructionSize);
+    DecodeInst->HasCodeCRC = true;
+  }
+#endif
   return DecodedBlockStatus::SUCCESS;
 }
 
@@ -1773,6 +1816,16 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           }
           EraseBlock = true;
         } else {
+#ifdef __APPLE__
+          // A fetch from memory that is not executable or not readable is an ordinary guest
+          // page fault (the embedding library reports it as a stop): not an error to print
+          // on standard error, which is the embedder's. Debug level, through the log.
+          if (BlockIt->BlockStatus == DecodedBlockStatus::NOEXEC_INST || BlockIt->BlockStatus == DecodedBlockStatus::PARTIAL_DECODE_INST) {
+            LogMan::Msg::DFmt("{} instruction in entry block: {:X}",
+                              BlockIt->BlockStatus == DecodedBlockStatus::NOEXEC_INST ? "NoExec" : "PartialDecode", OpAddress);
+            break;
+          }
+#endif
           LogMan::Msg::EFmt("{} instruction in entry block: {:X}",
                             BlockIt->BlockStatus == DecodedBlockStatus::BREAKPOINT_0       ? "Breakpoint" :
                             BlockIt->BlockStatus == DecodedBlockStatus::BREAKPOINT_1       ? "Breakpoint" :
@@ -1869,10 +1922,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
 #ifdef __APPLE__
-  // The embedding library answers "is this guest code executable and readable now" from
-  // the host's own map too (fexmac 2.4: an embedder may make guest code inaccessible
-  // without telling it). The answer is remembered only for the block being decoded, so
-  // the decoder never reads a page that became inaccessible since an earlier block.
+  // The embedding library's answer (executable, and whether blocks check their bytes)
+  // can change between blocks without an invalidation (a context's second guest thread
+  // makes guest-writable code byte-checked): it is remembered only for the block being
+  // decoded. Readability is not part of it: the decoder's reads are guarded (PeekByte).
   ResetExecutableRangeCache();
 #endif
   BlockInfo.TotalInstructionCount = 0;

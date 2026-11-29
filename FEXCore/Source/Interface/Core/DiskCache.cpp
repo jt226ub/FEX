@@ -2,6 +2,8 @@
 
 #define XXH_STATIC_LINKING_ONLY
 
+#include <FEXCore/Utils/GuardedCopy.h>
+#include <array>
 #include "Interface/Core/Frontend.h"
 #include "Interface/Context/Context.h"
 
@@ -642,6 +644,24 @@ namespace DiskCache {
     }
   };
 
+  // Guest code is hashed through a guarded copy: it may become inaccessible at any moment
+  // (fexmac 2.4: an embedder's limit or mprotect from another thread or a signal handler).
+  // A range that cannot be read is no match.
+  template<typename Update>
+  static bool HashGuestBytes(const uint8_t* Bytes, uint64_t Size, Update&& Hash) {
+    std::array<uint8_t, 512> Chunk;
+    while (Size) {
+      const uint64_t Now = std::min<uint64_t>(Size, Chunk.size());
+      if (!FEXCore::Utils::GuardedCopy(Chunk.data(), Bytes, Now)) {
+        return false;
+      }
+      Hash(Chunk.data(), Now);
+      Bytes += Now;
+      Size -= Now;
+    }
+    return true;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
@@ -668,12 +688,19 @@ namespace DiskCache {
         }
         uint64_t HashStart = SubBlock.Entry;
         // skip over masked in-block data and data/etc gaps between blocks
+        const auto Update = [&](const uint8_t* Data, uint64_t Size) {
+          XXH3_64bits_update(&HashState, Data, Size);
+        };
         for (auto& DataMask : SubBlock.DataMasks) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
+          if (!HashGuestBytes(reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart, Update)) {
+            return std::nullopt;
+          }
           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
         }
         if (HashStart != SubBlock.Entry + SubBlock.Size) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
+          if (!HashGuestBytes(reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry), Update)) {
+            return std::nullopt;
+          }
         }
       }
       GuestCodeKey = XXH3_64bits_digest(&HashState);
@@ -824,8 +851,13 @@ namespace DiskCache {
         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
-          for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+          bool Readable = true;
+          for (uint32_t i = 0; i < Entry.GuestExtents.size() && Readable; i += 2) {
+            Readable = HashGuestBytes(reinterpret_cast<const uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1],
+                                      [&](const uint8_t* Data, uint64_t Size) { XXH3_128bits_update(&HashState, Data, Size); });
+          }
+          if (!Readable) {
+            return std::nullopt;
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
@@ -839,7 +871,12 @@ namespace DiskCache {
           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
           if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
             const uint8_t* CachedGuest = GuestCode.data();
-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+            // A guarded copy of the live bytes (see HashGuestBytes); unreadable: no diff.
+            fextl::vector<uint8_t> LiveCopy(Entry.GuestSize);
+            if (!FEXCore::Utils::GuardedCopy(LiveCopy.data(), reinterpret_cast<const uint8_t*>(GuestRIP), Entry.GuestSize)) {
+              continue;
+            }
+            const uint8_t* LiveGuest = LiveCopy.data();
             uint64_t DiffCount = 0;
             uint64_t DiffOffset = 0;
             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
