@@ -431,12 +431,18 @@ int main(int argc, char** argv) {
   std::string Only;
   const char* CacheDir = nullptr;
   const char* ImagePath = nullptr;
+  // --code-rwx: register the code segments read-write-execute instead of read-execute, as
+  // an embedder that maps all guest memory RWX does (round 5: self-modifying-code
+  // detection treats guest-writable code differently).
+  bool CodeRWX = false;
   for (int i = 1; i < argc; ++i) {
     const std::string Arg = argv[i];
     if (Arg == "--option" && i + 1 < argc) {
       OptionText.push_back(argv[++i]);
     } else if (Arg == "--code-cache" && i + 1 < argc) {
       CacheDir = argv[++i];
+    } else if (Arg == "--code-rwx") {
+      CodeRWX = true;
     } else if (Arg == "--quick") {
       Flags |= FlagQuick;
     } else if (Arg == "--literal") {
@@ -472,7 +478,9 @@ int main(int argc, char** argv) {
   }
   // The self-modifying-code mode is stated, not left to fexmac's default (which differs
   // with and without registered memory), so measured figures do not change with it:
-  // none, as the benchmark never writes its code and as macos/v1 measured it.
+  // none unless an --option says otherwise, as the benchmark never writes its code and as
+  // macos/v1 measured it. The library's default with registered memory is mtrack: the
+  // configurations *_mtrack of Scripts/macos_bench.py measure that.
   bool HaveSMC = false;
   for (const auto& Name : Names) {
     HaveSMC |= Name == "SMCCHECKS" || Name == "SMCChecks";
@@ -534,7 +542,8 @@ int main(int argc, char** argv) {
     const uint64_t End = (Address + Size + 0xFFF) & ~uint64_t {0xFFF};
     // Segments are 4K-aligned and may share a 16K host page with data: accept the host
     // page's union protection there (the guest never relies on it).
-    if (fexmac_memory_protect(Context, Begin, End - Begin, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED) != FEXMAC_OK) {
+    const uint32_t Prot = FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (CodeRWX ? FEXMAC_PROT_WRITE : 0);
+    if (fexmac_memory_protect(Context, Begin, End - Begin, Prot | FEXMAC_PROT_ALLOW_UNENFORCED) != FEXMAC_OK) {
       Die("cannot register the image's code");
     }
   }

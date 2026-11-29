@@ -120,6 +120,16 @@ CONFIGS = {
         "threads_lock": ANY
     }, "no ordering emulation: not correct for multi-threaded guests; an upper bound for guests known not to need it"),
 }
+# The library's default self-modifying-code detection with registered memory (SMCCHECKS
+# mtrack: write protection of translated code; FEXCoreBench states none unless told), with
+# the code registered as the benchmark registers it (read-execute, its pages shared with
+# data) and registered read-write-execute (--code-rwx), as an embedder that maps all guest
+# memory RWX does (round 5, second review of 1b, E3). The gate's comparison is made here.
+CONFIGS["tso_scalar_mtrack"] = ({**CONFIGS["tso_scalar"][0], "SMCCHECKS": "mtrack"}, {},
+                                "as tso_scalar, with the library's default SMCCHECKS mtrack")
+CONFIGS["tso_scalar_mtrack_rwx"] = ({**CONFIGS["tso_scalar"][0], "SMCCHECKS": "mtrack"}, {},
+                                    "as tso_scalar_mtrack, with the code registered read-write-execute")
+LOADER_ARGS = {"tso_scalar_mtrack_rwx": ["--code-rwx"]}
 # Round 2 experiments (task E2), off by default in the translator and not in the default
 # set: vector ordering as general-register acquire/release accesses (VECTORTSOSPLIT), and a
 # vector load's barrier merged with the next vector store's (TSOBARRIERMERGE).
@@ -579,6 +589,7 @@ def main():
         cmd = [loader]
         for name, value in CONFIGS[c][0].items():
             cmd += ["--option", f"{name}={value}"]
+        cmd += LOADER_ARGS.get(c, [])
         mode = CACHE_MODE.get(c)
         if mode == "cold":
             cold_count[0] += 1
