@@ -87,9 +87,15 @@ Translations are keyed by guest address and discarded only when the library is t
    in its system call callback or a host function runs no translated code; it resumes
    through the dispatcher or a `ret`, which reach an entry check before any guest
    instruction. `fexmac_memory_changed_wait` turns this into "none is executing stale code
-   when I return". Measured (`mc-other-thread-*`, 100 to 200 changes each): the new code
-   was seen on average 2.2 to 20 µs after the call, at worst 115 µs; never a stale store
-   after the wait or after the first new store.
+   when I return". Measured (`mc-other-thread-*`, 100 to 200 changes each, M6 under
+   load): with a loop of a few instructions the new code was first seen on average 2 to
+   20 µs after the call (worst 115 µs); with the test's present loop (an 18,000-instruction
+   block, about 23 µs a pass, beside a second thread spinning) 0.55 to 2.9 ms on average
+   (worst 13 ms), which includes translating that block again. Never a stale store after
+   the wait or after the first new store. The long block is what lets the tests catch a
+   build whose wait does not wait or that keeps the call/return stack at a thread's own
+   safe point (with the short loop both went unseen: the thread itself always processed
+   first).
 6. Cost when unused: nothing in generated code; at a run's start two atomic loads; in the
    fault handler one load (`AnyLimit`) before the limit check.
 
