@@ -109,14 +109,24 @@ namespace {
   // loads are acquire already). Back into guest code: the host's earlier loads before the
   // guest's loads (dmb ishld; the guest's stores are release already). x86 lets a store
   // pass a later load, so nothing more is needed.
+#ifdef FEXMAC_TESTING
+  // fexmac_testing_boundary_barriers: barriers executed (the ordering litmus cannot show
+  // their absence on the M6, see hc-boundary-barriers).
+  std::atomic<uint64_t> TestBarriers[2] {};
+#define FEXMAC_COUNT_BARRIER(i) TestBarriers[i].fetch_add(1, std::memory_order_relaxed)
+#else
+#define FEXMAC_COUNT_BARRIER(i) ((void)0)
+#endif
   inline void BarrierIntoHost(fexmac_context* Context) {
     if (Context->OrderedNow()) {
       asm volatile("dmb ishst" ::: "memory");
+      FEXMAC_COUNT_BARRIER(0);
     }
   }
   inline void BarrierIntoGuest(fexmac_context* Context) {
     if (Context->OrderedNow()) {
       asm volatile("dmb ishld" ::: "memory");
+      FEXMAC_COUNT_BARRIER(1);
     }
   }
 
@@ -882,3 +892,10 @@ fexmac_result fexmac_thread_call_abandon(fexmac_thread* thread) {
 }
 
 } // extern "C"
+
+#ifdef FEXMAC_TESTING
+extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest) {
+  *into_host = fexmac::TestBarriers[0].load();
+  *into_guest = fexmac::TestBarriers[1].load();
+}
+#endif

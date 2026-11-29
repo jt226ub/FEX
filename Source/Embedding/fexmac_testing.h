@@ -112,6 +112,10 @@ FEXMAC_EXPORT void fexmac_testing_break_ordering_switch(uint32_t flags);
  * thread is stopped or in a host function, where translated code has written it back). */
 FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
 
+/* Barriers executed at the guest/host boundary (into host code, into guest code) since
+ * the process started: only while ordering emulation is in effect. */
+FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest);
+
 #ifdef __cplusplus
 }
 #endif

@@ -760,6 +760,193 @@ static void TestNoExecStopState(void) {
   fexmac_context_destroy(Context);
 }
 
+
+/* ---- Ordering at the boundary (message passing through a host function) ----
+ *
+ * A guest writer stores data = i then flag = i (release stores with TSOENABLED); a guest
+ * reader loads flag, then data, and counts data < flag, which x86 forbids. One of the
+ * accesses is moved into host code:
+ *   load:    the reader's flag load is a plain load in a host function, data is loaded by
+ *            the guest after the return;
+ *   store:   the writer's flag store is a plain store in a host function, after the
+ *            guest's data store;
+ *   nested:  the reader's host function loads flag, then calls a guest function that
+ *            loads data;
+ *   syscall: the reader's flag load is in the system call callback.
+ * HCL_TRIES (reader iterations, default 2,000,000) and HCL_QOS (user-interactive or
+ * background) are read from the environment; HCL_MODES limits the modes. */
+#include <pthread/qos.h>
+static uint64_t* LitmusData;
+static uint64_t* LitmusFlag;
+static uint64_t LitmusNestedFn;
+static fexmac_host_call_action LitmusLoadHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  Call->rax = *(volatile uint64_t*)LitmusFlag;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action LitmusStoreHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  *(volatile uint64_t*)LitmusFlag = Call->args[0];
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action LitmusNestedHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)UserData;
+  const uint64_t F = *(volatile uint64_t*)LitmusFlag;
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = LitmusNestedFn;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_thread_call(Thread, &C, &Stop);
+  Call->rax = C.rax < F ? 1 : 0; /* 1: a violation */
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_syscall_action LitmusSyscall(fexmac_thread* Thread, void* UserData) {
+  (void)UserData;
+  fexmac_x86_state S = GetState(Thread);
+  if (S.gpr[RAX] == 0x7777) {
+    S.gpr[RAX] = *(volatile uint64_t*)LitmusFlag;
+    SetState(Thread, &S);
+  }
+  return FEXMAC_SYSCALL_RESUME;
+}
+
+struct LitmusRun {
+  fexmac_thread* Thread;
+  uint64_t Rip, Rsp;
+  qos_class_t Qos;
+  fexmac_stop Stop;
+};
+static void* LitmusThread(void* Arg) {
+  struct LitmusRun* R = Arg;
+  pthread_set_qos_class_self_np(R->Qos, 0);
+  fexmac_x86_state S = GetState(R->Thread);
+  S.rip = R->Rip;
+  S.gpr[RSP] = R->Rsp;
+  SetState(R->Thread, &S);
+  fexmac_stop_init(&R->Stop);
+  fexmac_thread_run(R->Thread, &R->Stop);
+  return NULL;
+}
+
+/* Returns the violations seen in `Tries` reader iterations. */
+static uint64_t LitmusOnce(const char* Mode, uint64_t Tries, qos_class_t Qos) {
+  struct Mem M = MapMem();
+  Writable(&M);
+  const fexmac_option Options[] = {{"TSOENABLED", "1"}};
+  const int IsSyscall = !strcmp(Mode, "syscall");
+  fexmac_context* Context = CreateContextWithOptions(Options, 1, IsSyscall ? LitmusSyscall : NULL, NULL);
+  RegisterMem(Context, &M);
+  LitmusData = (uint64_t*)(M.Data + 0x1000);
+  LitmusFlag = (uint64_t*)(M.Data + 0x1080);
+  uint64_t* StopFlag = (uint64_t*)(M.Data + 0x2000);
+  *LitmusData = *LitmusFlag = *StopFlag = 0;
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  const int Store = !strcmp(Mode, "store"), Nested = !strcmp(Mode, "nested");
+  fexmac_host_call_add(Context, P, Store ? LitmusStoreHost : Nested ? LitmusNestedHost : LitmusLoadHost, NULL);
+  const uint64_t D = (uint64_t)(uintptr_t)LitmusData, F = (uint64_t)(uintptr_t)LitmusFlag, Sf = (uint64_t)(uintptr_t)StopFlag;
+
+  /* Writer: rdi = 1; loop { [D] = rdi; [F] = rdi (or host call P(rdi)); rdi++; if [Sf] break } hlt */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Writer = Here(&A);
+  MovImm(&A, R8, D);
+  MovImm(&A, R9, F);
+  MovImm(&A, R10, Sf);
+  MovImm(&A, RDI, 1);
+  const uint64_t WTop = Here(&A);
+  Bytes(&A, "49 89 38"); /* mov [r8], rdi */
+  if (Store) {
+    CallTo(&A, P);
+  } else {
+    Bytes(&A, "49 89 39"); /* mov [r9], rdi */
+  }
+  Bytes(&A, "48 ff c7");    /* inc rdi */
+  Bytes(&A, "49 83 3a 00"); /* cmp qword [r10], 0 */
+  B(&A, 0x0F);
+  B(&A, 0x84); /* je WTop */
+  D32(&A, (uint32_t)(WTop - (Here(&A) + 4)));
+  Hlt(&A);
+
+  /* Nested guest function: rax = [D]; ret */
+  A.At = 0x800;
+  LitmusNestedFn = Here(&A);
+  MovImm(&A, RAX, D);
+  Bytes(&A, "48 8b 00"); /* mov rax, [rax] */
+  Ret(&A);
+
+  /* Reader: r12 = tries, r13 = violations. */
+  A.At = 0x1000;
+  const uint64_t Reader = Here(&A);
+  MovImm(&A, R8, D);
+  MovImm(&A, R9, F);
+  MovImm(&A, R10, Sf);
+  Bytes(&A, "4d 31 ed"); /* xor r13, r13 */
+  const uint64_t RTop = Here(&A);
+  if (Nested) {
+    CallTo(&A, P);
+    Bytes(&A, "49 01 c5"); /* add r13, rax */
+  } else {
+    if (Store) {
+      Bytes(&A, "49 8b 01"); /* mov rax, [r9] */
+    } else if (IsSyscall) {
+      Push(&A, RCX); /* syscall overwrites rcx (the loop counter) */
+      MovImm(&A, RAX, 0x7777);
+      Syscall(&A);
+      Pop(&A, RCX);
+    } else {
+      CallTo(&A, P);
+    }
+    Bytes(&A, "49 8b 18");    /* mov rbx, [r8] */
+    Bytes(&A, "48 39 c3");    /* cmp rbx, rax */
+    Bytes(&A, "73 03");       /* jae +3 */
+    Bytes(&A, "49 ff c5");    /* inc r13 */
+  }
+  LoopRcx(&A, RTop);
+  Bytes(&A, "49 c7 02 01 00 00 00"); /* mov qword [r10], 1 */
+  Hlt(&A);
+
+  fexmac_thread *Wt = NULL, *Rt = NULL;
+  fexmac_thread_create(Context, &Wt);
+  fexmac_thread_create(Context, &Rt);
+  fexmac_x86_state S = GetState(Rt);
+  S.gpr[RCX] = Tries;
+  SetState(Rt, &S);
+  struct LitmusRun WR = {Wt, Writer, M.StackTop - 0x20000, Qos, {0}}, RR = {Rt, Reader, M.StackTop, Qos, {0}};
+  pthread_t T1, T2;
+  pthread_create(&T1, NULL, LitmusThread, &WR);
+  pthread_create(&T2, NULL, LitmusThread, &RR);
+  pthread_join(T2, NULL);
+  pthread_join(T1, NULL);
+  const uint64_t Bad = GetState(Rt).gpr[R13];
+  Check(WR.Stop.reason == FEXMAC_STOP_HALT && RR.Stop.reason == FEXMAC_STOP_HALT && *LitmusFlag > 1000, "%s: both threads ran (writer reached %" PRIu64 ")",
+        Mode, *LitmusFlag);
+  fexmac_thread_destroy(Wt);
+  fexmac_thread_destroy(Rt);
+  fexmac_context_destroy(Context);
+  return Bad;
+}
+
+static void TestOrderingLitmus(void) {
+  fexmac_install_fault_handlers();
+  const char* T = getenv("HCL_TRIES");
+  const uint64_t Tries = T ? strtoull(T, NULL, 0) : 2000000;
+  const char* Q = getenv("HCL_QOS");
+  const qos_class_t Qos = Q && !strcmp(Q, "background") ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE;
+  const char* Modes = getenv("HCL_MODES");
+  static const char* All[] = {"load", "store", "nested", "syscall"};
+  for (int i = 0; i < 4; ++i) {
+    if (Modes && !strstr(Modes, All[i])) {
+      continue;
+    }
+    const uint64_t N = (i == 2 || i == 3) ? Tries / 4 : Tries;
+    const uint64_t Bad = LitmusOnce(All[i], N, Qos);
+    printf("  LITMUS %s: %" PRIu64 " tries, %" PRIu64 " forbidden outcomes (qos %s)\n", All[i], N, Bad, Q ? Q : "user-interactive");
+    Check(Bad == 0, "%s: no forbidden outcome across the boundary (%" PRIu64 " in %" PRIu64 ")", All[i], Bad, N);
+  }
+}
+
 /* ---- Guest calls ---- */
 
 /* f(a..h) = a + 2b + 3c + 4d + 5e + 6f + 7g + 8h (g and h on the stack); rdx = rdi;
@@ -2282,6 +2469,52 @@ static void TestStopCallRet(void) {
   fexmac_context_destroy(Context);
 }
 
+
+/* The barriers at the boundary while ordering is emulated (fexmac.h, "Order of effects"):
+ * none without TSO, two per host call with it, and once TSODEFERRED switches it on. */
+static void BarrierCase(const fexmac_option* Options, size_t Count, int Expect, int Switch, const char* Name) {
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContextWithOptions(Options, Count, NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, AddHost, NULL);
+  struct Asm A = {M.Code, 0};
+  MovImm(&A, RCX, 1000);
+  const uint64_t Top = Here(&A);
+  Push(&A, RCX);
+  CallTo(&A, P);
+  Pop(&A, RCX);
+  LoopRcx(&A, Top);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  if (Switch) {
+    fexmac_context_mark_memory_shared(Context);
+  }
+  uint64_t H0, G0, H1, G1;
+  fexmac_testing_boundary_barriers(&H0, &G0);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  fexmac_testing_boundary_barriers(&H1, &G1);
+  const uint64_t DH = H1 - H0, DG = G1 - G0;
+  /* 1000 host calls each way, plus the run's own entry and exit. */
+  Check(Stop.reason == FEXMAC_STOP_HALT && (Expect ? DH == 1001 && DG == 1001 : DH == 0 && DG == 0),
+        "%s: %" PRIu64 " barriers into host code, %" PRIu64 " into guest code for 1000 host calls", Name, DH, DG);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+static void TestBoundaryBarriers(void) {
+  fexmac_install_fault_handlers();
+  const fexmac_option Off[] = {{"TSOENABLED", "0"}};
+  BarrierCase(Off, 1, 0, 0, "TSOENABLED=0");
+  BarrierCase(NULL, 0, 1, 0, "the defaults (scalar ordering)");
+  const fexmac_option Tso[] = {{"TSOENABLED", "1"}};
+  BarrierCase(Tso, 1, 1, 0, "TSOENABLED");
+  const fexmac_option Deferred[] = {{"TSOENABLED", "1"}, {"TSODEFERRED", "1"}};
+  BarrierCase(Deferred, 2, 0, 0, "TSODEFERRED, single-threaded (ordering not yet on)");
+  BarrierCase(Deferred, 2, 1, 1, "TSODEFERRED after the switch");
+}
+
 static void TestCallRetAfterNesting(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -2321,6 +2554,7 @@ static const struct Subtest Subtests[] = {
   {"hc-fault-at-call", TestFaultAtCall, 0, NULL, NULL, 0},
   {"candidate-b-stop-state", TestNoExecStopState, 0, NULL, NULL, 0},
   {"hc-fp-mode", TestFPMode, 0, NULL, NULL, 0},
+  {"hc-ordering-litmus", TestOrderingLitmus, 0, NULL, NULL, 0},
   {"hc-cache", TestCache, 0, NULL, NULL, 0},
   {"hc-smc", TestSmc, 0, NULL, NULL, 0},
   {"hc-ordering-deferred", TestOrderingDeferred, 0, NULL, NULL, 0},
@@ -2345,6 +2579,7 @@ static const struct Subtest Subtests[] = {
   {"nest-callret", TestCallRetAfterNesting, 0, NULL, NULL, 0},
   {"nest-code-buffer-switch", TestNestCodeBufferSwitch, 0, NULL, NULL, 0},
   {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
+  {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
 #endif
 };
 
