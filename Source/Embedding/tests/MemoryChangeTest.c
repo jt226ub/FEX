@@ -290,6 +290,24 @@ static void TestUntranslatedProtNone(void) {
   Teardown(&G);
 }
 
+/* Code next to code that was just translated (the translator remembers the executable
+ * range it asked about) made PROT_NONE by the host, never translated, then jumped to. */
+static void TestProtNoneNearTranslated(void) {
+  struct Guest G;
+  SetupGuest(&G, 2 * P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  ReturnValue(G.Code + P16K, 2);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT, "the first page's code ran");
+  mprotect(G.Code + P16K, P16K, PROT_NONE);
+  Stop = RunAt(&G, A(G.Code) + P16K);
+  PrintStop("jump to the next page, made PROT_NONE after the first was translated", &Stop);
+  Check(IsHostRefusedFetch(&Stop, A(G.Code) + P16K), "a guest fetch fault, flagged host-refused (not a crash of the translator)");
+  Teardown(&G);
+}
+
 /* Data the host made PROT_NONE: reported as before, now flagged. */
 static void TestDataProtNone(void) {
   struct Guest G;
@@ -1335,6 +1353,7 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-stress", TestStress, 0, NULL, NULL, 0},
   {"mc-forgot-hlt-protnone", TestHltProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-untranslated-protnone", TestUntranslatedProtNone, 0, NULL, NULL, 0},
+  {"mc-forgot-protnone-near-translated", TestProtNoneNearTranslated, 0, NULL, NULL, 0},
   {"mc-forgot-data-protnone", TestDataProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-stale-rep-protnone", TestStaleRepProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-host-read-message", TestHostReadMessage, -1, "host code read guest address", "wrote", 0},
