@@ -3625,7 +3625,13 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
         auto Src1 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
+#ifdef __APPLE__
+        // Ordered like the RDI side (round 4 review: was a plain load with every ordering
+        // setting on; non-rep cmps already orders both).
+        auto Src2 = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
+#else
         auto Src2 = _LoadMemGPR(Size, Dest_RSI, Size);
+#endif
 
         // We'll calculate PF/AF after the loop, so use them as temporaries here.
         StoreRegister(Core::CPUState::PF_AS_GREG, false, Src1);
