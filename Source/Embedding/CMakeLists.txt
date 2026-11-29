@@ -271,3 +271,13 @@ if (FEXMAC_NASM)
   target_link_libraries(fexmac_example_first_embedder PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
   set_property(TARGET fexmac_example_first_embedder APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
 endif()
+
+# What a caller waits for when guest threads enter new code at once (round 5, 1c). A
+# measurement; Scripts/macos_startup_bench.py builds its guest and runs it.
+add_executable(fexmac_startup_bench tests/StartupBench.c)
+set_target_properties(fexmac_startup_bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_startup_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(fexmac_startup_bench PRIVATE -Wall -Wextra -Werror)
+add_dependencies(fexmac_startup_bench fexmac_bundle)
+target_link_libraries(fexmac_startup_bench PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+set_property(TARGET fexmac_startup_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
