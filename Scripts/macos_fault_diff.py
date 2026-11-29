@@ -45,6 +45,10 @@ CASES = [
     ("std-then-fault", "std\nFAULT: mov rax, [r15]\nrep movsb\nhlt", 0),
     ("std-smc-pushf", "std\nFAULT: mov qword ptr [r15], 1\npushfq\npop rbx\ncld\nhlt", 1),
     ("mmx-then-fault", "movq mm0, rax\nFAULT: mov rbx, [r15]\nhlt", 0),
+    # A fault after emms (round 4 integration: the x87 tags at the fault, and after the
+    # resume, were the ones before the emms with SMCCHECKS none; also on macos/v1).
+    ("mmx-emms-then-fault", "movq mm0, rax\nemms\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("mmx-emms-fld-then-fault", "pcmpeqb mm1, mm1\nemms\nfld1\nFAULT: mov rbx, [r15]\nhlt", 0),
     ("ymm-then-fault", "vpcmpeqb ymm0, ymm0, ymm0\nFAULT: mov rbx, [r15]\nhlt", 0),
     ("ymm-then-store", "vpcmpeqb ymm0, ymm0, ymm0\nFAULT: mov qword ptr [r15], rbx\nhlt", 1),
     ("x87-then-fault", "fld1\nfldpi\nFAULT: mov rbx, [r15]\nhlt", 0),
@@ -424,7 +428,7 @@ def _masked_cases():
         # Bytes masked off on the inaccessible page: maskmovdqu writes only selected bytes,
         # so it must neither fault there nor touch them (it was a 16-byte load, blend, store).
         ("msk-maskmovdqu-off-none", "pcmpeqb xmm1, xmm1\npsrldq xmm1, 8\nlea rdi, [r15-8]\nmaskmovdqu xmm0, xmm1\nFAULT: mov rcx, [r15]\nhlt", 0),
-        ("msk-maskmovq-off-none", "pcmpeqb mm1, mm1\npsrlq mm1, 32\nlea rdi, [r15-4]\nmaskmovq mm0, mm1\nemms\nFAULT: mov rcx, [r15]\nhlt", 0),
+        ("msk-maskmovq-off-none", "pcmpeqb mm1, mm1\npsrlq mm1, 32\nlea rdi, [r15-4]\nmaskmovq mm0, mm1\nFAULT: mov rcx, [r15]\nhlt", 0),
     ]
     return C
 

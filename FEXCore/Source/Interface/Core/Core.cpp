@@ -822,6 +822,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                           (TableInfo >= &X86Tables::X87F64Ops[0] && TableInfo < &X86Tables::X87F64Ops[0] + X86Tables::MAX_X87_TABLE_SIZE))) {
           SawX87 = true;
         }
+        // emms and femms change the x87 tags through the stack pass too (round 4 integration:
+        // a fault after emms reported, and resumed with, the tags before it).
+        if (TableInfo && TableInfo->Name && (std::string_view {TableInfo->Name} == "EMMS" || std::string_view {TableInfo->Name} == "FEMMS")) {
+          SawX87 = true;
+        }
 #else
         Thread->OpDispatcher->FlushRegisterCache(true);
 #endif
