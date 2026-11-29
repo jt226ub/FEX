@@ -1253,6 +1253,124 @@ static void TestStubCodeCache(void) {
   fexmac_context_destroy(Context);
 }
 
+/* ---- cost: what one patch event costs, and running through a stub against the old
+ * in-place form ----
+ *
+ *   fexmac_backpatch_test cost [--qos interactive|background]
+ *
+ * Patch event: a fresh translation of `mov rax, [rdi]` run once aligned (translated, no
+ * fault), then misaligned twice: the first misaligned run takes the fault and patches,
+ * the second runs the patched code; the difference of the two is the patch event (median
+ * of 400). Steady state: PLoop (a misaligned 8-byte load per iteration, 20 million
+ * iterations) through the patched code, against the same loop aligned (no patch), ns per
+ * iteration, median of 7; and rep movsd with string ordering and misaligned elements (1
+ * million elements per run), ns per element. */
+static double Seconds(void) {
+  struct timespec T;
+  clock_gettime(CLOCK_MONOTONIC, &T);
+  return (double)T.tv_sec + (double)T.tv_nsec * 1e-9;
+}
+static int CompareDouble(const void* A, const void* B) {
+  const double X = *(const double*)A, Y = *(const double*)B;
+  return X < Y ? -1 : X > Y;
+}
+static double Median(double* V, int N) {
+  qsort(V, (size_t)N, sizeof(double), CompareDouble);
+  return V[N / 2];
+}
+
+static int RunCost(int argc, char** argv) {
+  qos_class_t Qos = QOS_CLASS_USER_INTERACTIVE;
+  for (int i = 2; i < argc; ++i) {
+    if (!strcmp(argv[i], "--qos") && i + 1 < argc) {
+      Qos = !strcmp(argv[++i], "background") ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE;
+    }
+  }
+  pthread_set_qos_class_self_np(Qos, 0);
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  InstallStubHandler();
+  enum { Events = 400 };
+  fexmac_context* Context = MakeContext(OPT_SCALAR, 0);
+  uint8_t* Code = MapGuestMemory((size_t)Events * 0x100 + 0x4000);
+  uint8_t* Data = MapGuestMemory(0x100000);
+  fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+  double Patch[Events];
+  const uint64_t Faults0 = atomic_load(&AlignmentFaults);
+  for (int e = 0; e < Events; ++e) {
+    uint8_t* C = Code + (size_t)e * 0x100;
+    memcpy(C, PLd64, sizeof(PLd64));
+    double T[3];
+    for (int r = 0; r < 3; ++r) {
+      fexmac_x86_state State = GetState(Thread);
+      State.rip = (uint64_t)(uintptr_t)C;
+      State.gpr[RDI] = (uint64_t)(uintptr_t)Data + (r == 0 ? 16 : 12);
+      SetState(Thread, &State);
+      const double Start = Seconds();
+      (void)Run(Thread);
+      T[r] = Seconds() - Start;
+    }
+    Patch[e] = (T[1] - T[2]) * 1e6;
+  }
+  const uint64_t PatchFaults = atomic_load(&AlignmentFaults) - Faults0;
+  printf("patch event (first misaligned run minus the next): median %.2f us over %d fresh translations (%llu alignment faults)\n",
+         Median(Patch, Events), Events, (unsigned long long)PatchFaults);
+
+  uint8_t* L = Code + (size_t)Events * 0x100;
+  memcpy(L, PLoop, sizeof(PLoop));
+  const uint64_t N = 20000000;
+  for (int Mis = 0; Mis < 2; ++Mis) {
+    double V[7];
+    for (int r = 0; r < 8; ++r) {
+      fexmac_x86_state State = GetState(Thread);
+      State.rip = (uint64_t)(uintptr_t)L;
+      State.gpr[RDI] = (uint64_t)(uintptr_t)Data + (Mis ? 12 : 16);
+      State.gpr[RSI] = (uint64_t)(uintptr_t)Data + 0x1000;
+      State.gpr[RCX] = N;
+      SetState(Thread, &State);
+      const double Start = Seconds();
+      (void)Run(Thread);
+      if (r > 0) {
+        V[r - 1] = (Seconds() - Start) * 1e9 / (double)N;
+      }
+    }
+    printf("load loop, %s: median %.3f ns per iteration (7 runs)\n", Mis ? "misaligned (patched)" : "aligned (not patched)", Median(V, 7));
+  }
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+
+  fexmac_context* SContext = MakeContext(OPT_STRING, 0);
+  fexmac_thread* SThread = CreateThreadAt(SContext, 0, 0);
+  memcpy(L, PMovsd, sizeof(PMovsd));
+  const uint64_t Elements = 1000000;
+  uint8_t* Src = MapGuestMemory(Elements * 4 + 0x1000);
+  uint8_t* Dst = MapGuestMemory(Elements * 4 + 0x1000);
+  for (int Mis = 0; Mis < 2; ++Mis) {
+    double V[7];
+    for (int r = 0; r < 8; ++r) {
+      fexmac_x86_state State = GetState(SThread);
+      State.rip = (uint64_t)(uintptr_t)L;
+      State.gpr[RSI] = (uint64_t)(uintptr_t)Src + (Mis ? 2 : 0);
+      State.gpr[RDI] = (uint64_t)(uintptr_t)Dst + (Mis ? 2 : 0);
+      State.gpr[RCX] = Elements;
+      SetState(SThread, &State);
+      const double Start = Seconds();
+      (void)Run(SThread);
+      if (r > 0) {
+        V[r - 1] = (Seconds() - Start) * 1e9 / (double)Elements;
+      }
+    }
+    printf("rep movsd, string ordering, %s: median %.3f ns per element (7 runs of %llu)\n",
+           Mis ? "elements at 2 mod 4 (one in four crosses 16 bytes: patched)" : "aligned elements", Median(V, 7),
+           (unsigned long long)Elements);
+  }
+  size_t Cpu = 0;
+  pthread_cpu_number_np(&Cpu);
+  printf("ran on CPU %zu at the end (%s)\n", Cpu, Qos == QOS_CLASS_BACKGROUND ? "background" : "user-interactive");
+  fexmac_thread_destroy(SThread);
+  fexmac_context_destroy(SContext);
+  return 0;
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -1266,6 +1384,9 @@ static const struct Subtest Subtests[] = {
 int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "gap")) {
     return RunGap(argc, argv);
+  }
+  if (argc > 1 && !strcmp(argv[1], "cost")) {
+    return RunCost(argc, argv);
   }
   return RunSubtests(argc, argv, Subtests, sizeof(Subtests) / sizeof(Subtests[0]), 600);
 }
