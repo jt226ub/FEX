@@ -43,5 +43,18 @@ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
 // Costs one relaxed load per stored block.
 FEX_DEFAULT_VISIBILITY void SetBlockPlacementForTesting(int Remainder);
 FEX_DEFAULT_VISIBILITY int GetBlockPlacementForTesting();
+
+// The misaligned back-patch through a stub (Arm64.cpp, "The misaligned back-patch through
+// a stub"). Counts since the process started: stubs made, faults that found the stub
+// already made by another thread, and accesses emulated because no stub could be made.
+FEX_DEFAULT_VISIBILITY void GetBackPatchCounts(uint64_t* Made, uint64_t* Reused, uint64_t* Emulated);
+// Tests: called from the fault handler at each step of making a stub (1 stub written,
+// 2 stub's instruction cache synchronised, 3 slot patched, 4 slot's cache synchronised).
+FEX_DEFAULT_VISIBILITY void SetBackPatchTraceForTesting(void (*Fn)(int Step, uintptr_t Address));
+// If PC is the access instruction of a stub (and the stub is the one its site's slot
+// branches to), the site: the ordered access the stub stands for, with the same registers
+// and the same address. Faults in a stub are handled as faults at the site. PC must be
+// in this thread's translated code.
+FEX_DEFAULT_VISIBILITY std::optional<uintptr_t> BackPatchStubSite(FEXCore::Core::InternalThreadState* Thread, uintptr_t PC);
 #endif
 } // namespace FEXCore::ArchHelpers::Arm64

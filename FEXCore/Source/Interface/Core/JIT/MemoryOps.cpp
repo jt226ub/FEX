@@ -1031,6 +1031,16 @@ bool Arm64JITCore::IsBarrierTransparentOp(IR::IROps Op) {
   }
 }
 
+// The NOP slot of an ordered load: on macOS before the load, where the misaligned-access
+// handler turns it into a branch to a stub (ArchHelpers/Arm64.cpp, "The misaligned
+// back-patch through a stub"); a slot after the load cannot send the faulting load itself
+// anywhere. Elsewhere after it, where upstream's handler writes a DMB ISHLD.
+#ifdef __APPLE__
+constexpr bool TSOSlotBeforeLoad = true;
+#else
+constexpr bool TSOSlotBeforeLoad = false;
+#endif
+
 DEF_OP(LoadMemTSO) {
   const auto Op = IROp->C<IR::IROp_LoadMemTSO>();
   const auto OpSize = IROp->Size;
@@ -1056,14 +1066,19 @@ DEF_OP(LoadMemTSO) {
       const auto Dst = GetReg(Node);
       ldapurb(Dst, MemReg, Offset);
     } else {
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       switch (OpSize) {
       case IR::OpSize::i16Bit: ldapurh(Dst, MemReg, Offset); break;
       case IR::OpSize::i32Bit: ldapur(Dst.W(), MemReg, Offset); break;
       case IR::OpSize::i64Bit: ldapur(Dst.X(), MemReg, Offset); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        // Half-barrier once back-patched.
+        nop();
+      }
     }
   } else if (CTX->HostFeatures.SupportsRCPC && Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
@@ -1071,14 +1086,19 @@ DEF_OP(LoadMemTSO) {
       // 8bit load is always aligned to natural alignment
       ldaprb(Dst.W(), MemReg);
     } else {
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       switch (OpSize) {
       case IR::OpSize::i16Bit: ldaprh(Dst.W(), MemReg); break;
       case IR::OpSize::i32Bit: ldapr(Dst.W(), MemReg); break;
       case IR::OpSize::i64Bit: ldapr(Dst.X(), MemReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        // Half-barrier once back-patched.
+        nop();
+      }
     }
   } else if (Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
@@ -1086,14 +1106,19 @@ DEF_OP(LoadMemTSO) {
       // 8bit load is always aligned to natural alignment
       ldarb(Dst, MemReg);
     } else {
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       switch (OpSize) {
       case IR::OpSize::i16Bit: ldarh(Dst, MemReg); break;
       case IR::OpSize::i32Bit: ldar(Dst.W(), MemReg); break;
       case IR::OpSize::i64Bit: ldar(Dst.X(), MemReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        // Half-barrier once back-patched.
+        nop();
+      }
     }
   } else if (Op->Class != IR::RegClass::GPR && UseVectorTSOLRCPC3(OpSize, Op->Align)) {
     // See UseVectorTSOLRCPC3. Never executed.
@@ -1114,23 +1139,39 @@ DEF_OP(LoadMemTSO) {
       SplitTSOAddress(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(OpSize), OpSize, TMP1);
     switch (OpSize) {
     case IR::OpSize::i32Bit:
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       ldapur(TMP2.W(), Base, Imm);
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        nop();
+      }
       fmov(ARMEmitter::Size::i32Bit, Dst.S(), TMP2.W());
       break;
     case IR::OpSize::i64Bit:
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       ldapur(TMP2, Base, Imm);
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        nop();
+      }
       fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP2);
       break;
     case IR::OpSize::i128Bit:
       // Lower half, then upper half; each is an acquire, so the upper half and every
       // later access are ordered after the lower half, and every later access after the
       // upper half.
+      // Each half has its slot (before it on macOS, after it elsewhere).
+      if (TSOSlotBeforeLoad) {
+        nop();
+      }
       ldapur(TMP2, Base, Imm);
       nop();
       ldapur(TMP3, Base, Imm + 8);
-      nop();
+      if (!TSOSlotBeforeLoad) {
+        nop();
+      }
       fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP2);
       ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, TMP3);
       break;
@@ -2317,16 +2358,15 @@ bool Arm64JITCore::EmitRepStringInPlace(bool Copy, bool IsAtomic, size_t Size, A
 
   auto LoadElement = [&](ARMEmitter::XRegister Base) {
     if (IsAtomic) {
+      if (Size != 1) {
+        // The load's slot (TSOSlotBeforeLoad; this function is macOS only).
+        nop();
+      }
       switch (Size) {
       case 1: CTX->HostFeatures.SupportsRCPC ? ldaprb(TMP4.W(), Base) : ldarb(TMP4.W(), Base); break;
       case 2: CTX->HostFeatures.SupportsRCPC ? ldaprh(TMP4.W(), Base) : ldarh(TMP4.W(), Base); break;
       case 4: CTX->HostFeatures.SupportsRCPC ? ldapr(TMP4.W(), Base) : ldar(TMP4.W(), Base); break;
       case 8: CTX->HostFeatures.SupportsRCPC ? ldapr(TMP4, Base) : ldar(TMP4, Base); break;
-      }
-      if (Size != 1) {
-        // Placeholders for backpatching barriers (one per load/store), as the copy below.
-        nop();
-        nop();
       }
     } else {
       switch (Size) {
@@ -2339,13 +2379,13 @@ bool Arm64JITCore::EmitRepStringInPlace(bool Copy, bool IsAtomic, size_t Size, A
   };
   auto StoreElement = [&](ARMEmitter::Register Data) {
     if (IsAtomic) {
-      if (!Copy && Size != 1) {
-        // The slot the misaligned-access handler overwrites with a barrier when it patches
-        // this store (it writes the instruction before a faulting stlr). In a copy the
-        // load's two placeholders come just before. Without it, rep stos{w,d,q} with string
-        // ordering on and an element across 16 bytes had the instruction before the store
-        // replaced: the count-zero test, after which a later rep stos with rcx = 0 ran
-        // until it faulted (found by rep-string-diff-on).
+      if (Size != 1) {
+        // The slot the misaligned-access handler turns into a branch to a stub when this
+        // store faults (it patches the instruction before a faulting stlr). Each load and
+        // store has its own slot just before it (a copy is NOP; LDAPR; NOP; STLR). Without
+        // it, rep stos{w,d,q} with string ordering on and an element across 16 bytes had
+        // the instruction before the store replaced: the count-zero test, after which a
+        // later rep stos with rcx = 0 ran until it faulted (found by rep-string-diff-on).
         nop();
       }
       switch (Size) {
@@ -3170,16 +3210,22 @@ DEF_OP(MemCpy) {
         ldaprb(TMP4.W(), TMP3);
         stlrb(TMP4.W(), TMP2);
       } else {
+        // Placeholders for backpatching (one per load and store): the load's slot
+        // before it on macOS (TSOSlotBeforeLoad), after it elsewhere; the store's
+        // before it.
+        if (TSOSlotBeforeLoad) {
+          nop();
+        }
         switch (OpSize) {
         case 2: ldaprh(TMP4.W(), TMP3); break;
         case 4: ldapr(TMP4.W(), TMP3); break;
         case 8: ldapr(TMP4, TMP3); break;
         default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
         }
-
-        // Placeholders for backpatching barriers (one per load/store)
         nop();
-        nop();
+        if (!TSOSlotBeforeLoad) {
+          nop();
+        }
 
         switch (OpSize) {
         case 2: stlrh(TMP4.W(), TMP2); break;
@@ -3194,16 +3240,22 @@ DEF_OP(MemCpy) {
         ldarb(TMP4.W(), TMP3);
         stlrb(TMP4.W(), TMP2);
       } else {
+        // Placeholders for backpatching (one per load and store): the load's slot
+        // before it on macOS (TSOSlotBeforeLoad), after it elsewhere; the store's
+        // before it.
+        if (TSOSlotBeforeLoad) {
+          nop();
+        }
         switch (OpSize) {
         case 2: ldarh(TMP4.W(), TMP3); break;
         case 4: ldar(TMP4.W(), TMP3); break;
         case 8: ldar(TMP4, TMP3); break;
         default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
         }
-
-        // Placeholders for backpatching barriers (one per load/store)
         nop();
-        nop();
+        if (!TSOSlotBeforeLoad) {
+          nop();
+        }
 
         switch (OpSize) {
         case 2: stlrh(TMP4.W(), TMP2); break;

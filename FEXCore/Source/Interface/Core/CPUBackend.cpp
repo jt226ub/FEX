@@ -378,6 +378,20 @@ namespace CPU {
     *Usable = CurrentCodeBuffer ? CurrentCodeBuffer->UsableSize() : 0;
   }
 
+  uint8_t* CPUBackend::AllocateNearCode(uintptr_t Address, size_t Size) {
+    const auto Holds = [Address](const CodeBuffer& Buffer) {
+      const auto Base = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+      return Address >= Base && Address < Base + Buffer.UsableSize();
+    };
+    CodeBuffer* Buffer = CurrentCodeBuffer && Holds(*CurrentCodeBuffer) ? CurrentCodeBuffer.get() : nullptr;
+    for (size_t i = 0; !Buffer && i < SignalHandlerCodeBuffers.size(); ++i) {
+      if (Holds(*SignalHandlerCodeBuffers[i])) {
+        Buffer = SignalHandlerCodeBuffers[i].get();
+      }
+    }
+    return Buffer ? Buffer->AtomicAllocateBuffer(Size).BufferAllocationOffset : nullptr;
+  }
+
   void CPUBackend::SetCodeBufferUsedForTesting(uint64_t Used) {
     if (CurrentCodeBuffer && Used % 16 == 0 && Used <= CurrentCodeBuffer->UsableSize()) {
       CurrentCodeBuffer->SetUsedForTesting(Used);

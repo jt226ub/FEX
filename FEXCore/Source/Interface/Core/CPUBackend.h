@@ -138,6 +138,10 @@ namespace CPU {
     uintptr_t GetCodeBufferGuard() const;
     void GetCodeBufferUse(uint64_t* Used, uint64_t* Usable) const;
     void SetCodeBufferUsedForTesting(uint64_t Used);
+    // Size bytes (16-aligned) from the code buffer this thread runs from that holds
+    // Address, or null if none holds it or it is full. Lock-free; callable from the fault
+    // handler (the misaligned back-patch's stubs, ArchHelpers/Arm64.cpp).
+    uint8_t* AllocateNearCode(uintptr_t Address, size_t Size);
 #endif
 
     // Updates the CodeBuffer if needed and returns a reference to the old one.
