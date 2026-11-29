@@ -232,21 +232,11 @@ public:
           HostPtr = Entry->HostCode;
         }
       }
-#ifdef __APPLE__
-      // Still under the lock: a resize of L1 puts the entry just found back into it, and
-      // done after the lock was released an invalidation in between (another thread's)
-      // would have discarded the block already, leaving L1 pointing at it untracked.
-      if (HostPtr && DynamicL1Cache()) {
-        UpdateDynamicL1Stats(Thread, Address, HostPtr);
-      }
-#endif
     }
 
-#ifndef __APPLE__
     if (HostPtr && DynamicL1Cache()) {
       UpdateDynamicL1Stats(Thread, Address, HostPtr);
     }
-#endif
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
 
