@@ -719,6 +719,52 @@ std::vector<LitmusTest> MakeTests() {
   Dekker("SB+mfence", "store buffering with mfence between store and load", false);
   Dekker("SB+lock", "store buffering with a locked instruction between store and load", true);
 
+  // From the independent review of round 4 (A9): the failing compare-exchange's OWN read is the
+  // observation. T0: store own slot; lock cmpxchg on the OTHER thread's slot with an
+  // expected value that never matches (fails whether it reads 0 or 1); rax = what it read.
+  // T1: store own slot, mfence, load T0's slot. x86: the locked read cannot pass the
+  // earlier store, so rax 0 and T1's load 0 is forbidden in every mode.
+  for (int V = 0; V < 3; ++V) {
+    static const char* Names[] = {"SB+cmpxchg-fail-read", "SB-sse+cmpxchg-fail-read", "SB-stos+cmpxchg-fail-read"};
+    static const char* Descs[] = {"scalar store, failing lock cmpxchg on the other's flag (its read observed)",
+                                  "movdqu store, failing lock cmpxchg on the other's flag (its read observed)",
+                                  "rep stosq store, failing lock cmpxchg on the other's flag (its read observed)"};
+    LitmusTest t {Names[V], Descs[V], D};
+    t.Reset = {D.X, D.X + 8, D.Y, D.Y + 8};
+    t.Body = [V](Asm& A, int Role) {
+      if (Role == 0) {
+        if (V == 1) {
+          A.MovdquLoad(0, R8, ConstFull);
+          A.MovdquStore(RBX, D.X, 0);
+        } else if (V == 2) {
+          A.Lea(RDI, RBX, D.X);
+          A.MovImm(RAX, 1);
+          A.MovImm(RCX, 1);
+          A.RepStosq();
+        } else {
+          A.StoreImm(RBX, D.X, 1);
+        }
+        A.MovImm(RAX, 5);
+        A.MovImm(RCX, 7);
+        A.LockCmpxchg(RBX, D.Y, RCX);
+        A.Store(R12, 0, RAX);
+      } else {
+        A.StoreImm(RBX, D.Y, 1);
+        A.Mfence();
+        A.Load(RAX, RBX, D.X);
+        A.Store(R12, 0, RAX);
+      }
+    };
+    t.Labels = TwoBitLabels;
+    t.Forbidden = {0};
+    t.Interleaved = {3};
+    t.Off = t.Scalar = Expect::Hold;
+    t.Classify = [](const uint64_t* R0, const uint64_t* R1) {
+      return (R0[0] ? 2 : 0) + (R1[0] ? 1 : 0);
+    };
+    T.push_back(std::move(t));
+  }
+
   // Round 4, task A9: a FAILING lock cmpxchg (and cmpxchg8b/16b) is still a locked
   // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG: "the processor
   // never produces a locked read without also producing a locked write"); a failing
@@ -1325,6 +1371,24 @@ std::vector<LitmusTest> MakeTests() {
       A.Lea(RSP, RBX, D.X);
       A.PopReg(RDX);
       A.Mov(RSP, RDI);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
+  // MP-pop-flag (from the independent review of round 4; fails on macos/v1 with --tso on): the reader pops only the flag into a register, tests it, and then
+  // loads the data through an ordinary base.
+  T.push_back(Stack("MP-pop-flag", "reader pops the flag, tests it, loads the data normally", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Lea(RSP, RBX, D.Y);
+      A.PopReg(RAX);
+      A.Mov(RSP, RDI);
+      A.Test(RAX, RAX);
+      const size_t Z = A.JccFwd(CC_Z);
+      A.Bind(Z);
+      A.Load(RDX, RBX, D.X);
       A.Store(R12, 0, RAX);
       A.Store(R12, 8, RDX);
     }

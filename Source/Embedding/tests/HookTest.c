@@ -923,11 +923,28 @@ static void CountLrcpc3Code(int ForceFeature, int Option, int* Ldapur, int* Stlu
 
 /* Round 4, task A9: a failing lock cmpxchg / cmpxchg8b / cmpxchg16b is a full fence on
  * x86, and a failing CASAL/CASPAL writes nothing (only an acquire load), so the JIT puts a
- * DMB ISH on the failure path. Which order a run would show is up to the chip (this M6 has
- * shown none either way), so the barrier is checked in the code: the guest function
- * branches around the three instructions, the multiblock translator translates them, and
- * the code buffer is searched for each CASAL/CASPAL and a DMB ISH within the next 8 words.
- * Returns the number of CASAL/CASPAL words and how many of them are followed so. */
+ * DMB ISH on the failure path and then does the compare-and-swap again. Which order a run
+ * would show is up to the chip (this M6 has shown none either way), so the translation is
+ * checked: the guest function branches around the three instructions, the multiblock
+ * translator translates them, and each first CASAL/CASPAL in the code buffer must be
+ * followed by exactly the failure path: CASAL; EOR; [LSL]; CBZ to after the retry; DMB ISH;
+ * MOV; the same CASAL. CASPAL; EOR; EOR; CBNZ to the DMB; CBZ to after the B; DMB ISH; MOV;
+ * MOV; the same CASPAL; B. (The review's mutant, a fence on success only, fails this.)
+ * Returns the number of first CASAL/CASPAL words and how many have the sequence. */
+static int IsCasal(uint32_t W) {
+  return (W & 0x3FE0FC00u) == 0x08E0FC00u;
+}
+static int IsCaspal(uint32_t W) {
+  return (W & 0xBFE0FC00u) == 0x0860FC00u;
+}
+/* CBZ/CBNZ (32 or 64 bit): its target index, or -1 if W is not that branch. */
+static int64_t CbTarget(uint32_t W, uint64_t At, int NonZero) {
+  if ((W & 0x7F000000u) != (NonZero ? 0x35000000u : 0x34000000u)) {
+    return -1;
+  }
+  const int32_t Imm19 = (int32_t)(W << 8) >> 13;
+  return (int64_t)At + Imm19;
+}
 static void CountCasFence(int* Cas, int* Fenced, int* Halted) {
   fexmac_install_fault_handlers();
   static const uint8_t Program[] = {
@@ -955,19 +972,34 @@ static void CountCasFence(int* Cas, int* Fenced, int* Halted) {
   const uint64_t Guard = fexmac_testing_code_buffer_guard(Thread);
   *Cas = *Fenced = 0;
   if (Guard && Usable >= Used) {
-    const uint32_t* Words = (const uint32_t*)(uintptr_t)(Guard - Usable);
+    const uint32_t* Wd = (const uint32_t*)(uintptr_t)(Guard - Usable);
     const uint64_t N = Used / 4;
-    for (uint64_t i = 0; i < N; ++i) {
-      const uint32_t W = Words[i];
-      if ((W & 0x3FE0FC00u) == 0x08E0FC00u || (W & 0xBFE0FC00u) == 0x0860FC00u) { /* CASAL*, CASPAL */
-        ++*Cas;
-        for (uint64_t j = i + 1; j < N && j <= i + 8; ++j) {
-          if (Words[j] == 0xD5033BBFu) { /* DMB ISH */
-            ++*Fenced;
-            break;
-          }
-        }
+    for (uint64_t i = 0; i + 12 < N; ++i) {
+      const uint32_t W = Wd[i];
+      if (!IsCasal(W) && !IsCaspal(W)) {
+        continue;
       }
+      if (i >= 2 && (Wd[i - 2] == 0xD5033BBFu || Wd[i - 3] == 0xD5033BBFu)) {
+        continue; /* the retry itself */
+      }
+      ++*Cas;
+      int Ok = 0;
+      if (IsCasal(W)) {
+        uint64_t k = i + 1;
+        Ok = (Wd[k] & 0x7F200000u) == 0x4A000000u; /* EOR (shifted register) */
+        ++k;
+        if ((Wd[k] & 0xFFC00000u) == 0xD3400000u) { /* LSL (UBFM, 64-bit) */
+          ++k;
+        }
+        const int64_t T = CbTarget(Wd[k], k, 0);
+        Ok = Ok && T == (int64_t)k + 4 && Wd[k + 1] == 0xD5033BBFu && (Wd[k + 2] & 0xFFE0FFE0u) == 0xAA0003E0u && Wd[k + 3] == W;
+      } else {
+        Ok = (Wd[i + 1] & 0x7F200000u) == 0x4A000000u && (Wd[i + 2] & 0x7F200000u) == 0x4A000000u &&
+             CbTarget(Wd[i + 3], i + 3, 1) == (int64_t)i + 5 && CbTarget(Wd[i + 4], i + 4, 0) == (int64_t)i + 10 && Wd[i + 5] == 0xD5033BBFu &&
+             (Wd[i + 6] & 0xFFE0FFE0u) == 0xAA0003E0u && (Wd[i + 7] & 0xFFE0FFE0u) == 0xAA0003E0u && Wd[i + 8] == W &&
+             (Wd[i + 9] & 0xFC000000u) == 0x14000000u;
+      }
+      *Fenced += Ok;
     }
   }
   fexmac_thread_destroy(Thread);
@@ -977,8 +1009,8 @@ static void CountCasFence(int* Cas, int* Fenced, int* Halted) {
 static void TestCasFailFenceCode(void) {
   int C, F, H;
   CountCasFence(&C, &F, &H);
-  printf("    CASAL/CASPAL %d, followed by DMB ISH within 8 words %d, halted %d\n", C, F, H);
-  Check(H && C >= 3 && F == C, "every CASAL/CASPAL of lock cmpxchg/cmpxchg8b/cmpxchg16b has a DMB ISH on its failure path (%d of %d)", F, C);
+  printf("    first CASAL/CASPAL %d, with the failure path (DMB ISH, then the same compare-and-swap again) %d, halted %d\n", C, F, H);
+  Check(H && C >= 3 && F == C, "every CASAL/CASPAL of lock cmpxchg/cmpxchg8b/cmpxchg16b has a DMB ISH and a retry on its failure path (%d of %d)", F, C);
 }
 
 static void TestVectorLrcpc3Code(void) {
