@@ -69,6 +69,17 @@ set(FEXMAC_BUNDLE_ARCHIVES
   $<TARGET_FILE:cephes_128bit> $<TARGET_FILE:softfloat_3e> $<TARGET_FILE:rpmalloc>)
 set(FEXMAC_BUNDLE_DEPENDS FEXCore Common JemallocLibs FEXCore_Base cpp-optparse tiny-json fmt xxhash cephes_128bit softfloat_3e rpmalloc
   "${FEXMAC_EXPORTS}" "${FEXMAC_NO_HOOKS_CHECK}" "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake")
+# The prelink runs the compiler driver by hand, so it gets the build's SDK and deployment
+# target by hand too: without them it uses xcrun's default SDK, and with another toolchain
+# (an Xcode leg) the bundle's object is made for another macOS than the rest of the build
+# ("object file ... was built for newer 'macOS' version (28.0) than being linked (26.5)").
+set(FEXMAC_PRELINK_FLAGS -arch arm64)
+if (CMAKE_OSX_SYSROOT)
+  list(APPEND FEXMAC_PRELINK_FLAGS -isysroot "${CMAKE_OSX_SYSROOT}")
+endif()
+if (CMAKE_OSX_DEPLOYMENT_TARGET)
+  list(APPEND FEXMAC_PRELINK_FLAGS "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
 function(fexmac_bundle_from Library Bundle Name)
   set(Stage1 "${CMAKE_CURRENT_BINARY_DIR}/${Name}_stage1.o")
   set(IDSource "${CMAKE_CURRENT_BINARY_DIR}/${Name}_build_id.c")
@@ -77,11 +88,11 @@ function(fexmac_bundle_from Library Bundle Name)
   add_custom_command(
     OUTPUT "${Bundle}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Lib"
-    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Stage1}"
+    COMMAND ${CMAKE_CXX_COMPILER} ${FEXMAC_PRELINK_FLAGS} -nostdlib -r -o "${Stage1}"
       -Wl,-force_load,$<TARGET_FILE:${Library}> ${FEXMAC_BUNDLE_ARCHIVES}
     COMMAND ${CMAKE_COMMAND} -DOBJECT=${Stage1} -DOUTPUT=${IDSource} -P "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake"
-    COMMAND ${CMAKE_C_COMPILER} -arch arm64 -c -o "${IDObject}" "${IDSource}"
-    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Prelinked}" "${Stage1}" "${IDObject}"
+    COMMAND ${CMAKE_C_COMPILER} ${FEXMAC_PRELINK_FLAGS} -c -o "${IDObject}" "${IDSource}"
+    COMMAND ${CMAKE_CXX_COMPILER} ${FEXMAC_PRELINK_FLAGS} -nostdlib -r -o "${Prelinked}" "${Stage1}" "${IDObject}"
       -Wl,-exported_symbols_list,${FEXMAC_EXPORTS}
     COMMAND ${CMAKE_COMMAND} -E rm -f "${Bundle}"
     COMMAND libtool -static -no_warning_for_no_symbols -o "${Bundle}" "${Prelinked}"
