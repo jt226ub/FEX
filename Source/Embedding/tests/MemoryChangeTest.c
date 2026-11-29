@@ -1,0 +1,1345 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * fexmac 2.4: guest memory changed behind the library's back (fexmac_memory_changed,
+ * fexmac_memory_changed_wait, fexmac_memory_limit) and what happens without them. See
+ * "Guest memory changed outside the library" in fexmac.h and
+ * docs/macOS-foreign-memory-design.md. Every subtest is a host program the way an
+ * embedder that manages guest memory itself would be one; nothing here assumes a
+ * particular embedder.
+ */
+#include "TestSupport.h"
+
+#include <inttypes.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define P16K 0x4000ull
+
+/* ---- Helpers ---- */
+
+static void Put(uint8_t** P, const char* Hex) {
+  while (*Hex) {
+    while (*Hex == ' ') {
+      ++Hex;
+    }
+    if (!*Hex) {
+      break;
+    }
+    *(*P)++ = (uint8_t)strtoul(Hex, (char**)&Hex, 16);
+  }
+}
+static void Put32(uint8_t** P, uint32_t V) {
+  memcpy(*P, &V, 4);
+  *P += 4;
+}
+static void Put64(uint8_t** P, uint64_t V) {
+  memcpy(*P, &V, 8);
+  *P += 8;
+}
+/* mov r64, imm64 (rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7). */
+static void MovImm(uint8_t** P, int Reg, uint64_t V) {
+  *(*P)++ = 0x48;
+  *(*P)++ = (uint8_t)(0xB8 + Reg);
+  Put64(P, V);
+}
+static uint64_t A(const void* P) {
+  return (uint64_t)(uintptr_t)P;
+}
+
+/* The host protection of the page holding Address (VM_PROT_* bits), -1 if unmapped. */
+static int HostProt(const void* Address) {
+  mach_vm_address_t Region = A(Address);
+  mach_vm_size_t Size = 0;
+  vm_region_basic_info_data_64_t Info;
+  mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t Object = MACH_PORT_NULL;
+  if (mach_vm_region(mach_task_self(), &Region, &Size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&Info, &Count, &Object) != KERN_SUCCESS ||
+      Region > A(Address)) {
+    return -1;
+  }
+  return Info.protection & (VM_PROT_READ | VM_PROT_WRITE);
+}
+static const char* ProtName(int Prot) {
+  return Prot < 0 ? "unmapped" : Prot == 3 ? "RW" : Prot == 1 ? "R" : Prot == 0 ? "NONE" : "?";
+}
+
+static uint64_t NowNs(void) {
+  struct timespec T;
+  clock_gettime(CLOCK_MONOTONIC, &T);
+  return (uint64_t)T.tv_sec * 1000000000ull + (uint64_t)T.tv_nsec;
+}
+
+struct Guest {
+  uint8_t* Code;  /* CodeSize bytes */
+  size_t CodeSize;
+  uint8_t* Data;  /* 16K */
+  uint8_t* Stack; /* 64K */
+  uint64_t StackTop;
+  fexmac_context* Context;
+  fexmac_thread* Thread;
+};
+
+static void MapGuest(struct Guest* G, size_t CodeSize) {
+  memset(G, 0, sizeof(*G));
+  G->CodeSize = CodeSize;
+  G->Code = MapGuestMemory(CodeSize);
+  G->Data = MapGuestMemory(P16K);
+  G->Stack = MapGuestMemory(0x10000);
+  G->StackTop = A(G->Stack) + 0x10000 - 64;
+}
+static void RegisterGuest(struct Guest* G) {
+  CheckResult(fexmac_memory_map(G->Context, A(G->Code), G->CodeSize, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK,
+              "register code (RWX)");
+  CheckResult(fexmac_memory_map(G->Context, A(G->Data), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "register data");
+  CheckResult(fexmac_memory_map(G->Context, A(G->Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "register stack");
+}
+static void SetupGuest(struct Guest* G, size_t CodeSize, const fexmac_option* Options, size_t Count) {
+  MapGuest(G, CodeSize);
+  fexmac_install_fault_handlers();
+  G->Context = CreateContextWithOptions(Options, Count, NULL, NULL);
+}
+static fexmac_stop RunFrom(fexmac_thread* Thread, uint64_t Rip, uint64_t Rsp) {
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = Rip;
+  S.gpr[RSP] = Rsp;
+  SetState(Thread, &S);
+  return Run(Thread);
+}
+static fexmac_stop RunAt(struct Guest* G, uint64_t Rip) {
+  return RunFrom(G->Thread, Rip, G->StackTop);
+}
+static void Teardown(struct Guest* G) {
+  if (G->Thread) {
+    fexmac_thread_destroy(G->Thread);
+  }
+  fexmac_context_destroy(G->Context);
+}
+
+/* mov eax, imm32; hlt */
+static void ReturnValue(uint8_t* At, uint32_t Value) {
+  At[0] = 0xB8;
+  memcpy(At + 1, &Value, 4);
+  At[5] = 0xF4;
+}
+/* mov eax, imm32; syscall (a stop without reading the code bytes) */
+static void ReturnValueSyscall(uint8_t* At, uint32_t Value) {
+  At[0] = 0xB8;
+  memcpy(At + 1, &Value, 4);
+  At[5] = 0x0F;
+  At[6] = 0x05;
+}
+
+static int IsHostRefusedFetch(const fexmac_stop* Stop, uint64_t Rip) {
+  return Stop->reason == FEXMAC_STOP_GUEST_FAULT && Stop->trap_number == 14 && Stop->access == FEXMAC_ACCESS_EXECUTE &&
+         Stop->instruction_address == Rip && Stop->fault_address == Rip && Stop->signal == SIGBUS && Stop->si_code == BUS_ADRERR &&
+         (Stop->error_code & FEXMAC_PF_INSTRUCTION) && (Stop->error_code & FEXMAC_PF_PRESENT) && Stop->reserved == FEXMAC_FAULT_HOST_REFUSED;
+}
+static void PrintStop(const char* What, const fexmac_stop* S) {
+  printf("  %s: stop %d at %#" PRIx64 ", signal %d, si_code %d, trap %u, error %#x, fault %#" PRIx64 ", access %u, reserved %u\n", What, S->reason,
+         S->instruction_address, S->signal, S->si_code, S->trap_number, S->error_code, S->fault_address, S->access, S->reserved);
+}
+
+/* ======================================================================================
+ * Same thread, between runs: raw mprotect, mmap over registered code, munmap, PROT_NONE.
+ * ====================================================================================== */
+
+static void TestMprotectSameThread(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 1, "first run: 1");
+  Check(HostProt(G.Code) == 1, "the library write-protected the translated code page (host %s)", ProtName(HostProt(G.Code)));
+  Check(mprotect(G.Code, P16K, PROT_READ | PROT_WRITE) == 0, "raw mprotect(RW) on it");
+  ReturnValue(G.Code, 2);
+  CheckResult(fexmac_memory_changed(G.Context, A(G.Code), 6), FEXMAC_OK, "fexmac_memory_changed (unaligned range)");
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 2, "after the announcement the new code runs (%" PRIu64 ")",
+        GetState(G.Thread).gpr[RAX]);
+  /* Self-modifying-code detection works there again: the guest rewrites its own code
+   * (the embedder writes that program first, announcing it as before). */
+  Check(mprotect(G.Code, P16K, PROT_READ | PROT_WRITE) == 0, "raw mprotect(RW) to write more code");
+  uint8_t* P = G.Code + 0x100;
+  Put(&P, "c6 05");
+  const int32_t Disp = (int32_t)((int64_t)A(G.Code + 1) - (int64_t)A(P + 5));
+  memcpy(P, &Disp, 4);
+  P += 4;
+  Put(&P, "03");
+  MovImm(&P, RAX, A(G.Code));
+  Put(&P, "ff e0");
+  fexmac_memory_changed(G.Context, A(G.Code) + 0x100, 0x100);
+  const uint64_t Writes = fexmac_memory_code_write_count(G.Context);
+  Stop = RunAt(&G, A(G.Code) + 0x100);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 3, "the guest's own rewrite is seen: 3 (got %" PRIu64 ")",
+        GetState(G.Thread).gpr[RAX]);
+  Check(fexmac_memory_code_write_count(G.Context) > Writes, "and handled as a code write (self-modifying-code detection is back)");
+  /* A thread created after an announcement never ran: its first run is a safe point. */
+  Check(mprotect(G.Code, P16K, PROT_READ | PROT_WRITE) == 0, "raw mprotect(RW) again");
+  ReturnValue(G.Code, 4);
+  fexmac_memory_changed(G.Context, A(G.Code), P16K);
+  fexmac_thread* Second = NULL;
+  fexmac_thread_create(G.Context, &Second);
+  Stop = RunFrom(Second, A(G.Code), G.StackTop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Second).gpr[RAX] == 4, "a thread created after the announcement runs the new code (%" PRIu64 ")",
+        GetState(Second).gpr[RAX]);
+  fexmac_thread_destroy(Second);
+  Teardown(&G);
+}
+
+static void TestMmapSameThread(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValueSyscall(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_SYSCALL && GetState(G.Thread).gpr[RAX] == 1, "first run: 1");
+  uint8_t* New = mmap(G.Code, P16K, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  Check(New == G.Code, "raw mmap(MAP_FIXED) of new memory over the registered code");
+  ReturnValueSyscall(G.Code, 9);
+  CheckResult(fexmac_memory_changed(G.Context, A(G.Code), P16K), FEXMAC_OK, "fexmac_memory_changed");
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_SYSCALL && GetState(G.Thread).gpr[RAX] == 9, "the new mapping's code runs: 9 (got %" PRIu64 ")",
+        GetState(G.Thread).gpr[RAX]);
+  Teardown(&G);
+}
+
+static void TestMunmapSameThread(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValueSyscall(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_SYSCALL && GetState(G.Thread).gpr[RAX] == 1, "first run: 1");
+  Check(munmap(G.Code, P16K) == 0, "raw munmap of the translated code");
+  CheckResult(fexmac_memory_changed(G.Context, A(G.Code), P16K), FEXMAC_OK, "fexmac_memory_changed");
+  Stop = RunAt(&G, A(G.Code));
+  PrintStop("after munmap and the announcement", &Stop);
+  Check(IsHostRefusedFetch(&Stop, A(G.Code)), "an instruction fetch fault at the code, flagged host-refused (registered, gone in the host)");
+  Check(GetState(G.Thread).rip == A(G.Code), "state at the faulting fetch");
+  Teardown(&G);
+}
+
+static void TestProtNoneSameThread(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT, "first run");
+  Check(mprotect(G.Code, P16K, PROT_NONE) == 0, "raw mprotect(NONE) on the translated code");
+  CheckResult(fexmac_memory_changed(G.Context, A(G.Code), P16K), FEXMAC_OK, "fexmac_memory_changed");
+  Stop = RunAt(&G, A(G.Code));
+  PrintStop("after PROT_NONE and the announcement", &Stop);
+  Check(IsHostRefusedFetch(&Stop, A(G.Code)), "an instruction fetch fault at the first instruction (x86 faults on the fetch)");
+  Check(HostProt(G.Code) == 0, "the embedder's PROT_NONE stands (host %s)", ProtName(HostProt(G.Code)));
+  Check(mprotect(G.Code, P16K, PROT_READ | PROT_WRITE) == 0, "made accessible again");
+  ReturnValue(G.Code, 5);
+  fexmac_memory_changed(G.Context, A(G.Code), P16K);
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 5, "then the new code runs: 5");
+  Teardown(&G);
+}
+
+/* ======================================================================================
+ * Without an announcement: no process death, no misreported fault.
+ * ====================================================================================== */
+
+/* hlt on a page the host made PROT_NONE after it was translated (the round 4 G0 case
+ * that killed the process): the library needs the instruction's byte. */
+static void TestHltProtNone(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  RunAt(&G, A(G.Code));
+  mprotect(G.Code, P16K, PROT_NONE);
+  const fexmac_stop Stop = RunAt(&G, A(G.Code));
+  PrintStop("stale hlt on a PROT_NONE page", &Stop);
+  const fexmac_x86_state S = GetState(G.Thread);
+  Check(IsHostRefusedFetch(&Stop, A(G.Code) + 5), "a guest fetch fault at the hlt (x86 would fault fetching it), flagged host-refused");
+  Check(S.rip == A(G.Code) + 5 && S.gpr[RAX] == 1, "state exact at the hlt (rip %#" PRIx64 ", rax %" PRIu64 ")", S.rip, S.gpr[RAX]);
+  Teardown(&G);
+}
+
+/* Code the host made PROT_NONE before the library ever translated it. */
+static void TestUntranslatedProtNone(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  mprotect(G.Code, P16K, PROT_NONE);
+  const fexmac_stop Stop = RunAt(&G, A(G.Code));
+  PrintStop("jump into registered code the host made PROT_NONE", &Stop);
+  Check(IsHostRefusedFetch(&Stop, A(G.Code)), "a guest fetch fault, flagged host-refused (not a crash of the translator)");
+  Teardown(&G);
+}
+
+/* Data the host made PROT_NONE: reported as before, now flagged. */
+static void TestDataProtNone(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  uint8_t* P = G.Code;
+  MovImm(&P, RCX, A(G.Data));
+  Put(&P, "48 8b 01 f4");
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  mprotect(G.Data, P16K, PROT_NONE);
+  for (int i = 0; i < 2; ++i) {
+    const fexmac_stop Stop = RunAt(&G, A(G.Code));
+    PrintStop("load from data the host made PROT_NONE", &Stop);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.signal == SIGBUS && Stop.si_code == BUS_ADRERR && (Stop.error_code & FEXMAC_PF_PRESENT) &&
+            Stop.reserved == FEXMAC_FAULT_HOST_REFUSED && Stop.fault_address == A(G.Data) && Stop.instruction_address == A(G.Code) + 10,
+          "SIGBUS BUS_ADRERR at the load, flagged host-refused");
+  }
+  Teardown(&G);
+}
+
+/* A stale rep stos on a code page the host made PROT_NONE, faulting on its data: the
+ * library reads the instruction's bytes to compute x86's fault address. */
+static void TestStaleRepProtNone(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  uint8_t* P = G.Code;
+  MovImm(&P, RDI, A(G.Data));
+  MovImm(&P, RCX, 64);
+  Put(&P, "b0 07 f3 aa f4"); /* mov al, 7; rep stosb; hlt */
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && G.Data[63] == 7, "first run stores");
+  CheckResult(fexmac_memory_protect(G.Context, A(G.Data), P16K, FEXMAC_PROT_READ), FEXMAC_OK, "data made read-only for the guest");
+  mprotect(G.Code, P16K, PROT_NONE);
+  Stop = RunAt(&G, A(G.Code));
+  PrintStop("stale rep stosb on a PROT_NONE code page", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.signal == SIGSEGV && Stop.si_code == SEGV_ACCERR && Stop.fault_address == A(G.Data) &&
+          Stop.instruction_address == A(G.Code) + 22,
+        "the data fault is the guest's, at the rep stosb (the process lives)");
+  Teardown(&G);
+}
+
+/* Host code reading a page that holds translated code and that the host made
+ * inaccessible: the process dies, and the message says read, not write. */
+static void TestHostReadMessage(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  ReturnValue(G.Code, 1);
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  RunAt(&G, A(G.Code));
+  mprotect(G.Code, P16K, PROT_NONE);
+  volatile uint8_t Byte = *(volatile uint8_t*)(G.Code + 5);
+  printf("  not reached (%u)\n", Byte);
+}
+
+/* ======================================================================================
+ * Another thread, while the guest runs: linked blocks, a loop back-edge and a predicted
+ * return (MULTIBLOCK), with and without fexmac_memory_changed_wait, and from a signal
+ * handler that interrupts the guest on that page.
+ *
+ * The guest loops:  loop: call f; mov dword [rdi], IMM; inc qword [rdi+8];
+ *                         cmp qword [rdi+16], 0; je loop; hlt
+ *                   f (another host page): ret
+ * The host changes IMM (raw mprotect, write) and announces it. Fresh code stores the new
+ * IMM; any other value seen after the guarantee is stale code running.
+ * ====================================================================================== */
+
+static const fexmac_option MultiblockOption[] = {{"MULTIBLOCK", "1"}};
+static const fexmac_option TSODeferredOptions[] = {{"MULTIBLOCK", "1"}, {"TSODEFERRED", "1"}};
+
+struct LoopGuest {
+  struct Guest G;
+  uint8_t* Imm;
+  pthread_t Runner;
+  volatile uint32_t* Value; /* data[0] */
+  volatile uint64_t* Count; /* data[8] */
+  volatile uint64_t* Done;  /* data[16] */
+  fexmac_stop Stop;
+};
+
+static void WriteLoop(struct LoopGuest* L, uint32_t Value) {
+  uint8_t* P = L->G.Code;
+  MovImm(&P, RDI, A(L->G.Data));
+  uint8_t* Loop = P;
+  /* call f, f at Code + 0x4000 */
+  const int32_t Rel = (int32_t)((int64_t)A(L->G.Code + 0x4000) - (int64_t)A(P + 5));
+  Put(&P, "e8");
+  Put32(&P, (uint32_t)Rel);
+  Put(&P, "c7 07");
+  L->Imm = P;
+  Put32(&P, Value);
+  Put(&P, "48 ff 47 08 48 83 7f 10 00");
+  Put(&P, "74");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  L->G.Code[0x4000] = 0xC3;
+}
+
+static void* LoopRunner(void* Arg) {
+  struct LoopGuest* L = Arg;
+  L->Stop = RunAt(&L->G, A(L->G.Code));
+  return NULL;
+}
+
+static void StartLoop(struct LoopGuest* L, const fexmac_option* Options, size_t Count) {
+  SetupGuest(&L->G, 2 * P16K, Options, Count);
+  WriteLoop(L, 1);
+  RegisterGuest(&L->G);
+  fexmac_thread_create(L->G.Context, &L->G.Thread);
+  L->Value = (volatile uint32_t*)L->G.Data;
+  L->Count = (volatile uint64_t*)(L->G.Data + 8);
+  L->Done = (volatile uint64_t*)(L->G.Data + 16);
+  pthread_create(&L->Runner, NULL, LoopRunner, L);
+  const uint64_t Start = NowNs();
+  while (*L->Count < 1000 && NowNs() - Start < 5000000000ull) {
+    sched_yield();
+  }
+  Check(*L->Count >= 1000, "the guest loop runs (%" PRIu64 " iterations)", *L->Count);
+}
+
+static void StopLoop(struct LoopGuest* L) {
+  *L->Done = 1;
+  pthread_join(L->Runner, NULL);
+  Check(L->Stop.reason == FEXMAC_STOP_HALT, "the loop ends at its hlt (stop %d)", L->Stop.reason);
+  Teardown(&L->G);
+}
+
+/* Change IMM to Value from this thread: the page is write-protected by the library for
+ * its translated code, so a raw mprotect first (the embedder's own change). */
+static void ChangeImm(struct LoopGuest* L, uint32_t Value) {
+  mprotect(L->G.Code, P16K, PROT_READ | PROT_WRITE);
+  memcpy(L->Imm, &Value, 4);
+}
+
+/* After the guarantee: the value must become Value and nothing else may be stored. */
+static int WatchValue(struct LoopGuest* L, uint32_t Value, int ZeroFirst, uint64_t* StaleSeen, uint64_t* NsToNew) {
+  if (ZeroFirst) {
+    *L->Value = 0;
+  }
+  const uint64_t Start = NowNs();
+  uint64_t SeenNew = 0;
+  int Polls = 0;
+  for (;;) {
+    const uint32_t V = *L->Value;
+    if (V == Value) {
+      if (!SeenNew) {
+        SeenNew = NowNs();
+        *NsToNew = SeenNew - Start;
+      }
+    } else if (SeenNew || (ZeroFirst && V != 0)) {
+      /* Zero is the host's own reset; with it any other value is stale code. After the
+       * new value was seen once, nothing else may appear in either variant. */
+      ++*StaleSeen;
+    }
+    if (SeenNew && ++Polls > 20000) {
+      return 1;
+    }
+    if (NowNs() - Start > 3000000000ull) {
+      return SeenNew != 0;
+    }
+  }
+}
+
+static void LoopFromOtherThread(const fexmac_option* Options, size_t Count, int Wait, int Cycles) {
+  struct LoopGuest L;
+  memset(&L, 0, sizeof(L));
+  StartLoop(&L, Options, Count);
+  uint64_t Stale = 0, Missing = 0, Worst = 0, Total = 0;
+  for (int i = 0; i < Cycles; ++i) {
+    const uint32_t Value = 1000 + (uint32_t)i;
+    ChangeImm(&L, Value);
+    fexmac_memory_changed(L.G.Context, A(L.G.Code), P16K);
+    if (Wait) {
+      CheckResult(fexmac_memory_changed_wait(L.G.Context), FEXMAC_OK, i == 0 ? "fexmac_memory_changed_wait" : "(again)");
+    }
+    uint64_t Ns = 0;
+    /* With the wait, no stale store may follow it, so the host's reset to 0 can only be
+     * overwritten by the new value. Without, stale code may run for a short time, until
+     * the thread's next safe point, but never after the new value was stored once. */
+    if (!WatchValue(&L, Value, Wait, &Stale, &Ns)) {
+      if (++Missing >= 3) {
+        printf("  cycle %d: the new code never ran, three times; giving up\n", i);
+        Cycles = i + 1;
+        break;
+      }
+    }
+    Total += Ns;
+    if (Ns > Worst) {
+      Worst = Ns;
+    }
+  }
+  printf("  %d changes: new code seen after %.1f us on average (worst %.1f us), stale stores after the guarantee %" PRIu64 ", never new %" PRIu64 "\n",
+         Cycles, Total / 1000.0 / Cycles, Worst / 1000.0, Stale, Missing);
+  Check(Missing == 0, "every change reached the running thread");
+  Check(Stale == 0, "no stale code ran after the guarantee (%s)", Wait ? "after fexmac_memory_changed_wait" : "after the first fresh store");
+  StopLoop(&L);
+}
+static void TestOtherThreadWait(void) {
+  LoopFromOtherThread(MultiblockOption, 1, 1, 200);
+}
+static void TestOtherThreadNoWait(void) {
+  LoopFromOtherThread(MultiblockOption, 1, 0, 200);
+}
+static void TestOtherThreadNoMultiblock(void) {
+  LoopFromOtherThread(NULL, 0, 1, 100);
+}
+static void TestOtherThreadTSODeferred(void) {
+  LoopFromOtherThread(TSODeferredOptions, 2, 1, 100);
+}
+
+/* From a signal handler on the guest's own host thread, interrupting guest code on the
+ * changed page. */
+static struct LoopGuest* SignalLoop;
+static _Atomic uint32_t SignalValue, SignalDone;
+static void ChangeFromSignal(int Signal) {
+  (void)Signal;
+  const uint32_t Value = atomic_load(&SignalValue);
+  ChangeImm(SignalLoop, Value);
+  fexmac_memory_changed(SignalLoop->G.Context, A(SignalLoop->G.Code), P16K);
+  atomic_store(&SignalDone, Value);
+}
+static void TestFromSignalHandler(void) {
+  struct LoopGuest L;
+  memset(&L, 0, sizeof(L));
+  SignalLoop = &L;
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_handler = ChangeFromSignal;
+  sigaction(SIGUSR1, &Action, NULL);
+  StartLoop(&L, MultiblockOption, 1);
+  uint64_t Stale = 0, Missing = 0;
+  const int Cycles = 100;
+  for (int i = 0; i < Cycles; ++i) {
+    const uint32_t Value = 5000 + (uint32_t)i;
+    atomic_store(&SignalValue, Value);
+    pthread_kill(L.Runner, SIGUSR1);
+    while (atomic_load(&SignalDone) != Value) {
+      sched_yield();
+    }
+    fexmac_memory_changed_wait(L.G.Context);
+    uint64_t Ns = 0;
+    if (!WatchValue(&L, Value, 1, &Stale, &Ns) && ++Missing >= 3) {
+      printf("  the new code never ran, three times; giving up\n");
+      break;
+    }
+  }
+  printf("  %d changes from a signal handler on the guest's thread: stale after the wait %" PRIu64 ", never new %" PRIu64 "\n", Cycles, Stale, Missing);
+  Check(Missing == 0 && Stale == 0, "every change announced from the signal handler took effect, none stale after the wait");
+  StopLoop(&L);
+}
+
+/* ======================================================================================
+ * The embedder's write-watch: every guest write to a watched page reaches its handler.
+ * ====================================================================================== */
+
+enum { WatchPages = 11 }; /* data pages; the code page is watched too */
+static uint8_t* WatchRegion; /* 2 * WatchPages host pages: unwatched, watched, ... */
+static uint8_t* WatchCode;
+static fexmac_context* WatchContext;
+static volatile int WatchHits[WatchPages + 1];
+static volatile int WatchStray;
+static volatile uint64_t WatchAddress[WatchPages + 1];
+static struct sigaction WatchPrevious[2];
+static int WatchLiftWith = 1; /* 1: fexmac_memory_limit, 0: raw mprotect (today) */
+
+static uint8_t* Watched(int K) {
+  return WatchRegion + (2 * (size_t)K + 1) * P16K;
+}
+
+static int WatchedIndex(uint64_t Address) {
+  for (int K = 0; K < WatchPages; ++K) {
+    if (Address >= A(Watched(K)) && Address < A(Watched(K)) + P16K) {
+      return K;
+    }
+  }
+  if (Address >= A(WatchCode) && Address < A(WatchCode) + P16K) {
+    return WatchPages;
+  }
+  return -1;
+}
+
+static void Lift(void* Page) {
+  if (WatchLiftWith) {
+    fexmac_memory_limit(WatchContext, A(Page), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  } else {
+    mprotect(Page, P16K, PROT_READ | PROT_WRITE);
+  }
+}
+static void Arm(void* Page) {
+  if (WatchLiftWith) {
+    fexmac_memory_limit(WatchContext, A(Page), P16K, FEXMAC_PROT_READ);
+  } else {
+    mprotect(Page, P16K, PROT_READ);
+  }
+}
+
+static void WatchHandler(int Signal, siginfo_t* Info, void* Context) {
+  const uint64_t Address = A(Info->si_addr);
+  const int K = WatchedIndex(Address);
+  if (K >= 0) {
+    WatchHits[K] += 1;
+    WatchAddress[K] = Address;
+    Lift(K == WatchPages ? WatchCode : Watched(K));
+    return;
+  }
+  ++WatchStray;
+  struct sigaction* Prev = &WatchPrevious[Signal == SIGBUS];
+  if (Prev->sa_flags & SA_SIGINFO) {
+    Prev->sa_sigaction(Signal, Info, Context);
+  } else {
+    signal(Signal, SIG_DFL);
+  }
+}
+static void HostOwnsWatchHandler(int Signal, siginfo_t* Info, void* Context) {
+  if (fexmac_handle_fault(Signal, Info, Context)) {
+    return;
+  }
+  WatchHandler(Signal, Info, Context);
+}
+
+/* The guest program: one write of each kind into each watched page, then a rewrite of
+ * its own code on the watched code page, then hlt. Expected memory is checked after. */
+static uint8_t* WriteWatchProgram(uint8_t* Code, uint8_t* Source) {
+  uint8_t* P = Code;
+  /* 0: plain store */
+  MovImm(&P, RCX, A(Watched(0)) + 0x100);
+  Put(&P, "48 c7 01 01 00 00 00"); /* mov qword [rcx], 1 */
+  /* 1: misaligned store (8 bytes at +0x10F) */
+  MovImm(&P, RCX, A(Watched(1)) + 0x10F);
+  Put(&P, "48 c7 01 02 00 00 00");
+  /* 2: rep stosb crossing from the unwatched page into the watched one */
+  MovImm(&P, RDI, A(Watched(2)) - 0x10);
+  MovImm(&P, RCX, 0x40);
+  Put(&P, "b0 03 f3 aa"); /* mov al, 3; rep stosb */
+  /* 3: rep movsq crossing in */
+  MovImm(&P, RSI, A(Source));
+  MovImm(&P, RDI, A(Watched(3)) - 0x18);
+  MovImm(&P, RCX, 8);
+  Put(&P, "f3 48 a5");
+  /* 4: 16-byte vector store */
+  MovImm(&P, RCX, A(Source));
+  Put(&P, "f3 0f 6f 01"); /* movdqu xmm0, [rcx] */
+  MovImm(&P, RCX, A(Watched(4)) + 0x200);
+  Put(&P, "f3 0f 7f 01"); /* movdqu [rcx], xmm0 */
+  /* 5: atomic (lock xadd) */
+  MovImm(&P, RCX, A(Watched(5)) + 0x40);
+  MovImm(&P, RBX, 5);
+  Put(&P, "f0 48 0f c1 19");
+  /* 6: misaligned atomic across 16 bytes (the alignment-fault path) */
+  MovImm(&P, RCX, A(Watched(6)) + 0x0C);
+  Put(&P, "f0 48 83 01 01"); /* lock add qword [rcx], 1 */
+  /* 7: push onto a stack in the watched page */
+  Put(&P, "48 89 e5");    /* mov rbp, rsp */
+  MovImm(&P, RSP, A(Watched(7)) + 0x1000);
+  MovImm(&P, RAX, 0x7777);
+  Put(&P, "50");          /* push rax */
+  Put(&P, "48 89 ec");    /* mov rsp, rbp */
+  /* 8: misaligned 8-byte store across the page boundary into the watched page */
+  MovImm(&P, RCX, A(Watched(8)) - 4);
+  MovImm(&P, RAX, 0x0807060504030201ull);
+  Put(&P, "48 89 01");
+  /* 9: 16-byte vector store across into the watched page */
+  MovImm(&P, RCX, A(Watched(9)) - 8);
+  Put(&P, "f3 0f 7f 01");
+  /* 10: 32-byte AVX store across into the watched page */
+  MovImm(&P, RCX, A(Source));
+  Put(&P, "c5 fe 6f 01"); /* vmovdqu ymm0, [rcx] */
+  MovImm(&P, RCX, A(Watched(10)) - 16);
+  Put(&P, "c5 fe 7f 01"); /* vmovdqu [rcx], ymm0 */
+  /* The code page: rewrite the immediate of the mov edx below (0x11 -> 0x22). */
+  uint8_t* Patch = P;
+  MovImm(&P, RCX, 0);
+  Put(&P, "c6 01 22"); /* mov byte [rcx], 0x22 */
+  uint8_t* Target = P;
+  Put(&P, "ba 11 00 00 00 f4"); /* mov edx, 0x11; hlt */
+  const uint64_t ImmAddress = A(Target) + 1;
+  memcpy(Patch + 2, &ImmAddress, 8);
+  return P;
+}
+
+static void CheckWatchedMemory(const uint8_t* Source) {
+  uint64_t Q;
+  memcpy(&Q, Watched(0) + 0x100, 8);
+  Check(Q == 1, "plain store done");
+  memcpy(&Q, Watched(1) + 0x10F, 8);
+  Check(Q == 2, "misaligned store done");
+  int Stos = 1;
+  for (int i = -0x10; i < 0x30; ++i) {
+    Stos &= Watched(2)[i] == 3;
+  }
+  Check(Stos && Watched(2)[0x30] == 0, "rep stosb done exactly");
+  Check(memcmp(Watched(3) - 0x18, Source, 64) == 0, "rep movsq done exactly");
+  Check(memcmp(Watched(4) + 0x200, Source, 16) == 0, "vector store done");
+  memcpy(&Q, Watched(5) + 0x40, 8);
+  Check(Q == 5, "lock xadd done");
+  memcpy(&Q, Watched(6) + 0x0C, 8);
+  Check(Q == 1, "misaligned lock add done (%" PRIu64 ")", Q);
+  memcpy(&Q, Watched(7) + 0xFF8, 8);
+  Check(Q == 0x7777, "push done");
+  memcpy(&Q, Watched(8) - 4, 8);
+  Check(Q == 0x0807060504030201ull, "store across the page boundary done");
+  Check(memcmp(Watched(9) - 8, Source, 16) == 0, "vector store across done");
+  Check(memcmp(Watched(10) - 16, Source, 32) == 0, "32-byte store across done");
+}
+
+static void WriteWatch(int HostOwns) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = HostOwns ? HostOwnsWatchHandler : WatchHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, &WatchPrevious[0]);
+  sigaction(SIGBUS, &Action, &WatchPrevious[1]);
+  struct Guest G;
+  MapGuest(&G, P16K);
+  if (!HostOwns) {
+    fexmac_install_fault_handlers();
+  }
+  G.Context = WatchContext = CreateContext(NULL, NULL);
+  WatchRegion = MapGuestMemory(2 * WatchPages * P16K);
+  WatchCode = G.Code;
+  uint8_t* Source = G.Data + 0x1000;
+  for (int i = 0; i < 64; ++i) {
+    Source[i] = (uint8_t)(0xA0 + i);
+  }
+  WriteWatchProgram(G.Code, Source);
+  RegisterGuest(&G);
+  CheckResult(fexmac_memory_map(G.Context, A(WatchRegion), 2 * WatchPages * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK,
+              "register the watched region");
+  fexmac_thread_create(G.Context, &G.Thread);
+  for (int Round = 0; Round < 3; ++Round) {
+    memset(WatchRegion, 0, 2 * WatchPages * P16K);
+    memset((void*)WatchHits, 0, sizeof(WatchHits));
+    WatchStray = 0;
+    for (int K = 0; K < WatchPages; ++K) {
+      Arm(Watched(K));
+    }
+    Arm(WatchCode);
+    const uint64_t CodeWrites = fexmac_memory_code_write_count(G.Context);
+    const fexmac_stop Stop = RunAt(&G, A(G.Code));
+    PrintStop("watched run", &Stop);
+    int Total = 0, Exact = 1, InPage = 1;
+    for (int K = 0; K <= WatchPages; ++K) {
+      Total += WatchHits[K];
+      Exact &= WatchHits[K] == 1;
+      if (WatchHits[K] && WatchedIndex(WatchAddress[K]) != K) {
+        InPage = 0;
+      }
+      printf("  round %d page %d: %d fault(s), last at %#" PRIx64 "\n", Round, K, WatchHits[K], WatchAddress[K]);
+    }
+    Check(Stop.reason == FEXMAC_STOP_HALT, "round %d: the guest ran to its hlt", Round);
+    Check(Exact && Total == WatchPages + 1, "round %d: %d guest writes, %d faults seen by the embedder, each page exactly once", Round, WatchPages + 1,
+          Total);
+    Check(InPage, "round %d: every fault address handed to the embedder lies in its watched page", Round);
+    Check(WatchStray == 0, "round %d: no other fault reached the embedder (%d)", Round, WatchStray);
+    if (Stop.reason == FEXMAC_STOP_HALT) {
+      CheckWatchedMemory(Source);
+      Check(GetState(G.Thread).gpr[RDX] == 0x22, "round %d: the guest's rewrite of its own (watched) code took effect (edx %#" PRIx64 ")", Round,
+            GetState(G.Thread).gpr[RDX]);
+    }
+    Check(fexmac_memory_code_write_count(G.Context) > CodeWrites, "round %d: and was handled as a code write underneath the watch", Round);
+  }
+  Teardown(&G);
+}
+static void TestWriteWatchInstalled(void) {
+  WriteWatch(0);
+}
+static void TestWriteWatchHostOwns(void) {
+  WriteWatch(1);
+}
+
+/* ======================================================================================
+ * The limit is honoured by every protection change the library makes for itself.
+ * ====================================================================================== */
+
+static volatile int LimitHits;
+static uint8_t* LimitPage;
+static fexmac_context* LimitContext;
+static void LimitHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Context;
+  if (A(Info->si_addr) >= A(LimitPage) && A(Info->si_addr) < A(LimitPage) + P16K) {
+    ++LimitHits;
+    fexmac_memory_limit(LimitContext, A(LimitPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+
+static void TestLimitHonoured(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = LimitHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  LimitContext = G.Context;
+  LimitPage = G.Code;
+  ReturnValue(G.Code, 1);
+  const uint64_t Page = A(G.Code);
+  uint8_t* P = G.Code + 0x100; /* a guest store to the page itself, run later */
+  MovImm(&P, RCX, Page + 0x2000);
+  Put(&P, "48 c7 01 09 00 00 00 f4");
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  RunAt(&G, A(G.Code));
+  Check(HostProt(G.Code) == 1, "translated code page write-protected by the library (R)");
+  CheckResult(fexmac_memory_limit(G.Context, Page, P16K, FEXMAC_PROT_READ), FEXMAC_OK, "limit R (a write-watch)");
+  Check(HostProt(G.Code) == 1, "R");
+  CheckResult(fexmac_memory_write_begin(G.Context, Page, P16K), FEXMAC_OK, "a write window (the library would make it RW)");
+  Check(HostProt(G.Code) == 1, "within the limit during the window: %s", ProtName(HostProt(G.Code)));
+  fexmac_memory_write_end(G.Context, Page, P16K);
+  Check(HostProt(G.Code) == 1, "after the window: %s", ProtName(HostProt(G.Code)));
+  CheckResult(fexmac_memory_write_begin_ex(G.Context, Page, P16K, FEXMAC_WRITE_FORCE, NULL), FEXMAC_OK, "a forced write window");
+  Check(HostProt(G.Code) == 1, "within the limit during the forced window: %s", ProtName(HostProt(G.Code)));
+  fexmac_memory_write_end(G.Context, Page, P16K);
+  CheckResult(fexmac_memory_protect(G.Context, Page, P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK,
+              "a guest mprotect(RWX)");
+  Check(HostProt(G.Code) == 1, "within the limit after the guest's mprotect: %s", ProtName(HostProt(G.Code)));
+  /* A guest write to the watched page: the embedder sees it, lifts, the write completes. */
+  LimitHits = 0;
+  fexmac_stop Stop = RunAt(&G, Page + 0x100);
+  Check(Stop.reason == FEXMAC_STOP_HALT && LimitHits == 1 && *(uint64_t*)(G.Code + 0x2000) == 9,
+        "a guest write to the watched page reaches the embedder once and completes (%d hits)", LimitHits);
+  Check(HostProt(G.Code) == 3 || HostProt(G.Code) == 1, "lifted: the library's own protection only (%s)", ProtName(HostProt(G.Code)));
+  RunAt(&G, Page);
+  Check(HostProt(G.Code) == 1, "translated again: write-protected again (%s)", ProtName(HostProt(G.Code)));
+  /* No access: translated code from the page must not run without a fetch. */
+  CheckResult(fexmac_memory_limit(G.Context, Page, P16K, FEXMAC_PROT_NONE), FEXMAC_OK, "limit NONE");
+  Check(HostProt(G.Code) == 0, "NONE (%s)", ProtName(HostProt(G.Code)));
+  Stop = RunAt(&G, Page);
+  PrintStop("run with the code page limited to no access", &Stop);
+  Check(IsHostRefusedFetch(&Stop, Page), "the fetch stops, flagged host-refused (the translation made before is not run)");
+  CheckResult(fexmac_memory_limit(G.Context, Page, P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK, "lifted");
+  Stop = RunAt(&G, Page);
+  PrintStop("lifted, run again", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 1, "runs again");
+  /* Arguments. */
+  CheckResult(fexmac_memory_limit(G.Context, Page + 0x1000, P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_INVALID_ARGUMENT, "unaligned address");
+  CheckResult(fexmac_memory_limit(G.Context, Page, 0x1000, FEXMAC_PROT_READ), FEXMAC_ERROR_INVALID_ARGUMENT, "unaligned size");
+  CheckResult(fexmac_memory_limit(G.Context, Page, P16K, 8), FEXMAC_ERROR_INVALID_ARGUMENT, "unknown bits");
+  CheckResult(fexmac_memory_changed(G.Context, Page, 0), FEXMAC_ERROR_INVALID_ARGUMENT, "changed: size 0");
+  CheckResult(fexmac_memory_changed(G.Context, 1ull << 47, P16K), FEXMAC_ERROR_INVALID_ARGUMENT, "changed: out of range");
+  CheckResult(fexmac_memory_changed((fexmac_context*)&Stop, Page, P16K), FEXMAC_ERROR_INVALID_HANDLE, "changed: not the context");
+  CheckResult(fexmac_memory_limit((fexmac_context*)&Stop, Page, P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_INVALID_HANDLE, "limit: not the context");
+  uint8_t* Hole = mmap(NULL, P16K, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  munmap(Hole, P16K);
+  CheckResult(fexmac_memory_limit(G.Context, A(Hole), P16K, FEXMAC_PROT_READ), FEXMAC_ERROR_UNSUPPORTED, "limit on unmapped memory");
+  Teardown(&G);
+  CheckResult(fexmac_memory_changed(G.Context, Page, P16K), FEXMAC_ERROR_INVALID_HANDLE, "changed after destroy");
+  Check(HostProt(G.Code) == 3, "after destroy the registered protection is back (%s)", ProtName(HostProt(G.Code)));
+}
+
+/* A no-access limit on data: the guest's load reaches the embedder, which lifts it. And a
+ * guest access its own protection forbids is the guest's fault, whatever the limit. */
+static void TestLimitNoAccessData(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = LimitHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  LimitContext = G.Context;
+  LimitPage = G.Data;
+  uint8_t* P = G.Code;
+  MovImm(&P, RCX, A(G.Data) + 8);
+  Put(&P, "48 8b 01 f4");
+  P = G.Code + 0x100;
+  MovImm(&P, RCX, A(G.Data) + 8);
+  Put(&P, "48 89 01 f4");
+  RegisterGuest(&G);
+  fexmac_thread_create(G.Context, &G.Thread);
+  *(uint64_t*)(G.Data + 8) = 77;
+  fexmac_memory_limit(G.Context, A(G.Data), P16K, FEXMAC_PROT_NONE);
+  LimitHits = 0;
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 77 && LimitHits == 1,
+        "a guest load from a no-access page reaches the embedder, which lifts; the load completes (%d)", LimitHits);
+  CheckResult(fexmac_memory_protect(G.Context, A(G.Data), P16K, FEXMAC_PROT_READ), FEXMAC_OK, "guest makes the data read-only");
+  fexmac_memory_limit(G.Context, A(G.Data), P16K, FEXMAC_PROT_READ);
+  LimitHits = 0;
+  Stop = RunAt(&G, A(G.Code) + 0x100);
+  PrintStop("guest store to data its own protection forbids, also limited", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == SEGV_ACCERR && LimitHits == 0 && Stop.reserved == 0,
+        "the guest's own fault (SEGV_ACCERR), not the embedder's");
+  Teardown(&G);
+}
+
+/* ======================================================================================
+ * Three handlers chained: an embedder handler installed before the library's, the
+ * library's, a newer embedder handler chaining to what it replaced (and, the other way,
+ * the host owning the signals). Each embedder watches its own page; the guest writes
+ * both from translated code, then makes a fault of its own.
+ * ====================================================================================== */
+static uint8_t *OldPage, *NewPage;
+static volatile int OldHits, NewHits;
+static struct sigaction NewPrev[2];
+static fexmac_context* ChainContext;
+static void OldHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Context;
+  if (A(Info->si_addr) >= A(OldPage) && A(Info->si_addr) < A(OldPage) + P16K) {
+    ++OldHits;
+    fexmac_memory_limit(ChainContext, A(OldPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+static void NewHandler(int Signal, siginfo_t* Info, void* Context) {
+  if (A(Info->si_addr) >= A(NewPage) && A(Info->si_addr) < A(NewPage) + P16K) {
+    ++NewHits;
+    fexmac_memory_limit(ChainContext, A(NewPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  struct sigaction* Prev = &NewPrev[Signal == SIGBUS];
+  if (Prev->sa_flags & SA_SIGINFO) {
+    Prev->sa_sigaction(Signal, Info, Context);
+  } else {
+    signal(Signal, SIG_DFL);
+  }
+}
+static void HostOwnsChainHandler(int Signal, siginfo_t* Info, void* Context) {
+  if (fexmac_handle_fault(Signal, Info, Context)) {
+    return;
+  }
+  NewHandler(Signal, Info, Context);
+}
+static void Chain3(int HostOwns) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = OldHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  if (!HostOwns) {
+    fexmac_install_fault_handlers();
+  }
+  Action.sa_sigaction = HostOwns ? HostOwnsChainHandler : NewHandler;
+  sigaction(SIGSEGV, &Action, &NewPrev[0]);
+  sigaction(SIGBUS, &Action, &NewPrev[1]);
+  struct Guest G;
+  MapGuest(&G, P16K);
+  G.Context = ChainContext = CreateContext(NULL, NULL);
+  OldPage = MapGuestMemory(P16K);
+  NewPage = MapGuestMemory(P16K);
+  uint8_t* Hole = mmap(NULL, P16K, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  uint8_t* P = G.Code;
+  MovImm(&P, RCX, A(OldPage) + 8);
+  Put(&P, "48 c7 01 01 00 00 00");
+  MovImm(&P, RCX, A(NewPage) + 8);
+  Put(&P, "48 c7 01 02 00 00 00");
+  MovImm(&P, RCX, A(Hole));
+  const uint64_t Load = A(P);
+  Put(&P, "48 8b 01 f4");
+  RegisterGuest(&G);
+  fexmac_memory_map(G.Context, A(OldPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(G.Context, A(NewPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread_create(G.Context, &G.Thread);
+  for (int Round = 0; Round < 2; ++Round) {
+    fexmac_memory_limit(G.Context, A(OldPage), P16K, FEXMAC_PROT_READ);
+    fexmac_memory_limit(G.Context, A(NewPage), P16K, FEXMAC_PROT_READ);
+    OldHits = NewHits = 0;
+    const fexmac_stop Stop = RunAt(&G, A(G.Code));
+    Check(OldHits == 1 && NewHits == 1, "round %d: each embedder's handler saw the guest's write to its page once (old %d, new %d)", Round, OldHits,
+          NewHits);
+    Check(OldPage[8] == 1 && NewPage[8] == 2, "round %d: both writes completed", Round);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == Load && Stop.fault_address == A(Hole),
+          "round %d: the guest's own fault is the library's, exact (%d at %#" PRIx64 ")", Round, Stop.reason, Stop.instruction_address);
+  }
+  Teardown(&G);
+}
+static void TestChain3Installed(void) {
+  Chain3(0);
+}
+static void TestChain3HostOwns(void) {
+  Chain3(1);
+}
+
+/* ======================================================================================
+ * The code cache, host-call points in a changed range, a mixed 16K page.
+ * ====================================================================================== */
+
+static void TestCodeCache(void) {
+  char Dir[128];
+  MakeTestTempDir(Dir, sizeof(Dir), "memchange-cache");
+  /* The code lives at a fixed address so that a second context finds its cached code. */
+  uint8_t* Code = mmap((void*)0x530000000000ull, P16K, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  fexmac_install_fault_handlers();
+  for (int Pass = 0; Pass < 2; ++Pass) {
+    fexmac_config Config;
+    fexmac_config_init(&Config);
+    Config.code_cache_enabled = 1;
+    Config.code_cache_directory = Dir;
+    fexmac_context* Context = NULL;
+    CheckResult(fexmac_context_create(&Config, &Context), FEXMAC_OK, "context with the code cache");
+    ReturnValue(Code, 1);
+    fexmac_memory_map(Context, A(Code), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+    fexmac_memory_map(Context, A(Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    fexmac_thread* Thread = NULL;
+    fexmac_thread_create(Context, &Thread);
+    fexmac_stop Stop = RunFrom(Thread, A(Code), A(Stack) + 0x8000);
+    fexmac_translation_counters C0;
+    fexmac_translation_counters_init(&C0);
+    fexmac_context_get_counters(Context, &C0);
+    printf("  pass %d: compiled %" PRIu64 ", loaded %" PRIu64 "\n", Pass, C0.blocks_compiled, C0.blocks_loaded);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 1, "pass %d: 1", Pass);
+    if (Pass == 1) {
+      Check(C0.blocks_loaded >= 1, "pass 1 loaded the block from the cache (the cache is in use)");
+      /* The same bytes, announced: may come from the cache again. */
+      fexmac_memory_changed(Context, A(Code), P16K);
+      Stop = RunFrom(Thread, A(Code), A(Stack) + 0x8000);
+      fexmac_translation_counters C1;
+      fexmac_translation_counters_init(&C1);
+      fexmac_context_get_counters(Context, &C1);
+      Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 1 && C1.blocks_loaded > C0.blocks_loaded,
+            "unchanged bytes announced: loaded from the cache again (loaded %" PRIu64 ")", C1.blocks_loaded);
+      /* New bytes: the cached block for this address must not be loaded. */
+      mprotect(Code, P16K, PROT_READ | PROT_WRITE);
+      ReturnValue(Code, 2);
+      fexmac_memory_changed(Context, A(Code), P16K);
+      Stop = RunFrom(Thread, A(Code), A(Stack) + 0x8000);
+      fexmac_translation_counters C2;
+      fexmac_translation_counters_init(&C2);
+      fexmac_context_get_counters(Context, &C2);
+      Check(Stop.reason == FEXMAC_STOP_HALT && GetState(Thread).gpr[RAX] == 2, "changed bytes announced: the new code runs (%" PRIu64 ")",
+            GetState(Thread).gpr[RAX]);
+      Check(C2.blocks_compiled > C1.blocks_compiled, "and was compiled, not loaded (the cache compares the bytes' hash)");
+    }
+    fexmac_context_flush_cache(Context);
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
+static volatile int HostCalls;
+static fexmac_host_call_action CountingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  ++HostCalls;
+  Call->rax = 42;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static void TestHostCallInRange(void) {
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  const uint64_t Point = A(G.Code) + 0x800;
+  uint8_t* P = G.Code;
+  MovImm(&P, RAX, Point);
+  Put(&P, "ff d0");          /* call rax (the host-call point) */
+  Put(&P, "48 89 c3");       /* mov rbx, rax */
+  Put(&P, "b8 01 00 00 00"); /* mov eax, 1 */
+  uint8_t* Imm = P - 4;
+  Put(&P, "f4");
+  memset(G.Code + 0x800, 0xCC, 16); /* int3: bytes at the point are never run */
+  RegisterGuest(&G);
+  CheckResult(fexmac_host_call_add(G.Context, Point, CountingHost, NULL), FEXMAC_OK, "host-call point inside the code page");
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 42 && HostCalls == 1, "first run: the host function ran");
+  mprotect(G.Code, P16K, PROT_READ | PROT_WRITE);
+  memset(G.Code + 0x800, 0x90, 16); /* other bytes at the point */
+  Imm[0] = 2;
+  fexmac_memory_changed(G.Context, A(G.Code), P16K);
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 42 && HostCalls == 2 && GetState(G.Thread).gpr[RAX] == 2,
+        "after the announcement: the point is still the host function (bytes there do not matter), the changed code is new");
+  Teardown(&G);
+}
+
+/* Round 4's mixed host page: guest page P0 R+X code, P1..P3 R+W data on one 16K host
+ * page (FEXMAC_PROT_ALLOW_UNENFORCED). */
+static void TestMixedPage(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = LimitHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  struct Guest G;
+  SetupGuest(&G, P16K, NULL, 0);
+  LimitContext = G.Context;
+  LimitPage = G.Code;
+  ReturnValue(G.Code, 1);
+  uint8_t* P = G.Code + 0x1000; /* P1: a store to P1, then to P0 */
+  MovImm(&P, RCX, A(G.Code) + 0x1800);
+  Put(&P, "48 c7 01 05 00 00 00 f4");
+  P = G.Code + 0x1100;
+  MovImm(&P, RCX, A(G.Code) + 0x800);
+  Put(&P, "48 c7 01 05 00 00 00 f4");
+  CheckResult(fexmac_memory_map(G.Context, A(G.Code), 0x1000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED), FEXMAC_OK, "P0 R+X");
+  CheckResult(fexmac_memory_map(G.Context, A(G.Code) + 0x1000, 0x3000,
+                                FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED),
+              FEXMAC_OK, "P1..P3 R+W+X");
+  fexmac_memory_map(G.Context, A(G.Data), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(G.Context, A(G.Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread_create(G.Context, &G.Thread);
+  fexmac_stop Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 1, "P0: 1");
+  ReturnValue(G.Code, 2); /* the host page is writable (the union) */
+  fexmac_memory_changed(G.Context, A(G.Code), 0x1000);
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 2, "changed and announced: 2");
+  fexmac_memory_limit(G.Context, A(G.Code), P16K, FEXMAC_PROT_READ);
+  LimitHits = 0;
+  Stop = RunAt(&G, A(G.Code) + 0x1000);
+  Check(Stop.reason == FEXMAC_STOP_HALT && LimitHits == 1 && *(uint64_t*)(G.Code + 0x1800) == 5, "a write to P1 under the limit: the embedder's, once");
+  fexmac_memory_limit(G.Context, A(G.Code), P16K, FEXMAC_PROT_READ);
+  LimitHits = 0;
+  Stop = RunAt(&G, A(G.Code) + 0x1100);
+  PrintStop("a write to P0 (R+X for the guest) under the limit", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == SEGV_ACCERR && LimitHits == 0,
+        "the guest's own fault: P0 is not writable for the guest (enforced now, as the limit makes the host page read-only)");
+  Stop = RunAt(&G, A(G.Code));
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 2, "P0's code still runs under the limit");
+  Teardown(&G);
+}
+
+/* ======================================================================================
+ * Stress: guest threads translating and rewriting their own code on shared pages, while
+ * host threads and signal handlers announce changes and set and lift limits there.
+ * ====================================================================================== */
+
+enum { MaxStressGuests = 4, StressIterations = 3000, StressPages = 1 + MaxStressGuests };
+static int StressGuests = MaxStressGuests;
+/* StressPages host pages of code: page 0 holds every guest's loop (all of them execute
+ * and translate it), page 1 + I guest I's slot, which only guest I rewrites. With
+ * MC_STRESS_SHARED_SMC=1 two guests rewrite slots on one host page instead: that shows a
+ * defect of macos/v1 that this work does not fix (see the round 5 report, 1b). */
+static int StressSharedSMC;
+/* MC_STRESS_OPS: which notifier operations run (bit 0 changed, 1 limit R, 2 lift, 3 a
+ * signal to a guest thread whose handler does one of them); all by default. */
+static unsigned StressOps = 15;
+static uint8_t* StressCode;
+static uint8_t* StressData;   /* one 4K slot per guest */
+static fexmac_context* StressContext;
+static _Atomic int StressStop;
+static _Atomic uint64_t StressLimitFaults, StressNotifications;
+static pthread_t StressRunners[MaxStressGuests];
+
+static void StressFaultHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Context;
+  const uint64_t Address = A(Info->si_addr);
+  if (Address >= A(StressCode) && Address < A(StressCode) + StressPages * P16K) {
+    atomic_fetch_add(&StressLimitFaults, 1);
+    fexmac_memory_limit(StressContext, Address & ~(P16K - 1), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+static void StressSignal(int Signal) {
+  (void)Signal;
+  static _Atomic unsigned Turn;
+  const unsigned T = atomic_fetch_add(&Turn, 1);
+  const uint64_t Page = A(StressCode) + ((T >> 3) % StressPages) * P16K;
+  if (T & 2) {
+    fexmac_memory_changed(StressContext, Page, P16K);
+  } else {
+    fexmac_memory_limit(StressContext, Page, P16K, (T & 4) ? FEXMAC_PROT_READ : FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  }
+  atomic_fetch_add(&StressNotifications, 1);
+}
+
+/* Each guest: its slot S on a shared page (mov eax, imm32; ret) and a loop that writes
+ * the low byte of rcx into the imm32 and calls the slot, summing eax. */
+static void WriteStressGuest(int I, uint8_t** Entry, uint64_t* Expected) {
+  uint8_t* Slot = StressSharedSMC ? StressCode + (size_t)(1 + (I & 1)) * P16K + (size_t)(I >> 1) * 0x40 : StressCode + (size_t)(1 + I) * P16K;
+  Slot[0] = 0xB8;
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  uint8_t* P = StressCode + (size_t)I * 0x200;
+  *Entry = P;
+  MovImm(&P, RDI, A(Slot));
+  MovImm(&P, RSI, A(StressData) + (size_t)I * 0x1000);
+  MovImm(&P, RCX, StressIterations);
+  uint8_t* Loop = P;
+  Put(&P, "88 4f 01");    /* mov [rdi+1], cl */
+  Put(&P, "ff d7");       /* call rdi */
+  Put(&P, "48 01 06");    /* add [rsi], rax */
+  Put(&P, "48 ff c9");    /* dec rcx */
+  Put(&P, "75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  uint64_t Sum = 0;
+  for (uint64_t C = StressIterations; C > 0; --C) {
+    Sum += C & 0xFF;
+  }
+  *Expected = Sum;
+}
+
+struct StressArg {
+  fexmac_thread* Thread;
+  uint8_t* Entry;
+  uint8_t* Stack;
+  fexmac_stop Stop;
+};
+static _Atomic int StressFinished;
+static void* StressRunner(void* Arg) {
+  struct StressArg* S = Arg;
+  S->Stop = RunFrom(S->Thread, A(S->Entry), A(S->Stack) + 0x8000);
+  /* Stays alive until the notifiers stop, so that they never signal a finished thread. */
+  atomic_fetch_add(&StressFinished, 1);
+  while (!atomic_load(&StressStop)) {
+    usleep(1000);
+  }
+  return NULL;
+}
+static void* StressNotifier(void* Arg) {
+  const uintptr_t Seed = (uintptr_t)Arg;
+  unsigned N = (unsigned)Seed;
+  while (!atomic_load(&StressStop)) {
+    N = N * 1103515245u + 12345u;
+    const uint64_t Page = A(StressCode) + ((N >> 8) % StressPages) * P16K;
+    const unsigned Op = (N >> 12) % 4;
+    if (!(StressOps & (1u << Op))) {
+      continue;
+    }
+    switch (Op) {
+    case 0: fexmac_memory_changed(StressContext, Page, P16K); break;
+    case 1: fexmac_memory_limit(StressContext, Page, P16K, FEXMAC_PROT_READ); break;
+    case 2: fexmac_memory_limit(StressContext, Page, P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE); break;
+    default: pthread_kill(StressRunners[(N >> 16) % StressGuests], SIGUSR1); break;
+    }
+    atomic_fetch_add(&StressNotifications, 1);
+    if ((N >> 20) % 8 == 0) {
+      fexmac_memory_changed_wait(StressContext);
+    }
+  }
+  return NULL;
+}
+
+static void TestStress(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = StressFaultHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  struct sigaction Usr;
+  memset(&Usr, 0, sizeof(Usr));
+  Usr.sa_handler = StressSignal;
+  sigaction(SIGUSR1, &Usr, NULL);
+  fexmac_install_fault_handlers();
+  /* MC_STRESS_SMC=full|none: the core's other self-modifying-code detections. */
+  fexmac_option SMC[] = {{"SMCCHECKS", getenv("MC_STRESS_SMC") ? getenv("MC_STRESS_SMC") : "mtrack"}};
+  StressContext = CreateContextWithOptions(SMC, 1, NULL, NULL);
+  StressCode = MapGuestMemory(StressPages * P16K);
+  StressData = MapGuestMemory(P16K);
+  uint8_t* Stacks = MapGuestMemory(MaxStressGuests * 0x10000);
+  StressSharedSMC = getenv("MC_STRESS_SHARED_SMC") && atoi(getenv("MC_STRESS_SHARED_SMC"));
+  if (getenv("MC_STRESS_OPS")) {
+    StressOps = (unsigned)strtoul(getenv("MC_STRESS_OPS"), NULL, 0);
+  }
+  if (getenv("MC_STRESS_GUESTS")) {
+    StressGuests = atoi(getenv("MC_STRESS_GUESTS"));
+  }
+  struct StressArg Args[MaxStressGuests];
+  uint64_t Expected[MaxStressGuests];
+  for (int I = 0; I < StressGuests; ++I) {
+    WriteStressGuest(I, &Args[I].Entry, &Expected[I]);
+  }
+  fexmac_memory_map(StressContext, A(StressCode), StressPages * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(StressContext, A(StressData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(StressContext, A(Stacks), MaxStressGuests * 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  for (int I = 0; I < StressGuests; ++I) {
+    fexmac_thread_create(StressContext, &Args[I].Thread);
+    Args[I].Stack = Stacks + (size_t)I * 0x10000;
+  }
+  pthread_t Notifiers[2];
+  for (int I = 0; I < StressGuests; ++I) {
+    pthread_create(&StressRunners[I], NULL, StressRunner, &Args[I]);
+  }
+  /* MC_STRESS_NOTIFIERS=0: the same guests alone (for comparison). */
+  const int NotifierCount = getenv("MC_STRESS_NOTIFIERS") ? atoi(getenv("MC_STRESS_NOTIFIERS")) : 2;
+  for (int I = 0; I < NotifierCount; ++I) {
+    pthread_create(&Notifiers[I], NULL, StressNotifier, (void*)(uintptr_t)(I * 7919 + 1));
+  }
+  const uint64_t Start = NowNs();
+  while (atomic_load(&StressFinished) != StressGuests) {
+    usleep(1000);
+  }
+  const uint64_t Elapsed = NowNs() - Start;
+  atomic_store(&StressStop, 1);
+  for (int I = 0; I < NotifierCount; ++I) {
+    pthread_join(Notifiers[I], NULL);
+  }
+  for (int I = 0; I < StressGuests; ++I) {
+    pthread_join(StressRunners[I], NULL);
+  }
+  printf("  %d guest threads x %d self-modifying iterations in %.0f ms, %" PRIu64 " notifications, %" PRIu64
+         " limit faults handled by the embedder, %" PRIu64 " code writes handled by the library\n",
+         StressGuests, StressIterations, Elapsed / 1e6, atomic_load(&StressNotifications), atomic_load(&StressLimitFaults),
+         fexmac_memory_code_write_count(StressContext));
+  int AllRight = 1;
+  for (int I = 0; I < StressGuests; ++I) {
+    uint64_t Got;
+    memcpy(&Got, StressData + (size_t)I * 0x1000, 8);
+    if (Args[I].Stop.reason != FEXMAC_STOP_HALT || Got != Expected[I]) {
+      AllRight = 0;
+      printf("  guest %d: sum %" PRIu64 ", expected %" PRIu64 ", rcx %" PRIu64 "\n", I, Got, Expected[I], GetState(Args[I].Thread).gpr[RCX]);
+      PrintStop("  its stop", &Args[I].Stop);
+    }
+  }
+  Check(AllRight, "every guest thread computed x86's result (no stale code ran after its own write)");
+  /* Quiet now: lift the limits; the host protection is the library's own again. */
+  fexmac_memory_limit(StressContext, A(StressCode), StressPages * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_limit(StressContext, A(StressCode), StressPages * P16K, FEXMAC_PROT_READ);
+  int Held = 1;
+  for (int I = 0; I < StressPages; ++I) {
+    Held &= HostProt(StressCode + (size_t)I * P16K) == 1;
+  }
+  Check(Held, "a limit set at the end holds on every page");
+  for (int I = 0; I < StressGuests; ++I) {
+    fexmac_thread_destroy(Args[I].Thread);
+  }
+  fexmac_context_destroy(StressContext);
+}
+
+const struct Subtest MemoryChangeSubtests[] = {
+  {"mc-mprotect-same-thread", TestMprotectSameThread, 0, NULL, NULL, 0},
+  {"mc-mmap-same-thread", TestMmapSameThread, 0, NULL, NULL, 0},
+  {"mc-munmap-same-thread", TestMunmapSameThread, 0, NULL, NULL, 0},
+  {"mc-protnone-same-thread", TestProtNoneSameThread, 0, NULL, NULL, 0},
+  {"mc-other-thread-wait", TestOtherThreadWait, 0, NULL, NULL, 0},
+  {"mc-other-thread-no-wait", TestOtherThreadNoWait, 0, NULL, NULL, 0},
+  {"mc-other-thread-no-multiblock", TestOtherThreadNoMultiblock, 0, NULL, NULL, 0},
+  {"mc-other-thread-tsodeferred", TestOtherThreadTSODeferred, 0, NULL, NULL, 0},
+  {"mc-from-signal-handler", TestFromSignalHandler, 0, NULL, NULL, 0},
+  {"mc-write-watch-installed", TestWriteWatchInstalled, 0, NULL, NULL, 0},
+  {"mc-write-watch-host-owns", TestWriteWatchHostOwns, 0, NULL, NULL, 0},
+  {"mc-limit-honoured", TestLimitHonoured, 0, NULL, NULL, 0},
+  {"mc-limit-no-access-data", TestLimitNoAccessData, 0, NULL, NULL, 0},
+  {"mc-handlers-chained-three-installed", TestChain3Installed, 0, NULL, NULL, 0},
+  {"mc-handlers-chained-three-host-owns", TestChain3HostOwns, 0, NULL, NULL, 0},
+  {"mc-code-cache", TestCodeCache, 0, NULL, NULL, 0},
+  {"mc-host-call-in-range", TestHostCallInRange, 0, NULL, NULL, 0},
+  {"mc-mixed-page", TestMixedPage, 0, NULL, NULL, 0},
+  {"mc-stress", TestStress, 0, NULL, NULL, 0},
+  {"mc-forgot-hlt-protnone", TestHltProtNone, 0, NULL, NULL, 0},
+  {"mc-forgot-untranslated-protnone", TestUntranslatedProtNone, 0, NULL, NULL, 0},
+  {"mc-forgot-data-protnone", TestDataProtNone, 0, NULL, NULL, 0},
+  {"mc-forgot-stale-rep-protnone", TestStaleRepProtNone, 0, NULL, NULL, 0},
+  {"mc-forgot-host-read-message", TestHostReadMessage, -1, "host code read guest address", "wrote", 0},
+};
+
+int main(int argc, char** argv) {
+  return RunSubtests(argc, argv, MemoryChangeSubtests, sizeof(MemoryChangeSubtests) / sizeof(MemoryChangeSubtests[0]), 180);
+}

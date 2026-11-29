@@ -161,6 +161,29 @@ set_property(TARGET fexmac_hostcall_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_
 target_compile_definitions(fexmac_hostcall_hook_test PRIVATE HOSTCALL_HOOKS=1)
 target_link_libraries(fexmac_hostcall_hook_test PRIVATE fexmac_testing)
 
+# Guest memory changed behind the library's back (fexmac 2.4): linked as an outside
+# program, and the protection-ownership races with the test hooks.
+add_executable(fexmac_memory_test tests/MemoryChangeTest.c tests/TestSupport.c)
+set_target_properties(fexmac_memory_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_memory_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_memory_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
+add_dependencies(fexmac_memory_test fexmac_bundle)
+target_link_libraries(fexmac_memory_test PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+set_property(TARGET fexmac_memory_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+add_executable(fexmac_memory_hook_test tests/MemoryHookTest.c tests/TestSupport.c)
+set_target_properties(fexmac_memory_hook_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_include_directories(fexmac_memory_hook_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_memory_hook_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
+target_link_libraries(fexmac_memory_hook_test PRIVATE fexmac_testing)
+# The cost of an announcement, a limit and a write-watch round trip.
+add_executable(fexmac_memory_bench tests/MemoryBench.c)
+set_target_properties(fexmac_memory_bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_memory_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(fexmac_memory_bench PRIVATE -Wall -Wextra -Werror)
+add_dependencies(fexmac_memory_bench fexmac_bundle)
+target_link_libraries(fexmac_memory_bench PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+set_property(TARGET fexmac_memory_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
 # The cost of a host call by each candidate mechanism (round 4, task B).
 add_executable(fexmac_hostcall_bench tests/HostCallBench.c)
 set_target_properties(fexmac_hostcall_bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
