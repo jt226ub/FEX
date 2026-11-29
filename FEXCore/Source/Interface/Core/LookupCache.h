@@ -113,6 +113,14 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
+#ifdef __APPLE__
+  // The same lookup, under the write lock (ExitFunctionLink's check before linking).
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto HostCode = BlockList.find(Address);
+    return HostCode == BlockList.end() ? nullptr : &HostCode->second;
+  }
+#endif
+
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
     // Sever any links to this block
     auto lower = BlockLinks->lower_bound({Address, nullptr});
@@ -224,11 +232,21 @@ public:
           HostPtr = Entry->HostCode;
         }
       }
+#ifdef __APPLE__
+      // Still under the lock: a resize of L1 puts the entry just found back into it, and
+      // done after the lock was released an invalidation in between (another thread's)
+      // would have discarded the block already, leaving L1 pointing at it untracked.
+      if (HostPtr && DynamicL1Cache()) {
+        UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      }
+#endif
     }
 
+#ifndef __APPLE__
     if (HostPtr && DynamicL1Cache()) {
       UpdateDynamicL1Stats(Thread, Address, HostPtr);
     }
+#endif
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
 

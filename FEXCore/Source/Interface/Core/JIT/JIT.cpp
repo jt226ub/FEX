@@ -596,6 +596,20 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 
+#ifdef __APPLE__
+  // The target was looked up (or compiled) under the invalidation lock taken above and
+  // released before this one: an invalidation in between may have discarded it, and its
+  // delinking ran before this link existed, so the link would reach discarded code for
+  // as long as nothing else invalidates the target's guest address. Link only to the
+  // block the map still holds (round 5: a thread kept running a translation of its own
+  // code that it had since rewritten). Otherwise the dispatcher looks the target up
+  // anew, and the exit comes back here next time.
+  if (const auto* Current = Thread->LookupCache->Shared->FindBlock(GuestRip, lk); !Current || Current->HostCode != HostCode) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#endif
+
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
