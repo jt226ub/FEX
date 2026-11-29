@@ -69,6 +69,7 @@ fexmac_result fexmac_install_fault_handlers(void);
 int           fexmac_handle_fault(int signal, siginfo_t*, void* ucontext);
 
 fexmac_result fexmac_context_get_counters(fexmac_context*, fexmac_translation_counters*);
+fexmac_result fexmac_context_cache_identity(fexmac_context*, char* buffer, size_t size);  /* 2.2 */
 fexmac_result fexmac_context_flush_cache(fexmac_context*);
 fexmac_result fexmac_before_fork(fexmac_context*);
 fexmac_result fexmac_after_fork(fexmac_context*, int child);
@@ -95,10 +96,59 @@ The header documents every function. The design decisions:
   sizes; a program built against a newer header than its library gets
   `INVALID_ARGUMENT` for a structure that grew.
 - **Versions.** A program must refuse to run if `fexmac_version() >> 16` differs from
-  `FEXMAC_VERSION_MAJOR`. The current interface is 2.3 (2.1 added the ordering deferral,
-  2.2 the guest CPU count and the cache's build identity, 2.3 host calls and guest
-  calls); 2.0 was the first with `struct_size` fields; the 1.x headers of the
-  development branch had different layouts and nothing built against them is compatible.
+  `FEXMAC_VERSION_MAJOR`, and should check that the minor part is at least the one it
+  was built with. 2.0 is the first version with `struct_size` fields; the 1.x headers of
+  the development branch had different layouts and nothing built against them is
+  compatible. 2.1 added `fexmac_context_mark_memory_shared` and
+  `fexmac_context_ordering_deferred`. 2.2 (round 4) grows `fexmac_config` from 72 to 96
+  bytes (`guest_cpu_count`, `reserved3`, `cache_build_identity`,
+  `cache_build_identity_size`) and adds `fexmac_context_cache_identity`; a 72-byte
+  config is still accepted and gets the defaults for the new fields (`abi` of
+  `fexmac_library_test`, `cpu-count-old-config`). 2.3 (round 4) adds host calls and guest calls ("Host
+  calls and guest calls" below) and grows `fexmac_config` by `return_page_address`.
+- **Floating-point mode at the boundary (2.2 behaviour, round 4 A3).** While guest code
+  runs, FPCR holds the guest's mode: rounding and flush-to-zero from MXCSR (also the x87
+  rounding with `X87REDUCEDPRECISION`, which shares FPCR's rounding field with MXCSR's),
+  denormals-are-zero as FPCR.FIZ, plus the translator's own AH and NEP bits. Embedder code
+  never runs in it:
+  - an MXCSR given with `fexmac_thread_set_state` is in force from the first block (the
+    run sets FPCR from it before entering translated code);
+  - the system call callback, the log callback (also when the core logs while
+    translating for a running thread) and an embedder signal handler the library chains
+    to run with the FPCR the host thread had when it entered `fexmac_thread_run`, not a
+    fixed default; after `fexmac_thread_run` returns, however the run ended (system call,
+    fault, stop request, `hlt`), that FPCR is back;
+  - when guest code runs again (after the callback, or in the next run) the guest's mode
+    is back, as the guest left it: a get_state/set_state of the unchanged state keeps
+    it, a set_state that changes MXCSR (or, with `X87REDUCEDPRECISION`, the x87 rounding
+    bits) sets it, also from inside the callback.
+  Cost: a system call round trip is 36 ns on the Super/Performance cores at
+  user-interactive QoS when the guest's mode equals the host's (the FPCR writes are
+  skipped), 56 ns when it differs (two FPCR writes), against 36 ns before (load about
+  2.5; `fexmac_syscall_bench --qos user-interactive [--mxcsr 0x1f80]`). **Signals the
+  library does not handle** (SIGALRM, SIGUSR1, a profiler's SIGPROF, ...) are delivered
+  by the kernel straight to the embedder's handler, which then runs in the mode of the
+  code it interrupted: the guest's, translator bits included (measured: FPCR 0x1c00006
+  for a guest in round-toward-zero with FTZ). Such a handler that does floating-point
+  work must set FPCR itself (save it, set the host's mode, restore it before returning);
+  the kernel restores the interrupted FPCR from the signal context on return either way.
+  Tests: `fexmac_library_test fp-*` (each rounding mode, FTZ and DAZ separately, with a
+  computation whose result differs in each; from two host modes).
+- **Logical CPU count (2.2, round 4 A2).** The guest is told the host's active logical
+  CPU count (`sysctl hw.activecpu`; the core counted through Linux's `/sys` before and
+  reported one), or `fexmac_config.guest_cpu_count` (1 to 64): one package, one thread
+  per core, the same count in CPUID leaves 1 (EBX[23:16], HTT above one), 4
+  (EAX[31:26] + 1), 0xB and 0x1F (an SMT level of one thread and a core level of the
+  count, `ceil(log2(count))` id bits) and 0x80000008 (ECX); leaf 0 reports up to 0x1F.
+  Each `fexmac_thread` gets a logical CPU number when it is created: the lowest one no
+  live thread of the context has, or, with more threads than CPUs, the next one in
+  turn. It stays the thread's and is what the guest reads as the APIC id (leaf 1
+  EBX[31:24]), the x2APIC id (0xB/0x1F EDX), `rdtscp`'s TSC_AUX and `rdpid` (both were
+  a compiled-in 0; the code cache port revision is 8 for that). It is not the host CPU
+  the thread runs on: macOS has no public way to ask, and a guest wants stable numbers
+  below the count. `fexmac_cpuid` from a system call callback reports that thread's
+  numbers, elsewhere CPU 0's. Tests: `fexmac_library_test cpu-count-*` (through
+  `fexmac_cpuid` and guest `cpuid`/`rdtscp`/`rdpid`).
 - **Guest state** (`fexmac_x86_state`): general registers, `rip`, `rflags` as `pushf`
   would see it, FS and GS bases, the six segment selectors (setting `cs`, `ds`, `es` or
   `ss` reloads that segment's base from the descriptor table), MXCSR and `mxcsr_mask`
@@ -148,19 +198,31 @@ The header documents every function. The design decisions:
 - **One context per process.** The core's configuration, its log hooks and the fault
   handlers are process-wide, so a second `fexmac_context_create` returns `BUSY` until the
   first context is destroyed. A context can be destroyed and created again. A failed
-  create leaves nothing process-wide changed, log hooks included.
+  create leaves nothing process-wide changed, log hooks included. **Destroy gives the
+  memory back** (round 4 A4): every host page the library changed for itself (write
+  protection of translated code, a `FEXMAC_WRITE_FORCE` window left open) gets the
+  protection its registration gives it again, so the embedder can write its memory
+  natively or register it with a new context. Before, translated pages stayed read-only
+  after destroy (round 3 `destroy_prot.log`). Tests: `fexmac_library_test
+  destroy-protections` (native writes after destroy, caught by the test's own handler)
+  and `unmap-protections`.
 - **Code buffers.** Translated code goes into the context's code buffers (16MB first,
   each next one twice the last, up to 128MB, each ending in an inaccessible 16K page).
   The first is made with the context's first `fexmac_thread_create`; if it cannot be
   made (`mmap` of `MAP_JIT` memory fails, or the guard page cannot be placed), that call
   returns `FEXMAC_ERROR_OUT_OF_MEMORY` with the reason logged (`Couldn't make a 16 MiB
-  code buffer: couldn't ... (errno ...)`) and a later call can try again. Later buffers
+  code buffer: couldn't ... (errno ...)`) and a later call can try again (both causes
+  tested, the guard with the kernel refusing the real mapping:
+  `fexmac_library_hook_test code-buffer-guard-*`; the failed buffer is freed). Later buffers
   are made while translating, where there is no way back to the embedder: a failure then
   ends the process with that message at assert level. One block may have at most 64MB
   of host code (half the largest buffer, so it always fits a fresh one): the translator
   gives up on larger blocks, a code-cache entry claiming more is rejected (and the
   block compiled instead), and the core never retries buffers for a size that cannot
-  fit.
+  fit. The pointer to the current shared buffer is read (at every thread creation and
+  translation) and replaced under one lock since round 4; before, thread creation read
+  it unlocked while a translating thread could replace it, a data race
+  ThreadSanitizer reports (`code-buffer-creation-race`).
 - **Locking.** One registry lock guards the tables of live handles, every thread's
   running and in-callback flags and every context's count of calls in progress, so a
   handle check and the state change that follows it are one step: a destroy that races
@@ -240,8 +302,17 @@ A signal sent with `kill` or `pthread_kill` also arrives with `si_code` 2 (SIGSE
 synchronous abort (exception class 0x20 to 0x26 with the fault address equal to
 `si_addr`), while a signal the thread sent itself arrives after its `kill` system call
 (class 0x15). A signal sent by another thread leaves this thread's last syndrome in
-place, so the address is compared too; the one case misread is a signal sent while the
-thread's last exception was a fault at address 0.
+place, so the address is compared too. But macOS gives such a signal a fault address of 0
+in the context (measured on the M6: ESR 0x92000007, a stale page fault, FAR 0), so before
+round 4 a sent SIGSEGV was often taken for a guest access to address 0 (38 to 103 of
+2,000 signals sent to a thread running loads and stores stopped the run as a page fault
+at 0). Now, for an abort syndrome at address 0, the instruction at `pc` decides: an
+instruction abort or alignment fault needs `pc` (or `sp`) to be at fault; a data abort
+needs a load or store that can address 0 (a literal load cannot; a register-offset form
+is computed; any other form needs its base register within 64K of 0). The case still
+misread: a signal sent while the thread executes a load or store whose base is within
+64K of 0. Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
+reach the handler; real guest accesses to 0 and 0x10 stay page faults).
 
 ### What the library claims
 
@@ -412,6 +483,15 @@ One way per process:
    and calls `fexmac_handle_fault(signal, info, ucontext)` first in its handlers for
    SIGBUS and SIGSEGV. A return of 1 means the library has edited the context and the
    host must return at once.
+
+**Signals sent from outside.** With way 1, a SIGSEGV or SIGBUS sent to the process (with
+`kill` or `pthread_kill`) while the embedder's chained handler for that signal is running
+re-enters that handler, even if it was installed without `SA_NODEFER`: the library never
+blocks the synchronous fault signals around the handler it chains to, because on macOS a
+fault while its signal is blocked hangs the thread. Without the library such a second
+signal would wait until the handler returned. A chained handler that must not be
+re-entered has to guard itself (a flag it checks on entry). Tested:
+`fexmac_library_test sent-*` (nesting 2 with the library, 1 without).
 
 ### A fault inside the library's handler crashes instead of hanging
 
@@ -1217,8 +1297,19 @@ stack reached through other registers), whose accesses would then need no orderi
   the package D review were fixed the default for registered memory was `full`, as an
   interim. Host writes to such pages must be bracketed with
   `fexmac_memory_write_begin`/`_end`. Not seen: writes through another mapping of the
-  memory (aliases, below) and writes to host pages registered with
-  `FEXMAC_PROT_ALLOW_UNENFORCED` mixed protections ("Granularity").
+  memory (aliases, below). **Code on a host page with mixed protections** (round 4 A6):
+  a guest page the guest may not write that shares a 16K host page with one it may
+  (`FEXMAC_PROT_ALLOW_UNENFORCED`, or a partial unmap) is writable on the host, so a
+  guest store to it succeeds without a fault (the enforcement limit in "Granularity")
+  and write protection cannot see it. Measured before the fix: the next run executed the
+  old translation, compiled in the run or loaded from the code cache. Now blocks from such
+  pages check their guest bytes before every instruction (the core's
+  `ForceFullSMCDetection`, what `SMCCHECKS full` does everywhere), and that is part of
+  the code cache key, so the new bytes always run; code there costs about 1.6 to 1.7
+  times as much (a short ALU loop, load about 7), code on every other page nothing.
+  Across runs the cache never stood in for other bytes (entries are matched against the
+  guest bytes at lookup). With `SMCCHECKS none` nothing is detected anywhere, on these
+  pages either. Tests: `fexmac_library_test mixed-page-*`.
 - `SMCCHECKS full` (an option): the translator checks the guest bytes of each block
   before every instruction, everywhere, aliases included; on loops of 3 to 8 instructions
   with memory accesses it costs 2 to 6 times the time of `none` (the review's
@@ -1330,6 +1421,36 @@ The on-disk code cache (design, keys, checks and trust model:
 - **Size:** each cache file is limited by `DISKCACHEMAXFILESIZE`, 256MB by default; a full
   file continues in a new generation, the previous one is still read, older ones are
   deleted. See the design document for why.
+- **Out of space** (round 4, tested on a small disk image,
+  `Scripts/macos_cache_nospace_tests.py`): with no room for the database's first records
+  the cache is `UNAVAILABLE` for the run; an append, a rotation or a large batch that
+  does not fit is dropped (counted in `cache_entries_dropped`), the part already written
+  is cut back off the files, and nothing is reported damaged. Every run gives the right
+  answer; once there is space again the next runs save what was dropped and reject
+  nothing.
+- **Bucket identity (2.2, round 4 A5).** The bucket (which cache files a context uses)
+  is keyed by the core's build, the CPU model and features, the code-affecting options
+  and the program. `fexmac_context_cache_identity` gives it as text
+  (`<machine bucket>-<process bucket>`, the bucket directory's and the database's
+  names): two contexts with the same identity share the files. What identifies the
+  core's build: the standalone archive carries a SHA-256 of its own first prelinked
+  object, made when it is built (`MakeBuildID.cmake`; the same for every program linked
+  with that archive, different for any other build: flags, compiler, an edited source);
+  the dylib form, its own LC_UUID. The program is identified by its LC_UUID, so by
+  default a cache made by one program is not used by another, even with the same
+  library (round 3: 83 blocks compiled against 0). `fexmac_config.cache_build_identity`
+  (1 to 256 bytes) takes the place of the program's LC_UUID: programs linked with the
+  same library build that give the same identity share one cache deliberately (a
+  pre-translation helper and the program it prepares); the core's build stays in the
+  key. With the core linked in without the archive's build step (in-tree tools), nothing
+  but the program's LC_UUID identifies the core, so an identity is refused
+  (`FEXMAC_ERROR_UNSUPPORTED`). **Trust:** the identity is a name, not a secret or a
+  signature; a cache file is code that will run, and any program running as the user
+  that gives the same identity with the same library build writes files this program
+  runs (as any program running as the user can write the cache directory anyway). Share
+  an identity only between equally trusted programs. Tests:
+  `fexmac_library_test cache-identity-*` (two binaries of one library, a deliberately
+  different build of it, `libfexmac_bundle_variant.a`, and the plain static form).
 - **Flush:** `fexmac_context_flush_cache` waits for the cache writer and syncs the files
   (`F_FULLFSYNC`). Call it before exiting; `FEXMAC_ERROR_UNSUPPORTED` if the context does
   not write a cache. It waits for another process's lock at most once per process.
@@ -1356,11 +1477,15 @@ The on-disk code cache (design, keys, checks and trust model:
 | `fexmac` | static library | targets in this build; CMake adds the core and its libraries |
 | `fexmac_bundle` → `build/Lib/libfexmac_bundle.a` | one prelinked object in an archive | projects outside this build: `clang ... libfexmac_bundle.a -lc++` |
 | `fexmac_shared` → `libfexmac.dylib` | dylib exporting only `fexmac_*` | an embedder that signs it and itself with one Team ID |
-| `fexmac_testing` | static library with the test hooks | `fexmac_hook_test` and `FEXCoreCacheTest` only |
+| `fexmac_testing` | static library with the test hooks | `fexmac_hook_test`, `fexmac_library_hook_test` and `FEXCoreCacheTest` only |
+| `fexmac_variant` → `libfexmac_bundle_variant.a` | a deliberately different build (one string differs), as a standalone archive | the cache identity test only |
 
 The standalone archive is made with `ld -r` (Apple's single-object prelink) from the
 library and every archive the core needs, with an exported-symbols list, so only the
-`fexmac_*` functions stay global. A program linked with it depends on `libSystem` and
+`fexmac_*` functions stay global. Since round 4 in two steps: the first `ld -r` keeps
+every global symbol, `MakeBuildID.cmake` writes the SHA-256 of that object into a strong
+definition of `FEXCoreTranslatorBuildID` (the build identity of the code cache key), and
+the second `ld -r` adds it and applies the exported-symbols list. A program linked with it depends on `libSystem` and
 `libc++` only. The build checks that none of the production forms exports a test hook
 (`check_no_test_hooks.sh`).
 
@@ -1466,6 +1591,20 @@ variables for supported options only. With `FEX_DISKCACHE=1` it switches the cod
 mapped as a code range, flushes before exiting and prints the translation counters.
 `FEXCoreCacheTest` uses `fexmac.h` and the test hooks of `fexmac_testing.h` only.
 
+### Round 4 tests
+
+`fexmac_library_test` (linked like `fexmac_c_test`, every subtest in its own child):
+`fp-*` (floating-point mode at the boundary), `cpu-count-*` (logical CPU count and
+numbers), `destroy-protections`, `unmap-protections`, `cache-identity-*` (runs the
+helper embedders `fexmac_cache_identity_helper_a`, `_b`, `_variant` and `_static`, found
+next to the test or in `FEXMAC_HELPER_DIR`), `mixed-page-*` (code on mixed host pages;
+`mixed-page-cost` reports what the byte checks cost) and `sent-*` (sent signals and
+chained handlers). `fexmac_library_hook_test` (linked with `fexmac_testing`):
+`code-buffer-guard-fails-first`, `code-buffer-guard-fails-later-dies`,
+`code-buffer-creation-race` (`FEXMAC_RACE_SECONDS`, default 5; the race it covers shows
+reliably only under ThreadSanitizer). `fexmac_syscall_bench` measures the system call
+round trip. `Scripts/macos_cache_nospace_tests.py --cache-test build/Bin/FEXCoreCacheTest
+--work DIR` runs the code cache out of space on a disk image.
 ## Constraints specific to macOS on Apple silicon
 
 - **No guest memory below 4GB.** The system reserves the first 4GB of every 64-bit

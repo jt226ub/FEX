@@ -93,7 +93,13 @@ Details: the reference, "Host calls and guest calls".
   `TSODEFERRED` option skips the cost until then.
 - **The code cache.** Set `code_cache_enabled` so translations are saved and the next
   launch does not repeat them. Read the trust rules in the header first: a cache file is
-  code that will run.
+  code that will run. A cache is used by the program that made it; for a helper program
+  that prepares the cache for another (pre-translation), give both the same
+  `cache_build_identity` (2.2) and check with `fexmac_context_cache_identity` that they
+  report the same bucket. Both must be linked with the same library build.
+- **How many CPUs the guest sees.** The host's active count by default; a fixed count with
+  `guest_cpu_count` (2.2) when the guest expects one (a console's core count). Each
+  `fexmac_thread` gets its own CPU number for the APIC ids, `rdtscp` and `rdpid`.
 - **Options.** Only options whose effect on macOS has been checked are accepted; any
   other name is refused. `fexmac_option_known` tells you.
 
@@ -104,6 +110,12 @@ Details: the reference, "Host calls and guest calls".
 - **16K pages.** Guest software assumes 4K. Protection finer than 16K cannot always be
   enforced; the library tells you when it cannot (`FEXMAC_DONE_UNENFORCED`).
 - **One context per process.**
+- **Floating-point mode.** Your callbacks run in your own floating-point mode, never the
+  guest's. A handler you install for an asynchronous signal (a timer, a profiler) can
+  interrupt guest code and then runs in the guest's mode: set FPCR there if it does
+  floating-point work.
+- **fork.** Call `fexmac_before_fork` / `fexmac_after_fork` around it (the reference says
+  why); threads created before the fork must not run in the child.
 - **Apple silicon and macOS only.**
 
 The current list, with what has and has not been shown on real hardware, is in

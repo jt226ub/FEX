@@ -145,7 +145,9 @@ typedef enum fexmac_syscall_action {
  * The callback may: read and write this thread's state; create threads (for a guest
  * `clone`) and set their state; destroy other threads that are not running; invalidate;
  * call fexmac_cpuid. It may not run any thread (that would nest a second dispatcher on
- * this host stack) and may not destroy its own thread; both return FEXMAC_ERROR_BUSY. */
+ * this host stack) and may not destroy its own thread; both return FEXMAC_ERROR_BUSY.
+ * It runs in the host's floating-point mode (see fexmac_thread_run); a set_state that
+ * changes MXCSR applies when the guest resumes. */
 typedef fexmac_syscall_action (*fexmac_syscall_fn)(fexmac_thread* thread, void* user_data);
 
 typedef enum fexmac_log_level {
@@ -159,7 +161,9 @@ typedef enum fexmac_log_level {
  * a signal handler: a message the core produces while the library handles a fault is
  * written to standard error with write(2) instead. It must not call fexmac: the core can
  * log while the library holds its locks, so such calls are refused (FEXMAC_ERROR_BUSY;
- * NULL or no effect for the functions without a result). */
+ * NULL or no effect for the functions without a result). It runs in the host's
+ * floating-point mode, also when the core logs while translating for a running guest
+ * thread (see fexmac_thread_run). */
 typedef void (*fexmac_log_fn)(fexmac_log_level level, const char* message, void* user_data);
 
 typedef struct fexmac_config {
@@ -261,7 +265,9 @@ FEXMAC_EXPORT int fexmac_option_known(const char* name);
 FEXMAC_EXPORT fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context** out_context);
 
 /* Destroys a context with no threads left and no call in progress on another host
- * thread (FEXMAC_ERROR_BUSY otherwise). */
+ * thread (FEXMAC_ERROR_BUSY otherwise). Registered guest memory is left with the host
+ * protection its registration gives it (see "Granularity"): the library's own changes
+ * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone. */
 FEXMAC_EXPORT fexmac_result fexmac_context_destroy(fexmac_context* context);
 
 /* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx.
@@ -560,7 +566,18 @@ FEXMAC_EXPORT void fexmac_stop_init(fexmac_stop* stop);
  *
  * After any stop the thread's state is consistent and the host stack is back where
  * fexmac_thread_run started: run again to continue from rip, or set a new state first
- * (for example a signal frame the embedder built for a guest handler). */
+ * (for example a signal frame the embedder built for a guest handler).
+ *
+ * Floating-point mode. Guest code runs with the guest's mode in FPCR (rounding and
+ * flush-to-zero from MXCSR, MXCSR.DAZ as FPCR.FIZ; the x87 rounding too with
+ * X87REDUCEDPRECISION), from the first block: an MXCSR set with fexmac_thread_set_state is
+ * in force at once. Embedder code the library calls (the system call callback, the log
+ * callback, a signal handler it chains to) runs with the FPCR this host thread had when it
+ * called fexmac_thread_run, and that FPCR is back when fexmac_thread_run returns, however
+ * the run ended. The guest's mode is kept for the next run as the guest left it (a
+ * get_state / set_state of the unchanged state keeps it). A handler for a signal the
+ * library does not handle (SIGALRM, SIGUSR1, ...) interrupting guest code runs in the
+ * guest's mode: if it does floating-point work it must set FPCR itself and restore it. */
 FEXMAC_EXPORT fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop);
 
 /* Asks a thread to stop. May be called from any host thread, including from a signal
@@ -794,9 +811,9 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *    access back and lets the write happen (exact at the faulting instruction, see "Guest
  *    memory faults"). Host writes to such pages must be bracketed (see "Writes by the
  *    embedder" below). NOT seen: writes through another mapping of the same memory (the
- *    embedder that made the alias calls fexmac_invalidate for it) and writes to host
- *    pages registered with FEXMAC_PROT_ALLOW_UNENFORCED mixed protections (see
- *    "Granularity"). SMCCHECKS full (an option): the core checks the guest bytes of the
+ *    embedder that made the alias calls fexmac_invalidate for it). Code on a host page
+ *    with mixed protections is checked instead of protected (see "Granularity").
+ *    SMCCHECKS full (an option): the core checks the guest bytes of the
  *    current block before every instruction, everywhere; correct for aliases too, 2 to 6
  *    times slower on tight loops. SMCCHECKS none: no detection anywhere.
  *
@@ -840,9 +857,12 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *   4K page next to an accessible one is readable (and writable, next to a writable
  *   one) without a fault (stack guard pages, ASan-style red zones, end-of-buffer guards
  *   do not work there); a read-only page next to a writable one is writable.
- *   Self-modifying-code write protection does not cover a guest page that is not
- *   writable for the guest but shares a host page with a writable one (a write to it is
- *   not seen: run SMCCHECKS full or call fexmac_invalidate). Still enforced everywhere:
+ *   Self-modifying code there: a guest page that is not writable for the guest but
+ *   shares a host page with a writable one cannot be write-protected, so with SMCCHECKS
+ *   mtrack (the default) blocks translated from it check their guest bytes before every
+ *   instruction (as SMCCHECKS full does everywhere; such code runs about 1.6 to 1.7 times
+ *   slower), and a store the guest makes to it, which x86 would have refused, is seen at
+ *   the next instruction. Still enforced everywhere:
  *   mapped/unmapped and protection reporting (fexmac_memory_query and the fault
  *   details), and instruction fetch only from guest-executable 4K pages. Lay guest
  *   memory out on 16K boundaries, or keep each host page's guest pages to one of the

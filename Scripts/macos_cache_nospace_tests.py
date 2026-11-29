@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 CACHE_LINE = re.compile(r"^Code cache: compiled (\d+) loaded (\d+) rejected (\d+) queued (\d+)$", re.M)
 STATE_LINE = re.compile(r"^Code cache state: (\d+) dropped (\d+) replaced (\d+) reset (\d+)$", re.M)
@@ -186,8 +187,9 @@ def main():
     work = os.path.abspath(args.work)
     os.makedirs(work, exist_ok=True)
     image = os.path.join(work, "nospace.dmg")
-    volume = os.path.join(work, "volume")
-    os.makedirs(volume, exist_ok=True)
+    # The mount point is a new private directory under the temporary directory: hdiutil
+    # refuses to mount on a directory of another (external) volume ("Permission denied").
+    volume = tempfile.mkdtemp(prefix="fexmac-nospace-")
     subprocess.run(["hdiutil", "create", "-size", args.size, "-fs", "HFS+", "-volname", "fexnospace", "-ov", image], check=True,
                    capture_output=True, timeout=120)
     subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", volume, image], check=True, capture_output=True, timeout=120)
@@ -209,6 +211,8 @@ def main():
         subprocess.run(["hdiutil", "detach", volume], capture_output=True, timeout=120)
         if os.path.exists(image):
             os.unlink(image)
+        if os.path.isdir(volume) and not os.listdir(volume):
+            os.rmdir(volume)
     print("%d passed, %d failed" % (passes, len(failures)))
     for name in failures:
         print("FAIL: %s" % name)
