@@ -549,7 +549,8 @@ def check_case_in(tool, name, src, prot, clean, ref_src, d):
                 found.setdefault("died", []).append(tag + " " + what)
         if "_rc" in f or "_rc" in r or "_rc" in c:
             continue
-        if f.get("a.reason") != "3" or f.get("a.trap") != "14":
+        # A case named *-gp* must stop with #GP (trap 13) instead of a page fault.
+        if f.get("a.reason") != "3" or f.get("a.trap") != ("13" if "-gp" in name else "14"):
             found.setdefault("no-fault", []).append(tag + " reason " + str(f.get("a.reason")))
         checks = [("at-fault", diff(f, r, "a", "a"))]
         if name.startswith("rep-") and f.get("a.reason") == "3":

@@ -56,6 +56,7 @@
 #endif
 
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
@@ -486,6 +487,28 @@ namespace {
       const uint32_t Opc = Instruction >> 30;
       const bool SIMD = (Instruction >> 26) & 1;
       Size = 2 * (SIMD ? (4ULL << Opc) : (Opc == 2 ? 8 : 4));
+    }
+    // cmpxchg16b (CASPAL of two 64-bit registers) needs its operand 16-byte aligned: x86
+    // raises #GP(0) otherwise, whatever the memory (final review of round 4, F2: the core
+    // ended the process with "Unhandled JIT SIGBUS CASPAL"). The guest state is the state
+    // before the instruction, as for any fault at it.
+    if ((Instruction & 0xFFA07C00u) == 0x48207C00u) {
+      const uint32_t BaseRegister = (Instruction >> 5) & 31;
+      const uint64_t Base = BaseRegister == 31 ? State.__sp : State.__x[BaseRegister];
+      if (Base & 15) {
+        SpillGuestState(Current, Context);
+        fexmac_stop Stop {};
+        Stop.instruction_address = Thread->CurrentFrame->State.rip;
+        Stop.reason = FEXMAC_STOP_GUEST_FAULT;
+        Stop.signal = SIGSEGV;
+        Stop.si_code = 0x80; // SI_KERNEL, as Linux reports #GP
+        Stop.trap_number = FEXCore::X86State::X86_TRAPNO_GP;
+        Stop.error_code = 0;
+        Stop.fault_address = 0;
+        Stop.access = 0;
+        LeaveDispatcherFromHandler(Current, Context, Stop);
+        return true;
+      }
     }
     if (!HostAllows(Address, Size, Write)) {
       for (uint64_t Byte : {Address, (Address + Size - 1) & ~(GuestMemory::GuestPage - 1)}) {
