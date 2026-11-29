@@ -1602,6 +1602,28 @@ std::vector<LitmusTest> MakeTests() {
     };
     T.push_back(std::move(t));
   }
+  // Round 4 review: rep cmps loaded its RSI side with a plain load (the RDI side was
+  // ordered). The reader compares the flag (through rsi) with a constant 1 by repe cmpsq
+  // (rcx 1), then loads the data.
+  T.push_back(Stack("MP-repcmps-rsi", "message passing, reader's repe cmpsq reads the flag through rsi, then the data", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.MovImm(RAX, 0);
+      A.MovImm(RCX, 1);
+      A.Lea(RSI, RBX, D.Y);
+      A.Lea(RDI, R8, ConstOne);
+      A.U8(0xF3);
+      A.U8(0x48);
+      A.U8(0xA7); /* repe cmpsq */
+      A.U8(0x0F);
+      A.U8(0x94);
+      A.U8(0xC0); /* sete al */
+      A.Load(RDX, RBX, D.X);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
   {
     auto t = Stack("MP-vmovntdqa", "message passing, scalar stores, reader's 32-byte vmovntdqa loads of flag and data", [=](Asm& A, int Role) {
       if (Role == 0) {
