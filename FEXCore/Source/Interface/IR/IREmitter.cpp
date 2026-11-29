@@ -95,6 +95,7 @@ void IREmitter::ResetWorkingList() {
   InvalidNode = reinterpret_cast<Ref>(DualListData.ListAllocate(sizeof(OrderedNode)));
   memset(InvalidNode, 0, sizeof(OrderedNode));
   CurrentCodeBlock = nullptr;
+  LastCodeBlockHint = nullptr;
 }
 
 void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
@@ -148,11 +149,17 @@ void IREmitter::RemoveArgUses(Ref Node) {
 }
 
 void IREmitter::RemovePostRA(Ref Node) {
+  if (Node == LastCodeBlockHint) {
+    LastCodeBlockHint = nullptr;
+  }
   Node->Unlink(DualListData.ListBegin());
 }
 
 void IREmitter::Remove(Ref Node) {
   RemoveArgUses(Node);
+  if (Node == LastCodeBlockHint) {
+    LastCodeBlockHint = nullptr;
+  }
 
   Node->Unlink(DualListData.ListBegin());
 }
@@ -167,8 +174,10 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
   } else {
     LOGMAN_THROW_A_FMT(CurrentCodeBlock != nullptr, "CurrentCodeBlock must not be null here");
 
-    // Find last block
-    auto LastBlock = CurrentCodeBlock;
+    // Find last block. Blocks are only ever inserted after a block or unlinked through
+    // Remove (which drops the hint), so the end is reachable from the last block this
+    // appended as well as from the current one.
+    auto LastBlock = LastCodeBlockHint ? LastCodeBlockHint : CurrentCodeBlock;
 
     while (LastBlock->Header.Next.GetNode(DualListData.ListBegin()) != InvalidNode) {
       LastBlock = LastBlock->Header.Next.GetNode(DualListData.ListBegin());
@@ -176,6 +185,7 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
 
     // Append it after the last block
     LinkCodeBlocks(LastBlock, CodeNode);
+    LastCodeBlockHint = CodeNode;
   }
 
   SetWriteCursor(OldCursor);
