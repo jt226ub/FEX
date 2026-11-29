@@ -843,6 +843,9 @@ typedef fexmac_host_call_action (*fexmac_host_fn)(fexmac_thread* thread, fexmac_
 
 /* Registers `address` (below 2^47, not 0) as a host-call point. FEXMAC_ERROR_BUSY if it
  * is already a point, in the span of a range, or in the library's reserved return page.
+ * FEXMAC_ERROR_OUT_OF_MEMORY if the registry cannot get the memory it needs (nothing is
+ * registered then; this, and FEXMAC_ERROR_OUT_OF_MEMORY from fexmac_host_call_add_range,
+ * are new in round 5: before, the process ended).
  * Register tables of imports as ONE range where they are evenly spaced: a range costs
  * nothing per point until a point is first reached (apart from 16 bytes for each 4K guest
  * page holding one of its points, for at most 65,536 pages; a range over more pages is one

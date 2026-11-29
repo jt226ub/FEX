@@ -770,28 +770,56 @@ fexmac_result HostCallRegistry::Add(uint64_t First, uint64_t Stride, uint64_t Co
       return FEXMAC_ERROR_BUSY;
     }
   }
+  // Everything that can fail comes first, with nothing changed yet (the registration is
+  // refused with FEXMAC_ERROR_OUT_OF_MEMORY and leaves no trace): the filter's room, the
+  // bindings, room in the lists, the range's node. What follows cannot fail.
+  const bool Wide = PageCount(First, Stride, Count) > MaxFilterPages;
+  if (!Wide && !Pages.Reserve(PageCount(First, Stride, Count))) {
+    return FEXMAC_ERROR_OUT_OF_MEMORY;
+  }
   Range R {Stride, Count, Fn, UserData, nullptr};
-  if (Count == 1) {
-    R.Single = NewBinding(Fn, UserData, 0);
+  fextl::vector<std::pair<HostCallSite*, HostCallBinding*>> Rebind;
+  try {
+    if (Count == 1) {
+      R.Single = NewBinding(Fn, UserData, 0);
+    }
+    // Points translated before (registered earlier, then removed) get the new binding.
+    for (auto SiteIt = SiteIndex.lower_bound(First); SiteIt != SiteIndex.end() && SiteIt->first <= Last; ++SiteIt) {
+      const uint64_t Offset = SiteIt->first - First;
+      if (Offset % Stride == 0) {
+        Rebind.emplace_back(SiteIt->second, nullptr);
+        Rebind.back().second = R.Single ? R.Single : NewBinding(Fn, UserData, static_cast<uint32_t>(Offset / Stride));
+      }
+    }
+    Bindings.reserve(Bindings.size() + 1 + Rebind.size());
+    if (Wide) {
+      WideSpans.reserve(WideSpans.size() + 1);
+    }
+    Ranges.emplace(First, R);
+  } catch (const std::bad_alloc&) {
+    for (auto& [Site, Binding] : Rebind) {
+      if (Binding && Binding != R.Single) {
+        FreeBinding(Binding);
+      }
+    }
+    if (R.Single) {
+      FreeBinding(R.Single);
+    }
+    return FEXMAC_ERROR_OUT_OF_MEMORY;
+  }
+  if (R.Single) {
     Bindings.push_back(R.Single);
   }
-  Ranges.emplace(First, R);
-  if (PageCount(First, Stride, Count) > MaxFilterPages) {
+  if (Wide) {
     WideSpans.emplace_back(First, Last);
   } else {
     ForEachPage(First, Stride, Count, [&](uint64_t Page) { Pages.Add(Page); });
   }
-  // Points translated before (registered earlier, then removed) get the new binding.
-  for (auto SiteIt = SiteIndex.lower_bound(First); SiteIt != SiteIndex.end() && SiteIt->first <= Last; ++SiteIt) {
-    const uint64_t Offset = SiteIt->first - First;
-    if (Offset % Stride == 0) {
-      HostCallBinding* Binding = R.Single;
-      if (!Binding) {
-        Binding = NewBinding(Fn, UserData, static_cast<uint32_t>(Offset / Stride));
-        Bindings.push_back(Binding);
-      }
-      SiteIt->second->Binding.store(Binding, std::memory_order_release);
+  for (auto& [Site, Binding] : Rebind) {
+    if (Binding != R.Single) {
+      Bindings.push_back(Binding);
     }
+    Site->Binding.store(Binding, std::memory_order_release);
   }
   AnyFlag.store(true, std::memory_order_release);
   *SpanEnd = Last + 1;

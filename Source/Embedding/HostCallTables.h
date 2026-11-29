@@ -115,9 +115,21 @@ public:
     }
   }
 
-  void Add(uint64_t Page) {
-    if (!Slots || (Used + 1) * 2 > Mask + 1) {
-      Grow();
+  // Makes room for Extra more pages, so that that many Adds cannot need memory. False if
+  // the memory cannot be had (the filter is unchanged).
+  bool Reserve(uint64_t Extra) {
+    uint64_t Want = Size() ? Size() : 64;
+    while ((Used + Extra) * 2 > Want) {
+      Want *= 2;
+    }
+    return Want == Size() || Grow(Want);
+  }
+
+  // False if a page new to the filter needed memory that could not be had (the filter is
+  // unchanged): never after a successful Reserve covering it.
+  bool Add(uint64_t Page) {
+    if ((!Slots || (Used + 1) * 2 > Mask + 1) && !Grow(Slots ? Size() * 2 : 64)) {
+      return false;
     }
     const uint64_t Key = Page + 1;
     uint64_t i = Home(Key);
@@ -129,6 +141,7 @@ public:
       ++Used;
     }
     ++Slots[i].Count;
+    return true;
   }
 
   // True if the page was held (one registration fewer now).
@@ -183,13 +196,12 @@ private:
     uint64_t H = Key * 0x9E3779B97F4A7C15ull;
     return (H ^ (H >> 29)) & Mask;
   }
-  void Grow() {
+  bool Grow(uint64_t NewSize) {
     Slot* Old = Slots;
     const uint64_t OldSize = Size();
-    const uint64_t NewSize = OldSize ? OldSize * 2 : 64;
     Slot* New = NewArray<Slot>(NewSize);
     if (!New) {
-      throw std::bad_alloc();
+      return false;
     }
     Slots = New;
     Mask = NewSize - 1;
@@ -203,6 +215,7 @@ private:
       }
     }
     FreeArray(Old, OldSize);
+    return true;
   }
   Slot* Slots {};
   uint64_t Mask {};
