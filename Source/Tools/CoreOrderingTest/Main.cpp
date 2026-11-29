@@ -427,6 +427,33 @@ struct Asm {
     U8(0x2A);
     Mem(X, Base, Disp);
   }
+  // pcmpeqd x, x (all ones) and pxor x, x (zero), x < 8.
+  void AllOnes(int X) {
+    U8(0x66); U8(0x0F); U8(0x76); U8(0xC0 | (X << 3) | X);
+  }
+  void Zero(int X) {
+    U8(0x66); U8(0x0F); U8(0xEF); U8(0xC0 | (X << 3) | X);
+  }
+  // vmaskmovps xmm, xmmMask, [base + disp32] (VEX.128.66.0F38 2C) and the store form
+  // vmaskmovps [base + disp32], xmmMask, xmm (2E); registers < 8, base < 8.
+  void VmaskmovpsLoad(int X, int Mask, int Base, int32_t Disp) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x2C);
+    U8(0x80 | (X << 3) | (Base & 7));
+    U32(Disp);
+  }
+  void VmaskmovpsStore(int Base, int32_t Disp, int Mask, int X) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x2E);
+    U8(0x80 | (X << 3) | (Base & 7));
+    U32(Disp);
+  }
+  // vpgatherdd xmm, [base + xmmIndex*1 + disp32], xmmMask (VEX.128.66.0F38.W0 90 /VSIB);
+  // registers < 8, base < 8. The mask is cleared by the instruction.
+  void Vpgatherdd(int X, int Base, int Index, int32_t Disp, int Mask) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x90);
+    U8(0x84 | (X << 3));
+    U8((Index << 3) | (Base & 7));
+    U32(Disp);
+  }
   void VmovntdqaLoad(int Y, int Base, int32_t Disp) {
     U8(0xC4);
     U8(((~Y >> 3) & 1) << 7 | 1 << 6 | ((~Base >> 3) & 1) << 5 | 0x02);
@@ -1505,6 +1532,69 @@ std::vector<LitmusTest> MakeTests() {
         A.MovntdqaLoad(2, RBX, D.X);
         A.MovdquStore(R12, 0, 1);
         A.MovdquStore(R12, 16, 2);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  // Round 4 review: masked moves and gathers (AVX), which were plain with every ordering
+  // setting on (VLoadVectorMasked, VStoreVectorMasked, VLoadVectorGatherMasked in the JIT).
+  {
+    auto t = Stack("MP-vmaskmov-ld", "message passing, scalar stores, reader's vmaskmovps loads of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.X + 8, RAX);
+        A.Store(RBX, D.Y, RAX);
+        A.Store(RBX, D.Y + 8, RAX);
+      } else {
+        A.AllOnes(2);
+        A.VmaskmovpsLoad(1, 2, RBX, D.Y);
+        A.VmaskmovpsLoad(3, 2, RBX, D.X);
+        A.MovdquStore(R12, 0, 1);
+        A.MovdquStore(R12, 16, 3);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = Stack("MP-vmaskmov-st", "message passing, writer's vmaskmovps stores of data and flag, scalar loads", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovdquLoad(0, R8, ConstFull);
+        A.AllOnes(2);
+        A.VmaskmovpsStore(RBX, D.X, 2, 0);
+        A.VmaskmovpsStore(RBX, D.Y, 2, 0);
+      } else {
+        A.Load(RAX, RBX, D.Y);
+        A.Load(RDX, RBX, D.X + 8);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = Stack("MP-vpgather", "message passing, scalar stores, reader's vpgatherdd of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.Y, RAX);
+      } else {
+        A.Zero(1);
+        A.AllOnes(2);
+        A.Vpgatherdd(4, RBX, 1, D.Y, 2);
+        A.AllOnes(2);
+        A.Vpgatherdd(5, RBX, 1, D.X, 2);
+        A.MovdquStore(R12, 0, 4);
+        A.MovdquStore(R12, 16, 5);
       }
     }, true);
     t.Classify = [](const uint64_t*, const uint64_t* R1) {
