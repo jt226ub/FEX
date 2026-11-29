@@ -5,7 +5,7 @@
  * other threads may be executing the same translated code.
  *
  *   fexmac_backpatch_test gap --side load|store [--seconds N] [--qos interactive|background]
- *                             [--tso on|off] [--readers N] [--no-placement]
+ *                             [--tso on|off] [--readers N] [--no-placement] [--no-patch]
  *
  * "gap" is the translator-level equivalent of XModProbe's straddle layout
  * (Source/Tools/OrderingCostProbe/XModProbe.c): message passing between a writer and
@@ -17,7 +17,8 @@
  * test's block placement (fexmac_testing_set_block_placement), the patched instruction
  * pair straddles a 128-byte line in every round. Load side: the reader's flag load is the
  * patched access; store side: the writer's flag store. A reader counts each time it saw
- * the flag newer than the data (forbidden under TSO).
+ * the flag newer than the data (forbidden under TSO). --no-patch (a control) runs the same
+ * rounds without ever making the patcher's address misaligned (after calibration).
  *
  * The other subtests are run as usual (each in a child process).
  */
@@ -376,7 +377,7 @@ static int WaitCells(GapThread** Threads, int Count, int Index, uint64_t Value, 
 }
 
 static int RunGap(int argc, char** argv) {
-  int StoreSide = 0, Seconds = 60, Readers = 3, Placement = 1, TsoOn = 1;
+  int StoreSide = 0, Seconds = 60, Readers = 3, Placement = 1, TsoOn = 1, NoPatch = 0;
   qos_class_t Qos = QOS_CLASS_USER_INTERACTIVE;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--side") && i + 1 < argc) {
@@ -391,6 +392,8 @@ static int RunGap(int argc, char** argv) {
       TsoOn = !strcmp(argv[++i], "on");
     } else if (!strcmp(argv[i], "--no-placement")) {
       Placement = 0;
+    } else if (!strcmp(argv[i], "--no-patch")) {
+      NoPatch = 1;
     } else {
       fprintf(stderr, "gap: unknown argument %s\n", argv[i]);
       return 2;
@@ -486,6 +489,10 @@ static int RunGap(int argc, char** argv) {
     /* Now make the patcher's access misaligned: its next iteration faults and the core
      * patches the loop the others are running. */
     const uint64_t Faults = atomic_load(&AlignmentFaults);
+    if (NoPatch && Calibrating == 0) {
+      (void)WaitAdvance(Others, Count - 1, 256, 1);
+      continue;
+    }
     Patcher->Cell[CELL_FLAG / 8] = Dummy + 12;
     const double FaultDeadline = Now() + (TsoOn ? 2 : 0.001);
     while (atomic_load(&AlignmentFaults) == Faults && Now() < FaultDeadline) {
@@ -548,10 +555,10 @@ static int RunGap(int argc, char** argv) {
       strncat(CpuText, Item, sizeof(CpuText) - strlen(CpuText) - 1);
     }
   }
-  printf("gap %s side, tso %s, %s, %d readers, placement %s (padding %d, block offset %d): %.0f s, rounds %llu, patch events %llu "
+  printf("gap %s side, tso %s, %s, %d readers,%s placement %s (padding %d, block offset %d): %.0f s, rounds %llu, patch events %llu "
          "(straddling a 128-byte line %llu, no fault seen %llu), iterations %llu, forbidden %llu, cpus %s\n",
          StoreSide ? "store" : "load", TsoOn ? "on" : "off", Qos == QOS_CLASS_BACKGROUND ? "background" : "user-interactive", Readers,
-         Placement ? "on" : "off", ChosenPad, ChosenPlacement, Now() - Start, (unsigned long long)Rounds, (unsigned long long)Patches,
+         NoPatch ? " NO PATCH (control)," : "", Placement ? "on" : "off", ChosenPad, ChosenPlacement, Now() - Start, (unsigned long long)Rounds, (unsigned long long)Patches,
          (unsigned long long)Straddled, (unsigned long long)Missed, (unsigned long long)Iterations, (unsigned long long)Forbidden, CpuText);
   if (Failed) {
     printf("FAIL: the harness did not complete\n");
