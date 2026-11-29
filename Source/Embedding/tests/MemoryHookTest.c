@@ -562,6 +562,7 @@ static void TestForkDuringApply(void) {
   fexmac_context_destroy(HookContext);
 }
 
+
 static const struct Subtest Subtests[] = {
   {"mc-hook-request-during-code-write-finish", TestRequestDuringCodeWriteFinish, 0, NULL, NULL, 0},
   {"mc-hook-smc-conversion-while-writing", TestSMCConversionWhileWriting, 0, NULL, NULL, 0},

@@ -1638,6 +1638,104 @@ static void TestSMCSecondThreadLater(void) {
   fexmac_context_destroy(SMCContext);
 }
 
+
+/* Round 5, second review, E4: code on a page moved to byte checks (a code write with two
+ * guest threads) reads its own bytes before every instruction. When the page is made
+ * inaccessible, that read faults; x86 would have faulted FETCHING the instruction, so the
+ * stop is an instruction fetch fault at it (access EXECUTE), and with the embedder's
+ * no-access limit its handler sees no data access (the guest made none). Mode 0: the
+ * embedder's own mprotect; mode 1: fexmac_memory_limit. */
+static _Atomic int CheckedFetchFaults;
+static uint8_t* CheckedFetchPage;
+static void CheckedFetchHandler(int Signal, siginfo_t* Info, void* Context) {
+  (void)Context;
+  if (A(Info->si_addr) >= A(CheckedFetchPage) && A(Info->si_addr) < A(CheckedFetchPage) + P16K) {
+    atomic_fetch_add(&CheckedFetchFaults, 1);
+    fexmac_memory_limit(SMCContext, A(CheckedFetchPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+static void CheckedFetch(int Mode) {
+  if (Mode == 1) {
+    struct sigaction Action;
+    memset(&Action, 0, sizeof(Action));
+    Action.sa_sigaction = CheckedFetchHandler;
+    Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &Action, NULL);
+    sigaction(SIGBUS, &Action, NULL);
+  }
+  fexmac_install_fault_handlers();
+  SMCContext = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(2 * P16K);
+  uint8_t* Data = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  CheckedFetchPage = Code + P16K;
+  /* On the checked page: slot (mov eax, imm32; ret) and the loop
+   * loop: mov [rdi+1], cl; call rdi; inc qword [rsi]; dec rcx; jnz loop; hlt */
+  uint8_t* Slot = CheckedFetchPage;
+  Slot[0] = 0xB8;
+  memset(Slot + 1, 0, 4);
+  Slot[5] = 0xC3;
+  uint8_t* P = CheckedFetchPage + 0x100;
+  uint8_t* Entry = P;
+  MovImm(&P, RDI, A(Slot));
+  MovImm(&P, RSI, A(Data));
+  MovImm(&P, RCX, 1ull << 40);
+  uint8_t* Loop = P;
+  Put(&P, "88 4f 01 ff d7 48 ff 06 48 ff c9 75");
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  fexmac_memory_map(SMCContext, A(Code), 2 * P16K, 7);
+  fexmac_memory_map(SMCContext, A(Data), P16K, 3);
+  fexmac_memory_map(SMCContext, A(Stack), 0x10000, 3);
+  struct SMCGuest G = {.Entry = Entry, .Stack = Stack, .Data = Data};
+  fexmac_thread_create(SMCContext, &G.Thread);
+  fexmac_thread* Idle;
+  fexmac_thread_create(SMCContext, &Idle);
+  pthread_t T;
+  pthread_create(&T, NULL, SMCRunner, &G);
+  const uint64_t Start = NowNs();
+  while (*(volatile uint64_t*)Data < 100000 && NowNs() - Start < 10000000000ull) {
+    usleep(1000);
+  }
+  Check(fexmac_memory_code_write_count(SMCContext) >= 1, "the page moved to byte checks at its code write (%" PRIu64 " code writes)",
+        fexmac_memory_code_write_count(SMCContext));
+  if (Mode == 0) {
+    mprotect(CheckedFetchPage, P16K, PROT_NONE);
+  } else {
+    fexmac_memory_limit(SMCContext, A(CheckedFetchPage), P16K, FEXMAC_PROT_NONE);
+  }
+  usleep(100000);
+  if (Mode == 1) {
+    fexmac_thread_request_stop(G.Thread);
+  }
+  pthread_join(T, NULL);
+  PrintStop("after the page was made inaccessible", &G.Stop);
+  if (Mode == 0) {
+    Check(G.Stop.reason == FEXMAC_STOP_GUEST_FAULT && G.Stop.trap_number == 14 && G.Stop.access == FEXMAC_ACCESS_EXECUTE &&
+            G.Stop.instruction_address >= A(CheckedFetchPage) && G.Stop.instruction_address < A(CheckedFetchPage) + P16K &&
+            G.Stop.fault_address == G.Stop.instruction_address,
+          "an instruction fetch fault at the instruction (access %u, trap %u)", G.Stop.access, G.Stop.trap_number);
+  } else {
+    printf("  embedder handler: %d faults on the page\n", atomic_load(&CheckedFetchFaults));
+    Check(atomic_load(&CheckedFetchFaults) == 0, "the embedder's handler saw no data access on the page (the guest made none)");
+    Check((G.Stop.reason == FEXMAC_STOP_GUEST_FAULT && G.Stop.access == FEXMAC_ACCESS_EXECUTE) || G.Stop.reason == FEXMAC_STOP_REQUESTED,
+          "the run stopped with a fetch fault (or for the request after the limit was lifted) (stop %d, access %u)", G.Stop.reason, G.Stop.access);
+    fexmac_memory_limit(SMCContext, A(CheckedFetchPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  }
+  fexmac_thread_destroy(Idle);
+  fexmac_thread_destroy(G.Thread);
+  fexmac_context_destroy(SMCContext);
+}
+static void TestCheckedFetchProtNone(void) {
+  CheckedFetch(0);
+}
+static void TestCheckedFetchLimit(void) {
+  CheckedFetch(1);
+}
+
 /* One thread alone: write protection as before (every write a code write), right results. */
 static void TestSMCSingleThread(void) {
   fexmac_install_fault_handlers();
@@ -1777,6 +1875,8 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-smc-shared-page-cache", TestSMCSharedPageCache, 0, NULL, NULL, 0},
   {"mc-smc-cross-thread", TestSMCCrossThread, 0, NULL, NULL, 0},
   {"mc-smc-second-thread-later", TestSMCSecondThreadLater, 0, NULL, NULL, 0},
+  {"mc-smc-checked-fetch-protnone", TestCheckedFetchProtNone, 0, NULL, NULL, 0},
+  {"mc-smc-checked-fetch-limit", TestCheckedFetchLimit, 0, NULL, NULL, 0},
   {"mc-smc-single-thread", TestSMCSingleThread, 0, NULL, NULL, 0},
   {"mc-forgot-hlt-protnone", TestHltProtNone, 0, NULL, NULL, 0},
   {"mc-forgot-untranslated-protnone", TestUntranslatedProtNone, 0, NULL, NULL, 0},
