@@ -3,7 +3,9 @@
 ; `nasm -f bin FPModeGuest.asm`). Not part of the build.
 BITS 64
 DEFAULT REL
-%macro COMPUTE 4
+%macro COMPUTE 5
+  movss %5, [denorm]
+  mulss %5, [four]
   movss %1, [one]
   divss %1, [three]
   movss %2, [mone]
@@ -15,34 +17,34 @@ DEFAULT REL
 %endmacro
 ; 0x000: compute, syscall, compute, hlt
 plain:
-  COMPUTE xmm2, xmm3, xmm4, xmm5
+  COMPUTE xmm2, xmm3, xmm4, xmm5, xmm10
   syscall
-  COMPUTE xmm6, xmm7, xmm8, xmm9
+  COMPUTE xmm6, xmm7, xmm8, xmm9, xmm11
   hlt
 times 0x100-($-$$) db 0xcc
 ; 0x100: ldmxcsr [rbx], then as plain
 ldm:
   ldmxcsr [rbx]
-  COMPUTE xmm2, xmm3, xmm4, xmm5
+  COMPUTE xmm2, xmm3, xmm4, xmm5, xmm10
   syscall
-  COMPUTE xmm6, xmm7, xmm8, xmm9
+  COMPUTE xmm6, xmm7, xmm8, xmm9, xmm11
   hlt
 times 0x200-($-$$) db 0xcc
 ; 0x200: ldmxcsr [rbx]; loop rcx times computing; then compute into 6..9, hlt
 looper:
   ldmxcsr [rbx]
 .l:
-  COMPUTE xmm2, xmm3, xmm4, xmm5
+  COMPUTE xmm2, xmm3, xmm4, xmm5, xmm10
   dec rcx
   jnz .l
-  COMPUTE xmm6, xmm7, xmm8, xmm9
+  COMPUTE xmm6, xmm7, xmm8, xmm9, xmm11
   hlt
 times 0x300-($-$$) db 0xcc
 ; 0x300: ldmxcsr [rbx]; load [rsi] (faults when rsi is bad); compute; hlt
 faulter:
   ldmxcsr [rbx]
   mov eax, [rsi]
-  COMPUTE xmm2, xmm3, xmm4, xmm5
+  COMPUTE xmm2, xmm3, xmm4, xmm5, xmm10
   hlt
 times 0x400-($-$$) db 0xcc
 ; 0x400: fldcw [rbx+4]; x87 1/3 stored to [rbx+16]; syscall; again to [rbx+24]; hlt
@@ -64,7 +66,7 @@ sysloop:
   syscall
   dec r12
   jnz .s
-  COMPUTE xmm6, xmm7, xmm8, xmm9
+  COMPUTE xmm6, xmm7, xmm8, xmm9, xmm11
   hlt
 times 0x600-($-$$) db 0xcc
 ; 0x600: ldmxcsr [rbx]; an instruction the translator does not handle
@@ -82,5 +84,6 @@ minnorm: dd 0x00800000
 half: dd 0x3f000000
 denorm: dd 0x00400000
 zero: dd 0
+four: dd 0x40800000
 align 8
 three_d: dq 0x4008000000000000
