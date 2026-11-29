@@ -183,8 +183,13 @@ public:
     Appliers.fetch_add(1, std::memory_order_seq_cst);
   }
   void EndChange() {
+    ChangeGeneration.fetch_add(1, std::memory_order_seq_cst);
     Appliers.fetch_sub(1, std::memory_order_seq_cst);
   }
+  // Raised by every state change once applied (EndChange) and every announced change
+  // (PostChange): a guest fault taken before it may be stale, one taken after it at the
+  // same value is not (HandleGuestMemoryFault). Sequentially consistent.
+  std::atomic<uint64_t> ChangeGeneration {};
   // State changes in progress (between BeginChange and EndChange). A guest fault taken
   // meanwhile may come from a protection that is about to change: the fault handler runs
   // the instruction again instead of reporting it.
@@ -547,9 +552,15 @@ struct fexmac_thread {
   // up to it was processed and the thread cleared its own call/return stack since
   // (SyncChanges). Written only by the host thread running it.
   std::atomic<uint64_t> ChangesSeen {};
-  // Guest faults the handler ran again because a protection change was in progress
-  // (GuestMemory::Appliers), in a row; bounds the retries. Only this thread's handler.
-  uint32_t StaleRetries {};
+  // The last guest fault the handler ran again as stale (an access the guest's
+  // registration allows that the host refused while protections were changing): its
+  // instruction, address and GuestMemory::ChangeGeneration at the time. The same fault at
+  // the same generation again is not stale (nothing changed since: the host can never
+  // satisfy it, a read past the end of a mapped file say) and is reported. No budget: a
+  // stale fault runs again as often as changes complete. Only this thread's handler.
+  uint64_t StalePC {};
+  uint64_t StaleAddress {};
+  uint64_t StaleGeneration {};
 };
 
 namespace fexmac {

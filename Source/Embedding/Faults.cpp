@@ -685,6 +685,39 @@ namespace {
     return true;
   }
 
+  // Whether a fault on an access the guest may make is stale, and so runs again rather
+  // than being reported (round 5 review, D0 and D3). Classified, not budgeted:
+  //  - a change is being applied (GuestMemory::Appliers): wait until it, or some other
+  //    change, is done (this thread holds nothing; a signal handler may interrupt it),
+  //    then run again: the protection the instruction meets next is newer;
+  //  - none is: if the host allows the access now (HostAllowsNow, the kernel's map), a
+  //    change completed after the fault: run again, but once per completed change
+  //    (GuestMemory::ChangeGeneration): the same instruction faulting on the same address
+  //    again with no change since is a fault the host can never satisfy (a read past the
+  //    end of a mapped file, a hardware error) and is reported;
+  //  - otherwise the host refuses it: reported.
+  // A stale fault runs again as often as changes complete, however long the thread lives.
+  template<typename F>
+  bool RunAgainIfStale(fexmac_thread* Current, uint64_t PC, uint64_t FaultAddress, F&& HostAllowsNow) {
+    auto& Memory = Current->Context->Memory;
+    const uint64_t Generation = Memory.ChangeGeneration.load(std::memory_order_seq_cst);
+    if (Memory.Appliers.load(std::memory_order_seq_cst) != 0) {
+      while (Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Memory.ChangeGeneration.load(std::memory_order_seq_cst) == Generation) {
+        sched_yield();
+      }
+      Current->StalePC = 0;
+      return true;
+    }
+    if (HostAllowsNow() && !(Current->StalePC == PC && Current->StaleAddress == FaultAddress && Current->StaleGeneration == Generation)) {
+      Current->StalePC = PC;
+      Current->StaleAddress = FaultAddress;
+      Current->StaleGeneration = Generation;
+      return true;
+    }
+    Current->StalePC = 0;
+    return false;
+  }
+
   // A guest store to a page the library write-protected because code on it was
   // translated (Memory.cpp). Only from translated code: a host write (the embedder) is
   // not the guest's and is passed on; fexmac_memory_write_begin is the way for that.
@@ -702,8 +735,9 @@ namespace {
     }
     if (!Embedding->Memory.CodeProtected(Address)) {
       // Another thread gave the page its write access back after this store faulted:
-      // run it again. If the host still refuses the write, it is not ours.
-      return HostAllows(Address, 1, true);
+      // run it again. If the host still refuses the write, or the same store faults again
+      // with nothing changed since, it is not ours (RunAgainIfStale).
+      return RunAgainIfStale(Current, PC, Address, [&] { return HostAllows(Address, 1, true); });
     }
     SpillGuestState(Current, Context);
     ResolveCodeWriteAfterHandler(Current, Context, Address);
@@ -776,30 +810,19 @@ namespace {
       return false;
     }
     const bool Write = IsWriteFault(Kind, PC);
-    // A protection change is being applied (GuestMemory::Appliers: the library's own, or
-    // the embedder's limit from another thread): this fault may come from the protection
-    // that is about to be replaced (an embedder's limit lifted but not yet applied, say).
-    // Run the instruction again rather than report it; bounded, so that a change that
-    // never ends cannot hold the thread for ever. Only for an access the guest's
-    // registration allows: one it forbids is the guest's fault whatever the host does, and
-    // is reported at once also while an embedder changes limits elsewhere.
     const auto& Memory = Current->Context->Memory;
     const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
     const uint8_t Page = Memory.Page(FaultAddress);
     const bool GuestAllows = !Memory.Tracking() || ((Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)));
-    if (GuestAllows && Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Current->StaleRetries < 100000) {
-      ++Current->StaleRetries;
+    // An access the guest's registration allows, refused by the host: a protection being
+    // changed (the library's own, or the embedder's limit from another thread) may have
+    // refused it, and then it is not the guest's fault. One the registration forbids is the
+    // guest's fault whatever the host does, and is reported at once.
+    if (GuestAllows && RunAgainIfStale(Current, PC, FaultAddress, [&] {
+          return Memory.Tracking() && HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write);
+        })) {
       return true;
     }
-    // The guest may make the access and the host refused it: unless the host allows it
-    // now. A change applied between the fault and the check above (a limit lifted just
-    // before Appliers was read) makes the fault stale: run the instruction again.
-    if (Memory.Tracking() && GuestAllows && HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write) &&
-        Current->StaleRetries < 100000) {
-      ++Current->StaleRetries;
-      return true;
-    }
-    Current->StaleRetries = 0;
     // An embedder's limit set since the fault was first looked at (it came from another
     // cause, the library's code write protection, and the limit landed meanwhile): the
     // access is the embedder's now.

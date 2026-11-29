@@ -1002,6 +1002,9 @@ namespace {
   // Records [Start, End) (16K pages) in a free slot, or merges it into a used one, then
   // counts the request. Lock-free.
   void PostChange(fexmac_context* Context, uint64_t Start, uint64_t End) {
+    // A guest fault taken before the change (on memory the embedder remapped, say) may be
+    // stale (HandleGuestMemoryFault).
+    Context->Memory.ChangeGeneration.fetch_add(1, std::memory_order_seq_cst);
     const uint64_t First = Start / GuestMemory::HostPage;
     const uint64_t Last = (End + GuestMemory::HostPage - 1) / GuestMemory::HostPage;
     const uint64_t Packed = PackRange(First, Last - First);
