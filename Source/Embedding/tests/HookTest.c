@@ -921,6 +921,66 @@ static void CountLrcpc3Code(int ForceFeature, int Option, int* Ldapur, int* Stlu
   fexmac_context_destroy(Context);
 }
 
+/* Round 4, task A9: a failing lock cmpxchg / cmpxchg8b / cmpxchg16b is a full fence on
+ * x86, and a failing CASAL/CASPAL writes nothing (only an acquire load), so the JIT puts a
+ * DMB ISH on the failure path. Which order a run would show is up to the chip (this M6 has
+ * shown none either way), so the barrier is checked in the code: the guest function
+ * branches around the three instructions, the multiblock translator translates them, and
+ * the code buffer is searched for each CASAL/CASPAL and a DMB ISH within the next 8 words.
+ * Returns the number of CASAL/CASPAL words and how many of them are followed so. */
+static void CountCasFence(int* Cas, int* Fenced, int* Halted) {
+  fexmac_install_fault_handlers();
+  static const uint8_t Program[] = {
+    0x48, 0x85, 0xFF,                   /* test rdi, rdi */
+    0x74, 0x0E,                         /* jz +14 (to hlt) */
+    0xF0, 0x48, 0x0F, 0xB1, 0x0E,       /* lock cmpxchg [rsi], rcx */
+    0xF0, 0x48, 0x0F, 0xC7, 0x0E,       /* lock cmpxchg16b [rsi] */
+    0xF0, 0x0F, 0xC7, 0x0E,             /* lock cmpxchg8b [rsi] */
+    0xF4,                               /* hlt */
+  };
+  const fexmac_option Options[] = {{"TSOENABLED", "1"}, {"MULTIBLOCK", "1"}};
+  uint8_t* Code = MapGuestMemory(0x10000);
+  uint8_t* Data = MapGuestMemory(0x10000);
+  memcpy(Code, Program, sizeof(Program));
+  fexmac_context* Context = CreateContextWithOptions(Options, 2, NULL, NULL);
+  fexmac_thread* Thread = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+  fexmac_x86_state State = GetState(Thread);
+  State.gpr[RDI] = 0; /* take the branch: the compare-exchanges are never executed */
+  State.gpr[RSI] = (uint64_t)(uintptr_t)Data;
+  SetState(Thread, &State);
+  const fexmac_stop Stop = Run(Thread);
+  *Halted = Stop.reason == FEXMAC_STOP_HALT;
+  uint64_t Used = 0, Usable = 0;
+  fexmac_testing_code_buffer_use(Thread, &Used, &Usable);
+  const uint64_t Guard = fexmac_testing_code_buffer_guard(Thread);
+  *Cas = *Fenced = 0;
+  if (Guard && Usable >= Used) {
+    const uint32_t* Words = (const uint32_t*)(uintptr_t)(Guard - Usable);
+    const uint64_t N = Used / 4;
+    for (uint64_t i = 0; i < N; ++i) {
+      const uint32_t W = Words[i];
+      if ((W & 0x3FE0FC00u) == 0x08E0FC00u || (W & 0xBFE0FC00u) == 0x0860FC00u) { /* CASAL*, CASPAL */
+        ++*Cas;
+        for (uint64_t j = i + 1; j < N && j <= i + 8; ++j) {
+          if (Words[j] == 0xD5033BBFu) { /* DMB ISH */
+            ++*Fenced;
+            break;
+          }
+        }
+      }
+    }
+  }
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+static void TestCasFailFenceCode(void) {
+  int C, F, H;
+  CountCasFence(&C, &F, &H);
+  printf("    CASAL/CASPAL %d, followed by DMB ISH within 8 words %d, halted %d\n", C, F, H);
+  Check(H && C >= 3 && F == C, "every CASAL/CASPAL of lock cmpxchg/cmpxchg8b/cmpxchg16b has a DMB ISH on its failure path (%d of %d)", F, C);
+}
+
 static void TestVectorLrcpc3Code(void) {
   int L, S, B, H;
   CountLrcpc3Code(1, 1, &L, &S, &B, &H);
@@ -1004,6 +1064,7 @@ static const struct Subtest Subtests[] = {
   {"code-buffer-later-fails-dies", TestCodeBufferLaterFailsDies, SIGILL, MAP_FAILED_TEXT("32"), "guard page", 1},
   {"host-features-rcpc", TestRcpcFeatures, 0, NULL, NULL, 0},
   {"vector-lrcpc3-code", TestVectorLrcpc3Code, 0, NULL, NULL, 0},
+  {"cas-fail-fence-code", TestCasFailFenceCode, 0, NULL, NULL, 0},
   {"vector-split16-testing-only", TestVectorSplit16TestingOnly, 0, NULL, "fexmac:", 0},
 };
 

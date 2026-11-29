@@ -719,6 +719,78 @@ std::vector<LitmusTest> MakeTests() {
   Dekker("SB+mfence", "store buffering with mfence between store and load", false);
   Dekker("SB+lock", "store buffering with a locked instruction between store and load", true);
 
+  // Round 4, task A9: a FAILING lock cmpxchg (and cmpxchg8b/16b) is still a locked
+  // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG: "the processor
+  // never produces a locked read without also producing a locked write"); a failing
+  // casal/caspal performs no write and is architecturally only an acquire load. Also the
+  // x86 fence idioms whose locked write changes nothing (lock or/add of 0). Store, locked
+  // instruction on a word of this thread's own (in another line, or the store's own line),
+  // load: both loads seeing 0 is forbidden in every mode. With --tso on a scalar store is a
+  // release and orders itself before the acquire read, so the vector-store shapes are the
+  // ones where only the locked instruction keeps the order; with --tso off nothing else
+  // does. This M6 has shown 0 either way in native probes: these tests can only show the
+  // fence missing on a chip that uses the freedom the architecture gives.
+  struct FenceForm {
+    const char* Name;
+    const char* Desc;
+    int32_t Own; // offset of this thread's own word from its store's slot
+    int Kind;    // 0 cmpxchg fails, 1 cmpxchg8b fails, 2 cmpxchg16b fails, 3 lock or 0, 4 lock add 0
+    bool Vector; // the store is a movdqu
+  };
+  const FenceForm FenceForms[] = {
+    {"SB+cmpxchg-fail", "store buffering, a failing lock cmpxchg (another line) between store and load", 128, 0, false},
+    {"SB+cmpxchg-fail-line", "store buffering, a failing lock cmpxchg in the store's own line", 64, 0, false},
+    {"SB+cmpxchg8b-fail", "store buffering, a failing lock cmpxchg8b between store and load", 128, 1, false},
+    {"SB+cmpxchg16b-fail", "store buffering, a failing lock cmpxchg16b between store and load", 128, 2, false},
+    {"SB+lock-or0", "store buffering, lock or [m], 0 between store and load", 128, 3, false},
+    {"SB+lock-add0", "store buffering, lock add [m], 0 between store and load", 128, 4, false},
+    {"SB-sse+cmpxchg-fail", "store buffering, movdqu store, failing lock cmpxchg, load", 128, 0, true},
+    {"SB-sse+cmpxchg16b-fail", "store buffering, movdqu store, failing lock cmpxchg16b, load", 128, 2, true},
+    {"SB-sse+lock-or0", "store buffering, movdqu store, lock or [m], 0, load", 128, 3, true},
+  };
+  for (const auto& F : FenceForms) {
+    LitmusTest t {F.Name, F.Desc, D};
+    t.Reset = {D.X, D.X + 8, D.Y, D.Y + 8, D.X + F.Own, D.X + F.Own + 8, D.Y + F.Own, D.Y + F.Own + 8};
+    t.Body = [F](Asm& A, int Role) {
+      const int32_t Mine = Role == 0 ? D.X : D.Y;
+      if (F.Vector) {
+        A.MovdquLoad(0, R8, ConstFull);
+        A.MovdquStore(RBX, Mine, 0);
+      } else {
+        A.StoreImm(RBX, Mine, 1);
+      }
+      const int32_t Own = Mine + F.Own; // zero (reset), so a compare with -1 fails
+      switch (F.Kind) {
+      case 0:
+        A.MovImm(RAX, ~0ULL);
+        A.MovImm(RCX, 5);
+        A.LockCmpxchg(RBX, Own, RCX);
+        break;
+      case 1:
+      case 2:
+        A.MovImm(RAX, ~0ULL);
+        A.MovImm(RDX, ~0ULL);
+        A.Op({0xF0}, F.Kind == 2, {0x0F, 0xC7}, 1, RBX, Own);
+        break;
+      case 3:
+      case 4:
+        A.Op({0xF0}, true, {0x83}, F.Kind == 3 ? 1 : 0, RBX, Own);
+        A.U8(0);
+        break;
+      }
+      A.Load(RAX, RBX, Role == 0 ? D.Y : D.X);
+      A.Store(R12, 0, RAX);
+    };
+    t.Labels = TwoBitLabels;
+    t.Forbidden = {0};
+    t.Interleaved = {3};
+    t.Off = t.Scalar = Expect::Hold;
+    t.Classify = [](const uint64_t* R0, const uint64_t* R1) {
+      return (R0[0] ? 2 : 0) + (R1[0] ? 1 : 0);
+    };
+    T.push_back(std::move(t));
+  }
+
   {
     auto t = MP("MP", "message passing, scalar qwords");
     t.Reset = {D.X, D.Y};
