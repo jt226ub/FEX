@@ -1128,8 +1128,8 @@ Unwinding across the boundary is out of scope. Two unsupported cases are detecte
 `fexmac_hostcall_test` (C, the standalone archive, like an outside program) and
 `fexmac_hostcall_hook_test` (the same source with `HOSTCALL_HOOKS`, linked against
 `fexmac_testing`, adding `nest-callret` and `nest-code-buffer-switch`). Every
-requirement has a test that fails against a deliberately broken build: 36 mutants (24
-of the author's, 6 of the independent reviewer's, 6 for the review's fixes), each
+requirement has a test that fails against a deliberately broken build: 40 mutants (24
+of the author's, 6 of the independent reviewer's, 10 for the reviews' fixes), each
 caught (`r4-logs/B/mutants/`, applied and reverted by `run_mutants.py`). The reviewer's
 21 tests are in `fexmac_review_test` (`ReviewTest.c`, `ReviewStress.c`): the full
 register file across a host function that clobbers every host register, the nested red
