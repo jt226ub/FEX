@@ -203,11 +203,24 @@ struct HostCallSite {
   bool ReturnPoint {};
 };
 
+// The registry of host-call points. READS (TokenAt, AnyInRange: the core's questions,
+// asked for every decoded instruction once a point exists) take no lock and write nothing
+// shared. They rely on the core's contract (FEXCore/HLE/SyscallHandler.h): both are asked
+// only with the code invalidation lock held shared (CompileBlock, CompileSingleStep:
+// FEXCore/Source/Interface/Core/Core.cpp), and every CHANGE (Add, Remove, through
+// ChangeHostCalls) runs with that lock held exclusively. So Ranges, the page filter and
+// WideSpans, which only changes modify, never change while a read runs: readers see
+// either the registry before a change or after it, and nothing they read is freed under
+// them. The one thing reads add is a point's site, at the point's first translation, and
+// sites are made while other reads run: they live in a table readers search without a lock
+// (insert-only, so no ABA; a full table is replaced by a larger copy and the old one kept
+// until the registry is destroyed, so a reader still in it reads valid, merely older,
+// memory), with SiteMutex serialising the few that make one. Sites and bindings are kept
+// until the context is destroyed, as before (translated code holds a site's address).
 class HostCallRegistry {
 public:
   ~HostCallRegistry();
-  // The core's questions (HLE::SyscallHandler). Any thread, under the core's invalidation
-  // lock (shared) or none.
+  // The core's questions (HLE::SyscallHandler), under the core's invalidation lock (shared).
   uint64_t TokenAt(uint64_t Address);
   bool AnyInRange(uint64_t Begin, uint64_t End);
   bool Any() const {
@@ -216,6 +229,7 @@ public:
   // Changes, under the core's invalidation lock held exclusively.
   fexmac_result Add(uint64_t First, uint64_t Stride, uint64_t Count, fexmac_host_fn Fn, void* UserData, uint64_t* SpanEnd);
   fexmac_result Remove(uint64_t First, uint64_t* SpanEnd);
+  // At context creation, before any thread exists.
   void SetReturnPoint(uint64_t Address);
 
 private:
@@ -227,11 +241,61 @@ private:
     HostCallBinding* Single; // the binding of a one-point registration
   };
   bool Lookup(uint64_t Address, const Range** Found, uint32_t* Index) const;
-  std::shared_mutex Mutex;
-  std::map<uint64_t, Range> Ranges;   // by first point; spans never overlap
-  std::map<uint64_t, HostCallSite*> Sites;
-  fextl::vector<HostCallBinding*> Bindings;
+  // May Address be a registered point? False: certainly not (the cheap answer for almost
+  // every address); true: ask Lookup.
+  bool MayBePoint(uint64_t Address) const;
+
+  // The guest pages (4K) holding at least one registered point, each with the number of
+  // registrations that put it there: an open-addressed table (linear probing) that only
+  // changes modify. A registration whose points lie on more than MaxFilterPages pages is
+  // listed in WideSpans instead (its first and last point), so a registration never costs
+  // more than MaxFilterPages entries (16 bytes each).
+  class PageFilter {
+  public:
+    ~PageFilter();
+    bool Contains(uint64_t Page) const;
+    void Add(uint64_t Page);
+    void Remove(uint64_t Page);
+
+  private:
+    struct Slot {
+      uint64_t Key;   // page + 1; 0: empty
+      uint64_t Count; // registrations with a point on the page
+    };
+    uint64_t Home(uint64_t Key) const;
+    void Grow();
+    Slot* Slots {};
+    uint64_t Mask {};
+    uint64_t Used {};
+  };
+  static constexpr uint64_t FilterPageShift = 12;
+  static constexpr uint64_t MaxFilterPages = 65536;
+  // Calls Fn(page) once for every guest page that holds a point of the registration.
+  template<typename F>
+  static void ForEachPage(uint64_t First, uint64_t Stride, uint64_t Count, F&& Fn);
+  static uint64_t PageCount(uint64_t First, uint64_t Stride, uint64_t Count);
+
+  // The sites made so far, by address: written under SiteMutex, read without a lock.
+  struct SiteTable {
+    uint64_t Mask;
+    std::atomic<uint64_t>* Keys;        // the site's address; 0: empty
+    std::atomic<HostCallSite*>* Values; // stored before the key is published
+  };
+  HostCallSite* FindSite(uint64_t Address) const;
+  HostCallSite* MakeSite(uint64_t Address, const Range& R, uint32_t Index);
+  void InsertSite(HostCallSite* Site); // SiteMutex held
+
+  std::map<uint64_t, Range> Ranges; // by first point; spans never overlap
+  PageFilter Pages;
+  fextl::vector<std::pair<uint64_t, uint64_t>> WideSpans;
+  std::mutex SiteMutex;
+  std::atomic<SiteTable*> Sites {};
+  fextl::vector<SiteTable*> RetiredSiteTables; // SiteMutex
+  uint64_t SiteCount {};                       // SiteMutex
+  std::map<uint64_t, HostCallSite*> SiteIndex; // SiteMutex: the sites in address order
+  fextl::vector<HostCallBinding*> Bindings;    // SiteMutex
   uint64_t ReturnAddress {};
+  HostCallSite* ReturnSite {};
   std::atomic<bool> AnyFlag {};
 };
 
