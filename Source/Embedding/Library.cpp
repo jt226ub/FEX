@@ -1875,6 +1875,18 @@ fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int suppo
   return FEXMAC_OK;
 }
 
+fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size) {
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  // Deliberately without the invalidation lock the core requires: what the core's checks
+  // that the lock is held do when it is not.
+  std::lock_guard ThreadsLock {context->ThreadsMutex};
+  InvalidateLocked(context, address, size);
+  return FEXMAC_OK;
+}
+
 fexmac_result fexmac_testing_force_tso(fexmac_context* context, uint64_t begin, uint64_t end, uint64_t instruction) {
   ContextUse Use {context};
   if (!Use) {

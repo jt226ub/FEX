@@ -2952,6 +2952,50 @@ static void TestRegistryAddOutOfMemory(void) {
   fexmac_context_destroy(Context);
 }
 
+/* hc-assertion-takes-no-lock: the core's checks that the code invalidation lock is held
+ * (InvalidateCodeBuffersCodeRange, InvalidateThreadCachedCodeRange) evaluated try_lock() even
+ * in a release build, where LOGMAN_THROW_A_FMT does nothing else: called without the lock,
+ * they took it and kept it, and the next translation waited for ever (round 5 review). A
+ * release build must not touch the lock in a check: after an invalidation made without the
+ * lock (fexmac_testing_invalidate_without_lock), a new translation must still run. */
+static void TestAssertionTakesNoLock(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t First = Here(&A);
+  MovImm(&A, RAX, 1);
+  Hlt(&A);
+  A.At = 0x1000;
+  const uint64_t Second = Here(&A);
+  MovImm(&A, RAX, 2);
+  Hlt(&A);
+  struct RunArgs R = {NULL, First, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  fexmac_stop S = RunFrom(R.Thread, First, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT, "first program: stop %s", StopName(S.reason));
+  CheckResult(fexmac_testing_invalidate_without_lock(Context, (uint64_t)(uintptr_t)M.Code, 0x1000), FEXMAC_OK, "invalidate without the lock");
+  R.Start = Second;
+  R.Stop.reason = FEXMAC_STOP_NONE;
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  int Done = 0;
+  for (int i = 0; i < 1000 && !Done; ++i) {
+    usleep(10000);
+    Done = __atomic_load_n((volatile int*)&R.Stop.reason, __ATOMIC_ACQUIRE) == FEXMAC_STOP_HALT;
+  }
+  Check(Done, "a new translation after the unlocked invalidation ran within 10 s (it waits for ever if a check kept the lock)");
+  if (!Done) {
+    fflush(stdout);
+    _exit(1);
+  }
+  pthread_join(T, NULL);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
 /* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
  * read the table when another thread makes 200 sites (the table is replaced by larger
  * copies three times); its search must go on in valid memory and the point must still be
@@ -3319,6 +3363,7 @@ static const struct Subtest Subtests[] = {
   {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
   {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
   {"hc-registry-add-out-of-memory", TestRegistryAddOutOfMemory, 0, NULL, NULL, 0},
+  {"hc-assertion-takes-no-lock", TestAssertionTakesNoLock, 0, NULL, NULL, 0},
   {"hc-registry-removed-while-entering", TestRegistryRemovedWhileEntering, 0, NULL, NULL, 0},
   {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif

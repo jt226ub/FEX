@@ -135,6 +135,11 @@ FEXMAC_EXPORT void fexmac_testing_set_registry_pause(int where, void (*hook)(voi
  * table of sites and bindings) fail, as when the process is out of memory. */
 FEXMAC_EXPORT void fexmac_testing_fail_registry_allocations(int count);
 
+/* Discards translations of [address, address + size) WITHOUT the core's code invalidation
+ * lock, which the core requires and checks: for the test that those checks change nothing
+ * in a release build (they used to take the lock and keep it). */
+FEXMAC_EXPORT fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size);
+
 #ifdef __cplusplus
 }
 #endif
