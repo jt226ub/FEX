@@ -2996,6 +2996,40 @@ static void TestAssertionTakesNoLock(void) {
   fexmac_context_destroy(Context);
 }
 
+/* hc-registry-removal-clears-filter: after the only point on a page is removed, the page
+ * leaves the filter: translating a call to that address makes no exact registry search
+ * (the review's mutant A8, removal that leaves a single point's page in the filter, is
+ * harmless for correctness, since the filter only over-approximates, but makes every
+ * instruction on that page pay an exact search for ever). */
+static void TestRegistryRemovalClearsFilter(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  /* Another registration elsewhere keeps the registry non-empty (so the filter is asked). */
+  CheckResult(fexmac_host_call_add(Context, (uint64_t)(uintptr_t)M.Hole + 0x8000, IndexCountHost, Calls), FEXMAC_OK, "add another");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  uint64_t Exact0, Exact1;
+  fexmac_testing_host_call_registry_counts(NULL, &Exact0);
+  fexmac_stop S = RunFrom(Thread, Start, M.StackTop);
+  fexmac_testing_host_call_registry_counts(NULL, &Exact1);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && Calls[0] == 0, "the removed point is ordinary memory: stop %s, %u calls", StopName(S.reason), Calls[0]);
+  Check(Exact1 - Exact0 == 0, "translating a call to the removed point's page made %" PRIu64 " exact searches (0 wanted: the page is still in the filter)",
+        Exact1 - Exact0);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 /* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
  * read the table when another thread makes 200 sites (the table is replaced by larger
  * copies three times); its search must go on in valid memory and the point must still be
@@ -3364,6 +3398,7 @@ static const struct Subtest Subtests[] = {
   {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
   {"hc-registry-add-out-of-memory", TestRegistryAddOutOfMemory, 0, NULL, NULL, 0},
   {"hc-assertion-takes-no-lock", TestAssertionTakesNoLock, 0, NULL, NULL, 0},
+  {"hc-registry-removal-clears-filter", TestRegistryRemovalClearsFilter, 0, NULL, NULL, 0},
   {"hc-registry-removed-while-entering", TestRegistryRemovedWhileEntering, 0, NULL, NULL, 0},
   {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif
