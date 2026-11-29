@@ -250,3 +250,24 @@ foreach(Helper shared shared_variant)
   target_link_libraries(fexmac_cache_identity_helper_${Helper} PRIVATE fexmac_${Helper})
   add_dependencies(fexmac_library_test fexmac_cache_identity_helper_${Helper})
 endforeach()
+
+# An example embedder (round 4 final review's first-embedder check, adopted): a program
+# written from the documents alone, with its hand-written guest (needs nasm). Run by the
+# round 4 suite as built and hardened: fexmac_example_first_embedder <guest.bin> [cache dir].
+find_program(FEXMAC_NASM nasm)
+if (FEXMAC_NASM)
+  set(FEXMAC_EXAMPLE_GUEST "${CMAKE_BINARY_DIR}/Bin/first-embedder-guest.bin")
+  add_custom_command(OUTPUT "${FEXMAC_EXAMPLE_GUEST}"
+    COMMAND "${FEXMAC_NASM}" -f bin -DIMPORTS=0x600000100000 -DDATA=0x600000004000 -o "${FEXMAC_EXAMPLE_GUEST}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/examples/first-embedder/guest.asm"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/first-embedder/guest.asm"
+    COMMENT "Assembling the example embedder's guest" VERBATIM)
+  add_custom_target(fexmac_example_guest ALL DEPENDS "${FEXMAC_EXAMPLE_GUEST}")
+  add_executable(fexmac_example_first_embedder examples/first-embedder/embed.c)
+  set_target_properties(fexmac_example_first_embedder PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  target_include_directories(fexmac_example_first_embedder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(fexmac_example_first_embedder PRIVATE -Wall -Wextra -pedantic)
+  add_dependencies(fexmac_example_first_embedder fexmac_bundle fexmac_example_guest)
+  target_link_libraries(fexmac_example_first_embedder PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+  set_property(TARGET fexmac_example_first_embedder APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+endif()

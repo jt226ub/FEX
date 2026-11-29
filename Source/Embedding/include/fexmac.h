@@ -257,8 +257,9 @@ typedef struct fexmac_config {
    * memory. It is mapped inaccessible and is not guest memory: fexmac_memory_map, _protect
    * and _unmap over it are refused (FEXMAC_ERROR_BUSY), and so is a host-call point in it.
    * 0: the library chooses, near the top of the 47-bit range (0x7ff000000000 if free,
-   * else wherever the kernel puts it). Otherwise a 16K-aligned address from 4GB to
-   * 2^47 - 16K (FEXMAC_ERROR_BAD_CONFIG outside that) where nothing is mapped
+   * else wherever the kernel puts it). Otherwise a 16K-aligned address from 4GB to the
+   * last 16K page macOS lets a process map (MACH_VM_MAX_ADDRESS - 16K: 0x7ffffdffc000 on
+   * Apple silicon; FEXMAC_ERROR_BAD_CONFIG outside that) where nothing is mapped
    * (FEXMAC_ERROR_BUSY if something is: it is never mapped over). The embedder must not
    * map anything there itself while the context exists (the library cannot stop a
    * MAP_FIXED). fexmac_context_return_address reports it. A 2.2 config (96 bytes) or 2.1
@@ -774,22 +775,33 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_request_stop(fexmac_thread* thread);
  * fexmac_thread_create, sets rsp (and anything else) with set_state, and calls.
  *
  * UNWINDING across the boundary is not supported. Two cases are detected:
- *  - Guest code in a NESTED guest call that moves rsp into the outer level's frames (a
- *    longjmp to a frame of the code that made the host call): taken to be the case when
- *    rsp is at or above the host-call point's rsp and less than 8M above it. Reported as
- *    FEXMAC_STOP_GUEST_UNWOUND by that nested call at the next host call or system call
- *    (before it is made) or at any other stop it reaches (a fault, hlt, a stop request,
- *    an untranslatable instruction; the stop record keeps that stop's details, and its
- *    reason is in `reserved`). Also, at any level, a return to the library's return
- *    address with rsp not right above the slot it pushed. Not detected: a longjmp further
- *    than 8M above the point, or one that returns, ends the thread or runs for ever
- *    without a host call, system call or stop. A stack switch into that window that is
- *    not unwinding (a fiber stack allocated just above the thread's stack) is reported
- *    too: continuing the call (fexmac_thread_run, after which a fault or hlt that
- *    revealed it happens again, a stop request does not) disarms both checks for that
- *    call, and FEXMAC_CALL_NO_UNWIND_CHECK in call->flags switches them off from the
- *    start. A top-level call has no host frame to unwind across: only the wrong-frame
- *    return is checked there.
+ *  - Guest code in a NESTED guest call that has left the call (a longjmp to a frame of
+ *    the code that made the host call, as from a qsort comparator or an error callback).
+ *    Two signs, either enough: rsp is above the slot where the call pushed the library's
+ *    return address and less than 8M above the host-call point's rsp (the call's own code
+ *    never has rsp there: between the slot and the point lie only the stack arguments
+ *    and the red zone, so this also catches code that jumped out and then called deeper
+ *    again); or that slot no longer holds the library's return address (code that jumped
+ *    out has pushed over it since). Checked at the next host call or system call of the
+ *    call (before it is made) and at any other stop it reaches (a fault, hlt, a stop
+ *    request, an untranslatable instruction; the stop record keeps that stop's details,
+ *    and its reason is in `reserved`); reported as FEXMAC_STOP_GUEST_UNWOUND by that
+ *    nested call. Also, at any level, a return to the library's return address with rsp
+ *    not right above the slot it pushed. NOT detected (neither sign is there): a jump that
+ *    lands more than 8M above the point; a jump onto another stack below the slot (the
+ *    first one; once a nested call is made from that stack, later jumps back to it are
+ *    seen); a jump after which the guest moves rsp below the slot without writing it
+ *    (one `sub rsp` of a large frame) before its next check; and a guest that returns,
+ *    exits or loops for ever without a host call, system call or stop. Undetected, such
+ *    calls stay in progress and pile up to FEXMAC_CALL_DEPTH_LIMIT. A stack switch that
+ *    shows a sign without being unwinding (a fiber stack allocated just above the
+ *    thread's stack) is reported too: continuing the call (fexmac_thread_run, after
+ *    which a fault or hlt that revealed it happens again, a stop request does not)
+ *    disarms both checks for that call, and FEXMAC_CALL_NO_UNWIND_CHECK in call->flags
+ *    switches them off from the start. A top-level call has no host frame to unwind
+ *    across: only the wrong-frame return is checked there. To let a reported longjmp
+ *    complete: in the host function that made the call, read the state, abandon the
+ *    call, set that state and return FEXMAC_HOST_CALL_JUMP.
  *  - Host code that leaves a host function without returning: a C++ exception out of it
  *    is caught by the library; a longjmp (or a signal handler's siglongjmp) out of it is
  *    noticed at the next return of an outer host function, or at the next

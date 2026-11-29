@@ -136,6 +136,58 @@ static void Emit(uint8_t** P, const char* Hex) {
 
 static double Results[1000];
 
+/* --case reach-points: N points registered as one range, each reached once (a fresh
+ * process's first calls into every import): the translations made and the time, which
+ * is what every launch pays for them (a point's own translation is never cached). */
+static int ReachPoints(unsigned long N) {
+  fexmac_install_fault_handlers();
+  fexmac_config Config;
+  fexmac_config_init(&Config);
+  fexmac_context* Context = NULL;
+  if (fexmac_context_create(&Config, &Context) != FEXMAC_OK) {
+    return 3;
+  }
+  uint8_t* Mem = mmap(NULL, 0x40000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const size_t HoleSize = (N * 16 + 0x3FFF) & ~(size_t)0x3FFF;
+  uint8_t* Hole = mmap(NULL, HoleSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const uint64_t Base = (uint64_t)(uintptr_t)Mem, First = (uint64_t)(uintptr_t)Hole;
+  fexmac_host_call_add_range(Context, First, 16, N, EmptyHost, NULL);
+  /* rbx = First; loop r12 times { call rbx; add rbx, 16 }; hlt */
+  uint8_t* P = Mem;
+  Emit(&P, "48 bb");
+  memcpy(P, &First, 8);
+  P += 8;
+  uint8_t* Top = P;
+  Emit(&P, "ff d3 48 83 c3 10 49 ff cc 0f 85");
+  const int32_t Back = (int32_t)((uint64_t)(uintptr_t)Top - ((uint64_t)(uintptr_t)P + 4));
+  memcpy(P, &Back, 4);
+  P += 4;
+  Emit(&P, "f4");
+  fexmac_memory_map(Context, Base, 0x40000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_thread* T = NULL;
+  fexmac_thread_create(Context, &T);
+  fexmac_x86_state S;
+  fexmac_x86_state_init(&S);
+  fexmac_thread_get_state(T, &S);
+  S.rip = Base;
+  S.gpr[RSP] = Base + 0x40000 - 64;
+  S.gpr[12] = N;
+  fexmac_thread_set_state(T, &S);
+  fexmac_stop St;
+  fexmac_stop_init(&St);
+  const uint64_t T0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  fexmac_thread_run(T, &St);
+  const uint64_t T1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  fexmac_translation_counters C;
+  fexmac_translation_counters_init(&C);
+  fexmac_context_get_counters(Context, &C);
+  printf("reach-points: %lu points reached once: %.1f ms, %llu translations made (%.2f us per point), stop %d\n", N, (T1 - T0) / 1e6,
+         (unsigned long long)C.blocks_compiled, (T1 - T0) / 1e3 / N, St.reason);
+  fexmac_thread_destroy(T);
+  fexmac_context_destroy(Context);
+  return 0;
+}
+
 static int Measure(void) {
   fexmac_install_fault_handlers();
   fexmac_config Config;
@@ -299,6 +351,9 @@ int main(int argc, char** argv) {
   }
   if (Reps < 1 || Reps > 999 || Calls < 1) {
     return 2;
+  }
+  if (!strcmp(Case, "reach-points")) {
+    return ReachPoints(Calls);
   }
   pthread_attr_t Attr;
   pthread_attr_init(&Attr);

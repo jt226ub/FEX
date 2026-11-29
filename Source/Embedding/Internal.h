@@ -423,6 +423,8 @@ struct fexmac_thread {
   // InHost was set under the registry lock (ordering was deferred at the host call).
   bool InHostLocked {};
   fextl::vector<fexmac::GuestCallLevel> Levels;
+  // Levels.size(), for fexmac_thread_call_depth from any host thread.
+  std::atomic<uint32_t> CallDepth {};
   uint32_t HostFrameCount {};
   // FEXMAC_CALL_DEPTH_LIMIT + 1 entries, allocated with the thread and freed when it is
   // destroyed (the handle itself is kept until the context goes).

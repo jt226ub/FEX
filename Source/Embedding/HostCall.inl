@@ -94,12 +94,31 @@ namespace {
   // (a fiber or coroutine stack elsewhere) is not taken for unwinding.
   constexpr uint64_t UnwindWindow = 8ull << 20;
 
-  // Guest code of the innermost (running) call has left its frame for the outer level's.
-  bool InOuterFrames(const GuestCallLevel& Level, uint64_t RSP) {
-    return Level.Nested && Level.UnwindCheck && RSP >= Level.OuterRSP && RSP - Level.OuterRSP < UnwindWindow;
+  bool ReadReturnAddress(fexmac_context* Context, uint64_t RSP, uint64_t* Out);
+
+  // Guest code of the innermost (running) nested call has left its frame. Two signs, either
+  // enough (fexmac.h, "UNWINDING"):
+  //  - rsp is above the slot the call pushed the library's return address at (EntryRSP),
+  //    and less than UnwindWindow above the host-call point's rsp: the call's own code
+  //    never runs with rsp there (the slot, the stack arguments and the red zone lie
+  //    between the two), so the guest jumped into the outer level's frames, possibly
+  //    calling deeper again since;
+  //  - the slot no longer holds the library's return address (or cannot be read): code
+  //    that jumped out has pushed over it since.
+  // A jump onto another stack that leaves the slot intact and rsp outside the window is
+  // not seen.
+  bool InOuterFrames(fexmac_thread* Thread, const GuestCallLevel& Level, uint64_t RSP) {
+    if (!Level.Nested || !Level.UnwindCheck) {
+      return false;
+    }
+    if (RSP > Level.EntryRSP && (RSP < Level.OuterRSP || RSP - Level.OuterRSP < UnwindWindow)) {
+      return true;
+    }
+    uint64_t Slot;
+    return !ReadReturnAddress(Thread->Context, Level.EntryRSP, &Slot) || Slot != reinterpret_cast<uint64_t>(Thread->Context->ReturnPage);
   }
-  bool GuestLeftFrame(const GuestCallLevel& Level, uint64_t RSP) {
-    return Level.Active && InOuterFrames(Level, RSP);
+  bool GuestLeftFrame(fexmac_thread* Thread, const GuestCallLevel& Level, uint64_t RSP) {
+    return Level.Active && InOuterFrames(Thread, Level, RSP);
   }
 
   // The barriers at the boundary between guest code and host code while memory ordering
@@ -188,6 +207,7 @@ namespace {
     }
     RestoreLevelState(Thread, Level);
     Thread->Levels.pop_back();
+    Thread->CallDepth.store(static_cast<uint32_t>(Thread->Levels.size()), std::memory_order_relaxed);
   }
 
   fexmac_stop MakeStop(fexmac_stop_reason Reason, uint64_t Address) {
@@ -304,7 +324,11 @@ namespace {
     if (Stop.reason == FEXMAC_STOP_RETURNED) {
       PopLevel(Thread);
     } else if (Stop.reason != FEXMAC_STOP_GUEST_UNWOUND && Stop.reason != FEXMAC_STOP_NONE &&
-               InOuterFrames(Done, Frame->State.gregs[FEXCore::X86State::REG_RSP])) {
+               // Stopped (a stop request) right at the library's return address, after the
+               // call's own `ret`: rsp is one above the slot, legitimately.
+               !(Frame->State.rip == reinterpret_cast<uint64_t>(Thread->Context->ReturnPage) &&
+                 Frame->State.gregs[FEXCore::X86State::REG_RSP] == Done.EntryRSP + 8) &&
+               InOuterFrames(Thread, Done, Frame->State.gregs[FEXCore::X86State::REG_RSP])) {
       // Any other stop with the guest already in the outer level's frames (a fault, hlt,
       // a stop request after a longjmp out of the call) is reported as the unwinding,
       // with the stop that revealed it in `reserved` (fexmac.h).
@@ -380,6 +404,7 @@ namespace {
     }
 
     auto& Level = Thread->Levels.emplace_back();
+    Thread->CallDepth.store(static_cast<uint32_t>(Thread->Levels.size()), std::memory_order_relaxed);
     memcpy(Level.Saved, &State, sizeof(State));
     Level.SavedGuestFPCR = Thread->GuestFPCR;
     Level.EntryRSP = EntryRSP;
@@ -450,7 +475,7 @@ void HostCallEntry(void* Argument) {
   using namespace FEXCore::X86State;
   if (!Thread->Levels.empty()) {
     auto& Level = Thread->Levels.back();
-    if (GuestLeftFrame(Level, State.gregs[REG_RSP])) {
+    if (GuestLeftFrame(Thread, Level, State.gregs[REG_RSP])) {
       Level.StoppedUnwound = true;
       StopAtPoint(Thread, Frame, FEXMAC_STOP_GUEST_UNWOUND, Site->Address);
     }
@@ -763,7 +788,7 @@ bool GuestLeftCall(fexmac_thread* Thread, uint64_t RSP) {
     return false;
   }
   auto& Level = Thread->Levels.back();
-  if (!GuestLeftFrame(Level, RSP)) {
+  if (!GuestLeftFrame(Thread, Level, RSP)) {
     return false;
   }
   Level.StoppedUnwound = true;
@@ -836,7 +861,8 @@ uint32_t fexmac_thread_call_depth(fexmac_thread* thread) {
   if (!thread || !LiveThreads.contains(thread)) {
     return 0;
   }
-  return static_cast<uint32_t>(thread->Levels.size());
+  // The owner changes the list without the lock; the count is kept apart for this.
+  return thread->CallDepth.load(std::memory_order_relaxed);
 }
 
 fexmac_result fexmac_thread_call(fexmac_thread* thread, fexmac_guest_call* call, fexmac_stop* stop) {
