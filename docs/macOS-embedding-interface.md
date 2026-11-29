@@ -872,12 +872,37 @@ how it is implemented, why, what it costs and how it is tested.
   afterwards, even one it set itself.
 - **Guest calls** (`fexmac_thread_call`): arguments in a `fexmac_guest_call` record (six
   integer, eight vector, al, words copied to the stack), the stack aligned as the ABI
-  requires, a return address that belongs to the library (the first address of a 16K
-  page it reserves inaccessible at context creation). The whole state is put back after
+  requires, a return address that belongs to the library: the first address of a 16K
+  page it reserves inaccessible at context creation, at `fexmac_config.return_page_address`
+  or by default at 0x7ff000000000 (else where the kernel puts it; never over an existing
+  mapping), reported by `fexmac_context_return_address`. Registering it as guest memory
+  or a host-call point is refused (`BUSY`); the embedder must not map it itself
+  (`rv-return-page`: before, the kernel placed it next to the embedder's mappings and
+  `fexmac_memory_map` over it succeeded, after which guest code there was taken for the
+  return point). The whole state is put back after
   the return. A stop before the return leaves the call pending: `fexmac_thread_run`
   continues it (and returns `FEXMAC_STOP_RETURNED` when it returns),
   `fexmac_thread_call_abandon` drops it. A host thread that has never run guest code
   creates a thread, sets `rsp`, and calls.
+- **Registration costs and limits.** A range costs nothing per point until a point is
+  first reached; a single point about 120 bytes and 0.4 µs (the reviewer: 40,000 single
+  points in 16-18 ms and 4.85 MB, 400,000 in 184-351 ms and 44.8 MB; as one range under
+  0.1 ms and nothing). Register evenly spaced import tables as ranges. A range has at
+  most 2^32 - 1 points; a guest call at most 2^20 stack words. The per-point record of a
+  point that was reached, and each registration's binding, are kept until the context is
+  destroyed (a thread may still hold them): about 92 bytes per add-and-remove cycle of a
+  reached point. A point's own translation is never cached, so each process translates
+  each point it reaches once (the code around it is cached as usual).
+- **Details of the return.** `set_state` inside a host function followed by `RETURN`:
+  the state set is kept, `rsp` included (the return pops from it), except `rip` (replaced
+  by the popped return address) and `rax`, `rdx`, `xmm0`, `xmm1` (from the record); to
+  continue elsewhere, `JUMP`. A structure returned in memory: write it to the address the
+  caller passed in `rdi` and return that address in `rax` (`call->rax = call->args[0]`),
+  as the ABI requires. The x87 stack is left as at the point (empty, by the ABI); a
+  `long double` result goes in through `set_state` and `JUMP`. With the trap flag set by
+  the guest, the `call` reaching a point traps with `rip` at the point and the next step
+  makes the whole host call (`rv-trap-flag`). Stop reasons 6 (`HOST_CALL`) and 9
+  (`HOST_UNWOUND`) come from `fexmac_thread_run` too, once points are registered.
 - **Nesting**, to `FEXMAC_CALL_DEPTH_LIMIT` (64) guest calls in progress on a thread;
   one more returns `FEXMAC_ERROR_TOO_DEEP`. A stop inside a nested call goes to the host
   function that made it, nowhere else. Measured host stack per level: 1,456 bytes,
@@ -979,6 +1004,25 @@ the record carries exactly the registers the ABI uses, and nothing else is added
 
 ### Ordering, faults, threads
 
+- **Memory ordering at the boundary.** With ordering emulation on (the defaults' scalar
+  ordering, `TSOENABLED`, or `TSODEFERRED` after its switch), translated code makes guest
+  loads acquire and stores release while host code's are plain. The library puts a
+  barrier at every crossing: into host code (host call, system call callback, return from
+  a nested guest call, end of a run) `dmb ishst`, so the guest's earlier stores are seen
+  before the host's; into guest code (return from a host function, start of a nested
+  guest call, start of a run, after the callback) `dmb ishld`, so the host's earlier loads
+  come before the guest's. Store-then-load needs nothing (x86 allows it). The reviewer
+  measured the plain-load-then-acquire-load reordering natively on the M6 (50,873 to
+  634,719 per 1e9 reads); the guest-level litmus (`hc-ordering-litmus`, message passing
+  with the load or the store in a host function, a nested call, or the system call
+  callback) shows no forbidden outcome on this M6 even without the barriers (the
+  register fill and FPCR write between the two loads are long enough), so the test that
+  fails without them is `hc-boundary-barriers` (a testing-only count: 1,001 each way for
+  1,000 host calls with ordering on, 0 with `TSOENABLED=0` or before a `TSODEFERRED`
+  switch). The embedder's remaining duty: ordering between two accesses INSIDE one host
+  function is the host code's own (use C11 acquire/release where the guest's protocol
+  needs x86 ordering, a seqlock reader for example).
+
 - **TSODEFERRED.** A thread in a host function is in host code like one in its system call
   callback: the ordering switch does not count it and clears its call/return stack, and
   the host function may create threads and call `fexmac_context_mark_memory_shared`
@@ -1006,13 +1050,27 @@ the record carries exactly the registers the ABI uses, and nothing else is added
 
 Unwinding across the boundary is out of scope. Two unsupported cases are detected:
 
-- **Guest code leaving a guest call's frame** (a guest `longjmp` to a frame of the code
-  that made the host call, a stack switch to a higher address): each level records the
-  `rsp` at which it pushed the return address; at the next host call or system call made
-  with `rsp` above it, the call stops with `FEXMAC_STOP_GUEST_UNWOUND` before anything is
-  done, and a return to the library's address with `rsp` not right above that slot does
-  too (`unwind-guest`, `unwind-guest-syscall`). False positive by design: a guest that
-  switches to a stack at a higher address inside a guest call and makes a host call there.
+- **Guest code leaving a nested guest call's frame** (a guest `longjmp` to a frame of
+  the code that made the host call). The outer level's frames are at and above the
+  host-call point's `rsp`; a nested call whose guest code has `rsp` in [that `rsp`, that
+  `rsp` + 8M) is taken to have left. It is reported as `FEXMAC_STOP_GUEST_UNWOUND` by
+  that nested call at the next host call or system call (before it is made), or at any
+  other stop it reaches (fault, `hlt`, stop request, untranslatable instruction), with
+  that stop's details kept and its reason in the record's `reserved` field
+  (`unwind-guest`, `unwind-guest-syscall`, `rv-unwind-undetected`). At every level a
+  return to the library's address with `rsp` not right above the slot it pushed is
+  reported too. A top-level call has no host frame to unwind across and is not checked
+  otherwise (`rv-unwind-continue`: a top-level call on a fiber stack above its own,
+  which could never complete before). Continuing a call after such a stop disarms both
+  checks for it; `FEXMAC_CALL_NO_UNWIND_CHECK` switches them off from the start
+  (`unwind-fiber`: a nested call on a fiber stack 4K above the point is reported once
+  and then completes; with the flag, not reported). Not detected: a jump further than 8M
+  above the point, or guest code that returns, exits or loops without a host call,
+  system call or stop. **What to do with it:** abandoning the call rolls back to the
+  host-call point (guest code that ran meanwhile has run, and will run again after the
+  return); to let the longjmp complete, read the state, abandon, set that state and
+  return `FEXMAC_HOST_CALL_JUMP` from the host function (`unwind-guest-adopt`: the outer
+  code after the jump runs once).
 - **Host code leaving a host function without returning.** A C++ exception is caught by
   the library around the call (the library is compiled with exceptions; translated code
   has no unwind information, so it must never be crossed). A `longjmp` is noticed by
@@ -1033,8 +1091,15 @@ Unwinding across the boundary is out of scope. Two unsupported cases are detecte
 `fexmac_hostcall_test` (C, the standalone archive, like an outside program) and
 `fexmac_hostcall_hook_test` (the same source with `HOSTCALL_HOOKS`, linked against
 `fexmac_testing`, adding `nest-callret` and `nest-code-buffer-switch`). Every
-requirement has a test that fails against a deliberately broken build: 24 mutants, each
-caught (`r4-logs/B/mutants/`, applied and reverted by `run_mutants.py`).
+requirement has a test that fails against a deliberately broken build: 36 mutants (24
+of the author's, 6 of the independent reviewer's, 6 for the review's fixes), each
+caught (`r4-logs/B/mutants/`, applied and reverted by `run_mutants.py`). The reviewer's
+21 tests are in `fexmac_review_test` (`ReviewTest.c`, `ReviewStress.c`): the full
+register file across a host function that clobbers every host register, the nested red
+zone and alignment, `al` for guest calls, jump tables, late registration in multiblock
+units and from another thread, the cache with a point as a branch target, stop-request
+and registration-churn stress, refusals, leaks, the trap flag, signals in host
+functions, the unwinding defects and the return page.
 
 | Subtest | Checks |
 |---|---|
@@ -1054,7 +1119,8 @@ caught (`r4-logs/B/mutants/`, applied and reverted by `run_mutants.py`).
 | `hc-host-fault-recovered`, `hc-host-fault-unhandled` | a fault in a host function goes to the embedder's handler, or kills the process without a library message |
 | `tc-top`, `tc-foreign-host-thread`, `tc-pending`, `tc-refusals` | top-level calls (results, alignment, whole state put back, a given stack, a stack the guest may not write refused), from a host thread that never ran guest code, pending calls continued and abandoned, refusals |
 | `nest-basic`, `nest-depth`, `nest-fault`, `nest-stop-request`, `nest-syscall` | a host function calling a guest comparator twice which makes host calls itself; 64 levels work, the 65th is `TOO_DEEP`, host stack per level; a fault in a nested call abandoned, fixed and continued, or left pending; stop requests during the host function and the nested call; the system call callback from nested code (which may not call itself) |
-| `unwind-guest`, `unwind-guest-syscall`, `unwind-host` | see "Unwinding" |
+| `unwind-guest`, `unwind-guest-syscall`, `unwind-guest-adopt`, `unwind-fiber`, `unwind-host` | see "Unwinding" |
+| `hc-ordering-litmus`, `hc-boundary-barriers` (hook build), `hc-stop-callret` (hook build) | see "Ordering"; `STOP` pops the call/return stack's entry only when it is that call's |
 | `nest-callret`, `nest-code-buffer-switch` (hook build) | the call/return stack pointer after a nested call; a nested call that moves translation to a new code buffer |
 | `g0-*` | guest memory changed behind the library's back (`docs/macOS-foreign-memory-design.md`) |
 

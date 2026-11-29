@@ -118,6 +118,30 @@ or replaced behind the library keeps running (the first five rows of the table a
 C still needs A or B for code. A foreign change made while the library is changing the
 same page races with it.
 
+### Two gaps in B (found by the independent review), and how B closes them
+
+1. **Two owners of one page's protection.** Under B both the library (code protection on
+   or off, in ordinary context under its locks) and the embedder (its limit and its own
+   `mprotect`, from a signal handler) set a host page's protection, and the last
+   `mprotect` wins: the watch or the code protection can be lost. B therefore needs one
+   owner of the actual `mprotect`, with a retry protocol: each host page gets a sequence
+   count (in the same lock-free table); the embedder's notification stores its limit and
+   bumps the count; whoever applies a protection (the library, or the notification on the
+   embedder's behalf: `fexmac_memory_foreign_protect` does the `mprotect` itself instead
+   of the embedder) reads the count, computes guest need minus code protection
+   intersected with the limit, calls `mprotect`, and reads the count again; if it moved,
+   it computes and applies again. Both sides then converge on the intersection, whatever
+   the interleaving, and a signal handler never waits for a lock.
+2. **"Next safe point" defined.** `fexmac_memory_changed` guarantees that no translation
+   made before it is ENTERED by a thread after that thread's next check, not that a
+   thread already inside a stale block leaves it at once: it finishes the block. The
+   check must be at block entry (as the interrupt fault page is), not only at the
+   dispatcher's lookup, because predicted returns (the call/return stack) and linked exits
+   go from block to block without the dispatcher. A thread in a host function or a
+   blocked system call resyncs when it re-enters guest code. The contract says exactly
+   this; the test announces a code change from a signal handler while another thread
+   loops through linked blocks and a predicted return.
+
 ## Recommendation
 
 **B, with A for what the embedder controls anyway.** Concretely, for round 5:
@@ -125,7 +149,8 @@ same page races with it.
 1. Mapping changes the embedder makes for the guest (its kernel emulation) go through
    `fexmac_memory_map`/`_protect`/`_unmap`, as the header already requires; nothing new.
 2. Build `fexmac_memory_foreign_protect` and `fexmac_memory_changed` (async-signal-safe),
-   the embedder-limit table, the stale-range resync and the unclaimed-fault rule above.
+   the embedder-limit table with its per-page sequence count (gap 1), the stale-range
+   resync at block entry (gap 2) and the unclaimed-fault rule above.
    That makes write-watches work through translated code, keeps them across
    self-modifying-code protection, and lets code replaced by anything (a driver, another
    process) be announced from wherever the embedder learns of it.

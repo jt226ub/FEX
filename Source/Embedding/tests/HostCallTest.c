@@ -883,6 +883,12 @@ static uint64_t LitmusOnce(const char* Mode, uint64_t Tries, qos_class_t Qos) {
   MovImm(&A, R9, F);
   MovImm(&A, R10, Sf);
   Bytes(&A, "4d 31 ed"); /* xor r13, r13 */
+  /* Wait for the writer to start: while ([F] == 0) {} */
+  const uint64_t Spin = Here(&A);
+  Bytes(&A, "49 83 39 00"); /* cmp qword [r9], 0 */
+  B(&A, 0x0F);
+  B(&A, 0x84); /* je Spin */
+  D32(&A, (uint32_t)(Spin - (Here(&A) + 4)));
   const uint64_t RTop = Here(&A);
   if (Nested) {
     CallTo(&A, P);
