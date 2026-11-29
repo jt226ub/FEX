@@ -207,6 +207,14 @@ target_compile_definitions(fexmac_cache_identity_helper_static PRIVATE HELPER_NA
 target_compile_options(fexmac_cache_identity_helper_static PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(fexmac_cache_identity_helper_static PRIVATE fexmac)
 add_dependencies(fexmac_library_test fexmac_cache_identity_helper_static)
+# The same with a strong definition of the build identity linked in (final review of
+# round 4, F5): it must not count as the translator's build identity.
+add_executable(fexmac_cache_identity_helper_static_forged tests/CacheIdentityHelper.c tests/ForgedBuildID.c)
+set_target_properties(fexmac_cache_identity_helper_static_forged PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_compile_definitions(fexmac_cache_identity_helper_static_forged PRIVATE HELPER_NAME="static_forged")
+target_compile_options(fexmac_cache_identity_helper_static_forged PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(fexmac_cache_identity_helper_static_forged PRIVATE fexmac)
+add_dependencies(fexmac_library_test fexmac_cache_identity_helper_static_forged)
 
 # The round 4 tests that need the test-only hooks (fexmac_testing build).
 add_executable(fexmac_library_hook_test tests/LibraryHookTest.c tests/TestSupport.c)

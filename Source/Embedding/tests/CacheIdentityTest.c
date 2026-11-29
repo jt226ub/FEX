@@ -132,6 +132,10 @@ static void TestCrossBinary(void) {
   const struct HelperResult S1 = RunHelper("static", DirShared, "example-game-build-1");
   Check(strstr(S1.Line, "create not supported") != NULL, "core linked without a build identity: an embedder identity is refused (%s)",
         S1.Line);
+  /* With a strong definition of the build identity symbol linked in: still refused, and
+   * not sharing the archive helpers' bucket (final review of round 4, F5). */
+  const struct HelperResult F1 = RunHelper("static_forged", DirShared, "example-game-build-1");
+  Check(strstr(F1.Line, "create not supported") != NULL, "a forged build identity symbol does not identify the translator (%s)", F1.Line);
   const struct HelperResult S0 = RunHelper("static", DirNone, "-");
   Check(S0.Ok && S0.Compiled == A0.Compiled, "and without one it works as before (compiled %llu)", S0.Compiled);
 
