@@ -214,7 +214,11 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
     abort();
   }
 
-  /* Writer: data = n, then flag = n. */
+  /* Writer: data = n, then flag = n. The data goes through xmm0 (movq): with scalar
+   * ordering only (the default), a vector store is a plain STR, so nothing but the flag
+   * store's own ordering keeps the two stores in order; an STLR data store would hold
+   * them in order on this chip whatever the flag store is (measured: a barrier-less
+   * patched flag store showed nothing then). */
   C.N = WRITER;
   Store(&C, R9, CELL_ACK, R12);
   Top = C.N;
@@ -224,7 +228,17 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
     LeaInc(&C, RDX);
   }
   Inc(&C, R8);
-  Store(&C, RDI, 0, R8);
+  /* movq xmm0, r8 */
+  E8(&C, 0x66);
+  E8(&C, 0x49);
+  E8(&C, 0x0F);
+  E8(&C, 0x6E);
+  E8(&C, 0xC0);
+  /* movq [rdi], xmm0 */
+  E8(&C, 0x66);
+  E8(&C, 0x0F);
+  E8(&C, 0xD6);
+  E8(&C, 0x07);
   Store(&C, RSI, 0, R8); /* the flag: the access patched on the store side */
   Store(&C, R9, CELL_ITER, R8);
   RoundSwitch(&C, Top, WRITER);
