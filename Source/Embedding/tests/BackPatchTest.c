@@ -1266,9 +1266,7 @@ static void TestStubCodeCache(void) {
  * iteration, median of 7; and rep movsd with string ordering and misaligned elements (1
  * million elements per run), ns per element. */
 static double Seconds(void) {
-  struct timespec T;
-  clock_gettime(CLOCK_MONOTONIC, &T);
-  return (double)T.tv_sec + (double)T.tv_nsec * 1e-9;
+  return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 }
 static int CompareDouble(const void* A, const void* B) {
   const double X = *(const double*)A, Y = *(const double*)B;
