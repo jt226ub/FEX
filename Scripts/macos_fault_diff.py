@@ -368,7 +368,7 @@ def _final_review_cases():
     C.append(("x2-enter16-l2-push3-ro", "lea rsp, [r15+0x4004]\nlea rbp, [r15+0x4200]\nFAULT: data16 enter 16, 2\nhlt", 1))
     # enter N,0 / leave common path
     C.append(("x2-enter0-ro", "lea rsp, [r15+0x4000]\nFAULT: enter 64, 0\nhlt", 1))
-    C.append(("x2-enter0-frame-ok", "lea rsp, [r15+0x4100]\nFAULT: enter 0x200, 0\nmov qword ptr [rsp], 1\nhlt", 1))
+    C.append(("x2-enter0-frame-ok", "lea rsp, [r15+0x4100]\nenter 0x200, 0\nFAULT: mov qword ptr [rsp], 1\nhlt", 1))
     # far call 64: push1 (cs) faults / push2 (rip) faults
     C.append(("x2-callfar64-push1-ro", "lea rsp, [r15+0x4000]\nmov qword ptr [rdi], 0x1000\nmov word ptr [rdi+8], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False))
     C.append(("x2-callfar64-mis-ro", "lea rsp, [r15+0x4004]\nmov qword ptr [rdi], 0x1000\nmov word ptr [rdi+8], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False))

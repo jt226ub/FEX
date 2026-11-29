@@ -189,11 +189,14 @@ private:
 
   void F80SplitStore_Helper(const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align, MemOffsetType OffsetType,
                             uint8_t OffsetScale) {
-    // One x86 store of 10 bytes as an 8-byte and a 2-byte store, lower part first. With
-    // ordering on, the first is ordered after every earlier access (a vector TSO store)
-    // and the second is a release store, ordered after the first: every later store is
-    // ordered after both. (x86 promises no atomicity beyond 8 bytes here.)
-    StoreX87(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+    // One x86 store of 10 bytes as a 2-byte and an 8-byte store, the upper part first
+    // (final review of round 4: lower part first left the lower 8 bytes written when the
+    // upper page faulted; now a fault on the upper page leaves memory untouched, and a store
+    // whose lower bytes fault while its upper 2 do not cannot reach a page above the fault).
+    // With ordering on, the first is a release store (ordered after every earlier access)
+    // and the second a vector TSO store (a barrier first, or a release store): every later
+    // store is ordered after both. (x86 promises no atomicity beyond 8 bytes, nor an order
+    // between the parts of one store.)
     auto Upper = IREmit->_VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, StackNode, 1);
 
     // Store the Upper part of the register (the remaining 2 bytes) into memory.
@@ -210,6 +213,7 @@ private:
     } else {
       IREmit->_StoreMemGPR(OpSize::i16Bit, Upper, A.Base, A.Index, OpSize::i64Bit, MemOffsetType::SXTX, A.IndexScale);
     }
+    StoreX87(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
   }
 
   void Store80BitToMem(const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align, MemOffsetType OffsetType,

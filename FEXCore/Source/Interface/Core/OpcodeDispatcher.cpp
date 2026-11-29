@@ -1022,11 +1022,16 @@ void OpDispatchBuilder::CALLFARIndirectOp(OpcodeArgs) {
   // Both pushes before rsp is written, so that a fault on the second leaves rsp as before
   // the instruction (round 4 review; the first push's memory stays written at the fault,
   // fault_diff_known.txt).
+  // The lower slot (the return address) is probed first (an atomic add of 0, a write that
+  // changes nothing), so that a fault on either page leaves memory untouched too (final
+  // review of round 4); then the two stores in x86's order.
   {
+    const int64_t Slot = IR::OpSizeToSize(SrcSize);
     Ref SP = LoadGPRRegister(X86State::REG_RSP);
-    SP = PushValue(SrcSize, CurrentCS, SP);
-    SP = PushValue(SrcSize, NewRIP, SP);
-    StoreGPRRegister(X86State::REG_RSP, SP);
+    _AtomicFetchAdd(SrcSize, Constant(0), Sub(OpSize::i64Bit, SP, 2 * Slot));
+    _StoreMemAutoTSO(RegClass::GPR, SrcSize, AddressMode {.Base = SP, .Offset = -Slot, .AddrSize = OpSize::i64Bit, .NonTSO = false}, CurrentCS);
+    _StoreMemAutoTSO(RegClass::GPR, SrcSize, AddressMode {.Base = SP, .Offset = -2 * Slot, .AddrSize = OpSize::i64Bit, .NonTSO = false}, NewRIP);
+    StoreGPRRegister(X86State::REG_RSP, Sub(OpSize::i64Bit, SP, 2 * Slot));
     FlushRegisterCache();
   }
 #else
@@ -3183,16 +3188,43 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   const uint8_t Level = (Value >> 16) & 0x1F;
 
 #ifdef __APPLE__
-  // The stack pointer is carried in a value and rsp and rbp are written once, after the
-  // last access, so that a fault on a later push or nested load leaves the registers as
-  // before the instruction (macOS embedding library: restartable guest faults; round 4
-  // review). Memory already pushed stays written at the fault, as with other multi-part
-  // stores (fault_diff_known.txt); running again writes the same values.
-  Ref CurrentSP = LoadGPRRegister(X86State::REG_RSP);
-  const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
-    CurrentSP = this->PushValue(Size, Src, CurrentSP);
-    return CurrentSP;
-  };
+  // Every load first (the nested frame pointers); with nesting, a probe of the highest and
+  // the lowest slot (an atomic add of 0: a write access that changes nothing, so a page that
+  // cannot be written faults here, before anything is written); then the stores in x86's
+  // order; then rsp and rbp. A fault therefore leaves the guest state and memory as before
+  // the instruction (macOS embedding library: restartable guest faults; final review of
+  // round 4: the first pushes used to stay written when a later one faulted). The slots
+  // span at most 256 bytes, so at most two pages. (The undo record covers the registers
+  // for the nesting forms: the register allocator may give a value its guest register
+  // early.) enter N,0 makes one store and needs neither.
+  {
+    const int64_t Slot = IR::OpSizeToSize(OperandSize);
+    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+    Ref OldBP = LoadGPRRegister(X86State::REG_RBP);
+    Ref FrameTemp = Sub(GPRSize, OldSP, Slot);
+    Ref Values[34];
+    int Count = 0;
+    Values[Count++] = OldBP;
+    if (Level > 0) {
+      for (uint8_t i = 1; i < Level; ++i) {
+        auto MemLoc = Sub(GPRSize, OldBP, i * Slot);
+        // Ordered with scalar ordering on, like the pushes (round 4, task A1).
+        Values[Count++] = _LoadMemGPRAutoTSO(OperandSize, MemLoc, OperandSize);
+      }
+      Values[Count++] = FrameTemp;
+    }
+    if (Count > 1) {
+      _AtomicFetchAdd(OperandSize, Constant(0), FrameTemp);
+      _AtomicFetchAdd(OperandSize, Constant(0), Sub(GPRSize, OldSP, Count * Slot));
+    }
+    for (int k = 1; k <= Count; ++k) {
+      _StoreMemAutoTSO(RegClass::GPR, OperandSize, AddressMode {.Base = OldSP, .Offset = -k * Slot, .AddrSize = OpSize::i64Bit, .NonTSO = false},
+                       Values[k - 1]);
+    }
+    StoreGPRRegister(X86State::REG_RSP, Sub(GPRSize, OldSP, Count * Slot + AllocSpace));
+    StoreGPRRegister(X86State::REG_RBP, FrameTemp);
+    return;
+  }
 #else
   const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
     auto OldSP = LoadGPRRegister(X86State::REG_RSP);
@@ -3202,7 +3234,6 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
     StoreGPRRegister(X86State::REG_RSP, NewSP);
     return NewSP;
   };
-#endif
 
   auto OldBP = LoadGPRRegister(X86State::REG_RBP);
   auto NewSP = PushValue(OperandSize, OldBP);
@@ -3211,12 +3242,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   if (Level > 0) {
     for (uint8_t i = 1; i < Level; ++i) {
       auto MemLoc = Sub(GPRSize, OldBP, i * IR::OpSizeToSize(OperandSize));
-#ifdef __APPLE__
-      // Ordered with scalar ordering on, like the pushes around it (round 4, task A1).
-      auto Mem = _LoadMemGPRAutoTSO(OperandSize, MemLoc, OperandSize);
-#else
       auto Mem = _LoadMemGPR(OperandSize, MemLoc, OperandSize);
-#endif
       NewSP = PushValue(OperandSize, Mem);
     }
     NewSP = PushValue(OperandSize, temp_RBP);
@@ -3224,6 +3250,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   NewSP = Sub(GPRSize, NewSP, AllocSpace);
   StoreGPRRegister(X86State::REG_RSP, NewSP);
   StoreGPRRegister(X86State::REG_RBP, temp_RBP);
+#endif
 }
 
 void OpDispatchBuilder::SGDTOp(OpcodeArgs) {
@@ -4910,18 +4937,18 @@ void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Table
     if (CTX->HostFeatures.SupportsSVE()) {
       _StoreMemX87SVEOptPredicate(OpSize::i128Bit, OpSize::i16Bit, Src, MemStoreDst);
     } else {
-      // For X87 extended doubles, split before storing. With vector ordering on (x87 values
-      // are vector registers) both parts are ordered stores, lower part first, as in the
-      // x87 stack pass (F80SplitStore_Helper).
+      // For X87 extended doubles, split before storing, the upper 2 bytes first so that a
+      // fault on the upper page leaves memory untouched (final review of round 4), as in
+      // the x87 stack pass (F80SplitStore_Helper). With vector ordering on (x87 values are
+      // vector registers) both parts are ordered stores.
+      auto Upper = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
       if (IsTSOEnabled(RegClass::FPR)) {
-        _StoreMemTSO(RegClass::FPR, OpSize::i64Bit, Src, MemStoreDst, Invalid(), Align, MemOffsetType::SXTX, 1);
-        auto Upper = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
         _StoreMemTSO(RegClass::GPR, OpSize::i16Bit, Upper, Add(OpSize::i64Bit, MemStoreDst, 8), Invalid(), std::min(Align, OpSize::i64Bit),
                      MemOffsetType::SXTX, 1);
+        _StoreMemTSO(RegClass::FPR, OpSize::i64Bit, Src, MemStoreDst, Invalid(), Align, MemOffsetType::SXTX, 1);
       } else {
-        _StoreMemFPR(OpSize::i64Bit, MemStoreDst, Src, Align);
-        auto Upper = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
         _StoreMemGPR(OpSize::i16Bit, Upper, MemStoreDst, Constant(8), std::min(Align, OpSize::i64Bit), MemOffsetType::SXTX, 1);
+        _StoreMemFPR(OpSize::i64Bit, MemStoreDst, Src, Align);
       }
     }
   } else {

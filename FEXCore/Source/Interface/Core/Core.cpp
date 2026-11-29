@@ -800,7 +800,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           // enter with nesting, far call): the state before the instruction is restored.
           if (Name == "IRET") {
             UndoMask |= Core::CPUState::UNDO_RSP | Core::CPUState::UNDO_FLAGS | Core::CPUState::UNDO_PFAF;
-          } else if (Name == "ENTER") {
+          } else if (Name == "ENTER" && ((DecodedInfo->Src[0].Literal() >> 16) & 0x1F) != 0) {
+            // enter N,0 makes one store and then writes rsp and rbp: nothing to undo.
             UndoMask |= Core::CPUState::UNDO_RSP | Core::CPUState::UNDO_RBP;
           } else if (Name == "CALLF") {
             UndoMask |= Core::CPUState::UNDO_RSP;

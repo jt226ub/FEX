@@ -14,13 +14,6 @@
 # fault differs from x86's):
 ystore-cross-low-ro    at-fault   # 32-byte store whose LOWER page faults: the upper half is stored first
 fxsave-cross-ro        at-fault   # fxsave across a page: written in parts (x86 too may leave it partly written)
-rvw-fstp-tbyte-cross8-ro at-fault  # 80-bit x87 store across a page whose upper page faults: the lower 8 bytes are written first
-rvw-fstp-tbyte-cross9-ro at-fault  # the same, 9 bytes below the page
-# enter with nesting and far call with REX.W whose later push (or nested load) faults
-# (round 4 review): the registers are restored by the undo record, the earlier pushes'
-# memory stays written (running again writes the same values).
-rv-enter-nest-load-none at-fault  # enter 16, 3: a nested load faults after the first push
-rv-enter-l1-push2-ro    at-fault  # enter 16, 1: the second push faults
-rv-enter-l2-push3-ro    at-fault  # enter 16, 2: the third push faults
-rv-enter16-l1-push2-ro  at-fault  # data16 enter 16, 1: the second push faults
-rv-callfar64-push2-ro   at-fault  # rex64 call far [m]: the second push faults
+# (Since the final review of round 4 the 80-bit x87 store writes its upper 2 bytes first,
+# and enter with nesting and a far call probe their slots with an atomic add of 0 before
+# writing: their entries are gone.)
