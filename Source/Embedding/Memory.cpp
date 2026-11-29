@@ -129,6 +129,9 @@ void GuestMemory::ResetInForkChild() {
   Appliers.store(0, std::memory_order_seq_cst);
   Emulations.store(0, std::memory_order_seq_cst);
   ProtectionChanges.store(0, std::memory_order_seq_cst);
+  for (auto& Slot : ActiveChanges) {
+    Slot.store(0, std::memory_order_seq_cst);
+  }
   if (!Chunks) {
     return;
   }
@@ -136,10 +139,19 @@ void GuestMemory::ResetInForkChild() {
     if (auto* Chunk = Chunks[i].load(std::memory_order_relaxed)) {
       auto* Locks = reinterpret_cast<uint32_t*>(Chunk + PageLockOffset);
       for (size_t Page = 0; Page < (1ULL << ChunkShift) / HostPage; ++Page) {
-        __atomic_store_n(&Locks[Page], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&Locks[Page], __atomic_load_n(&Locks[Page], __ATOMIC_RELAXED) & ~1U, __ATOMIC_RELEASE);
       }
     }
   }
+}
+
+uint32_t GuestMemory::PageGeneration(uint64_t Address) const {
+  const uint8_t* Chunk = ChunkIfAny(Address);
+  if (!Chunk) {
+    return 0;
+  }
+  const size_t Index = (Address & ((1ULL << ChunkShift) - 1)) / HostPage;
+  return __atomic_load_n(reinterpret_cast<const uint32_t*>(Chunk + PageLockOffset) + Index, __ATOMIC_SEQ_CST);
 }
 
 uint32_t* GuestMemory::PageLock(uint64_t HostPageAddress) {
@@ -179,7 +191,22 @@ std::atomic<void*> TestApplyHookData {};
 std::atomic<bool> TestApplyNoLock {};
 #endif
 
-int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
+// A page lock word: bit 0 the lock, the bits above the page's protection generation,
+// raised by 2 at every unlock (after the mprotect it guarded).
+static void LockPageWord(uint32_t* Lock) {
+  for (;;) {
+    uint32_t Word = __atomic_load_n(Lock, __ATOMIC_RELAXED) & ~1U;
+    if (__atomic_compare_exchange_n(Lock, &Word, Word | 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+    sched_yield();
+  }
+}
+static void UnlockPageWord(uint32_t* Lock) {
+  __atomic_store_n(Lock, (__atomic_load_n(Lock, __ATOMIC_RELAXED) & ~1U) + 2, __ATOMIC_RELEASE);
+}
+
+int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals, bool Releasing) {
   uint32_t* Lock = PageLock(HostPageAddress);
   if (!Lock) {
     return -1;
@@ -213,11 +240,7 @@ int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
   constexpr bool UseLock = true;
 #endif
   if (UseLock) {
-    uint32_t Free = 0;
-    while (!__atomic_compare_exchange_n(Lock, &Free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      Free = 0;
-      sched_yield();
-    }
+    LockPageWord(Lock);
   }
   // Computed from the page's state as it is now, under the lock: every change made to the
   // state before this point is in it, and no other applier's mprotect can land between
@@ -225,15 +248,21 @@ int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
   // the last mprotect on a page is always computed from its latest state, and a
   // protection is never wider than the state allows at any moment after a call that
   // narrowed it returned.
-  const int Prot = HostProtection(HostPageAddress);
+  int Prot = HostProtection(HostPageAddress);
+  if (Prot < 0 && Releasing) {
+    Prot = PROT_NONE;
+  }
 #ifdef FEXMAC_TESTING
   if (auto Hook = TestApplyHook.load()) {
     Hook(HostPageAddress, TestApplyHookData.load());
   }
 #endif
-  const int Result = ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, Prot);
+  // A released page is the embedder's (another mapping may be there): left alone.
+  const int Result = Prot < 0 ? 0 : ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, Prot);
   if (UseLock) {
-    __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
+    UnlockPageWord(Lock);
+  } else {
+    __atomic_fetch_add(Lock, 2, __ATOMIC_SEQ_CST);
   }
   ProtectionChanges.fetch_sub(1, std::memory_order_seq_cst);
   if (BlockSignals) {
@@ -278,11 +307,8 @@ int GuestMemory::ApplyRange(uint64_t Start, uint64_t End) {
   for (uint64_t BatchStart = Start; BatchStart < End; BatchStart += ApplyBatch * HostPage) {
     const uint64_t BatchEnd = std::min(End, BatchStart + ApplyBatch * HostPage);
     for (uint64_t Page = BatchStart; Page < BatchEnd && UseLock; Page += HostPage) {
-      uint32_t* Lock = PageLock(Page);
-      uint32_t Free = 0;
-      while (Lock && !__atomic_compare_exchange_n(Lock, &Free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        Free = 0;
-        sched_yield();
+      if (uint32_t* Lock = PageLock(Page)) {
+        LockPageWord(Lock);
       }
     }
     uint64_t RunStart = BatchStart;
@@ -297,9 +323,13 @@ int GuestMemory::ApplyRange(uint64_t Start, uint64_t End) {
         RunProt = Prot;
       }
     }
-    for (uint64_t Page = BatchStart; Page < BatchEnd && UseLock; Page += HostPage) {
+    for (uint64_t Page = BatchStart; Page < BatchEnd; Page += HostPage) {
       if (uint32_t* Lock = PageLock(Page)) {
-        __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
+        if (UseLock) {
+          UnlockPageWord(Lock);
+        } else {
+          __atomic_fetch_add(Lock, 2, __ATOMIC_SEQ_CST);
+        }
       }
     }
   }
@@ -341,8 +371,34 @@ void GuestMemory::SetHasCode(uint64_t HostPageAddress, bool Value) {
   }
 }
 
+bool GuestMemory::AnyMapped(uint64_t HostPageAddress) const {
+  const uint64_t First = HostPageAddress & ~(HostPage - 1);
+  for (uint64_t Page = First; Page < First + HostPage; Page += GuestPage) {
+    if (this->Page(Page) & Mapped) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GuestMemory::Released(uint64_t HostPageAddress) const {
+  const uint64_t First = HostPageAddress & ~(HostPage - 1);
+  bool Unregistered = false;
+  for (uint64_t Page = First; Page < First + HostPage; Page += GuestPage) {
+    const uint8_t Info = this->Page(Page);
+    if (Info & Mapped) {
+      return false;
+    }
+    Unregistered |= (Info & Unmapped) != 0;
+  }
+  return Unregistered;
+}
+
 int GuestMemory::HostProtection(uint64_t HostPageAddress) const {
   const uint8_t Bits = HostBits(HostPageAddress);
+  if ((Bits & HostRegistered) && Released(HostPageAddress)) {
+    return -1;
+  }
   int Host;
   if (Bits & HostForced) {
     Host = PROT_READ | PROT_WRITE;
@@ -400,7 +456,7 @@ void GuestMemory::RestoreRegisteredProtections() {
   // Without the library's own reasons (code write protection, forced windows): the
   // registration's protection, within the embedder's limit (which stays its own).
   const auto Restore = [&](uint64_t HostPageAddress) {
-    BeginChange();
+    const uint32_t ChangeSlot = BeginChange();
     SetHostBits(HostPageAddress, HostCodeWriteAllowed, HostForced);
     const auto It = MappingAtProtection.find(HostPageAddress);
     if (It == MappingAtProtection.end() || It->second != MappingIdentity(HostPageAddress)) {
@@ -414,7 +470,7 @@ void GuestMemory::RestoreRegisteredProtections() {
       Apply(HostPageAddress);
     }
     SetHostBits(HostPageAddress, 0, HostCodeProtected | HostCodeWriteAllowed);
-    EndChange();
+    EndChange(ChangeSlot);
   };
   for (size_t i = 0; i < ChunkCount; ++i) {
     const uint8_t* Chunk = Chunks[i].load(std::memory_order_acquire);
@@ -590,9 +646,22 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
       // Code translated before memory was tracked has no record of its pages.
       Memory.UntrackedCode = true;
     }
-    if (!Memory.SetPages(Address, Size, Value)) {
+    // Host pages released before (see GuestMemory::Unmapped) that a guest page is mapped in
+    // again: the limit and byte-check state of their earlier life does not carry over.
+    fextl::vector<uint64_t> Reused;
+    if (Value & GuestMemory::Mapped) {
+      for (uint64_t HostPage = Address & ~HostPageMask; HostPage < Address + Size; HostPage += GuestMemory::HostPage) {
+        if (Memory.Released(HostPage)) {
+          Reused.push_back(HostPage);
+        }
+      }
+    }
+    if (!Memory.SetPages(Address, Size, (Value & GuestMemory::Mapped) ? Value : GuestMemory::Unmapped)) {
       Result = FEXMAC_ERROR_OUT_OF_MEMORY;
       return;
+    }
+    for (uint64_t HostPage : Reused) {
+      Memory.SetHostBits(HostPage, 0, GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite | GuestMemory::HostSMCChecked);
     }
     Memory.StartTracking();
     Start = Address & ~HostPageMask;
@@ -612,13 +681,17 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
       // (One owner of mprotect: the protection comes from the page's state, through
       // Apply, so that the embedder's limit applies and a concurrent limit call is not
       // overwritten.)
-      Memory.BeginChange();
+      const uint32_t ChangeSlot = Memory.BeginChange();
       Memory.SetHostBits(HostPage, GuestMemory::HostRegistered | GuestMemory::HostCodeWriteAllowed, 0);
-      if (Memory.Apply(HostPage, false) != 0 && Mapped) {
+      if (Memory.Apply(HostPage, false, !Mapped) != 0 && Mapped) {
         Result = FEXMAC_ERROR_UNSUPPORTED;
       }
-      Memory.SetHostBits(HostPage, 0, GuestMemory::HostCodeProtected | GuestMemory::HostCodeWriteAllowed);
-      Memory.EndChange();
+      // Released (no guest page mapped): nothing of the library's is left on it; the limit
+      // and byte checks were for the memory that was there (round 5, second review, E1).
+      Memory.SetHostBits(HostPage, 0,
+                         GuestMemory::HostCodeProtected | GuestMemory::HostCodeWriteAllowed |
+                           (Mapped ? 0 : (GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite | GuestMemory::HostSMCChecked)));
+      Memory.EndChange(ChangeSlot);
     }
   });
   return Result;
@@ -659,19 +732,19 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
         ++Memory.Writers[HostPage];
         if (Force) {
           if (Memory.Forced[HostPage]++ == 0) {
-            Memory.BeginChange();
+            const uint32_t ChangeSlot = Memory.BeginChange();
             Memory.SetHostBits(HostPage, GuestMemory::HostForced, 0);
             Memory.Apply(HostPage, false);
-            Memory.EndChange();
+            Memory.EndChange(ChangeSlot);
             Memory.MappingAtProtection[HostPage] = GuestMemory::MappingIdentity(HostPage);
           }
           Memory.SetCodeProtected(HostPage, false);
         } else if (Memory.CodeProtected(HostPage)) {
-          Memory.BeginChange();
+          const uint32_t ChangeSlot = Memory.BeginChange();
           Memory.SetHostBits(HostPage, GuestMemory::HostCodeWriteAllowed, 0);
           Memory.Apply(HostPage, false);
           Memory.SetCodeProtected(HostPage, false);
-          Memory.EndChange();
+          Memory.EndChange(ChangeSlot);
         }
       } else {
         auto It = Memory.Writers.find(HostPage);
@@ -687,10 +760,10 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
           Memory.Forced.erase(ForcedIt);
           // Back to the guest's protection (translations of the page are discarded below,
           // so it needs no write protection now).
-          Memory.BeginChange();
+          const uint32_t ChangeSlot = Memory.BeginChange();
           Memory.SetHostBits(HostPage, 0, GuestMemory::HostForced | GuestMemory::HostCodeProtected);
           Memory.Apply(HostPage, false);
-          Memory.EndChange();
+          Memory.EndChange(ChangeSlot);
         }
       }
     }
@@ -815,14 +888,14 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
     }
     // The mark first, then the protection: a fault handler that finds the page
     // read-only finds it marked.
-    Memory.BeginChange();
+    const uint32_t ChangeSlot = Memory.BeginChange();
     Memory.SetCodeProtected(HostPage, true);
     if (Memory.Apply(HostPage) != 0) {
       Memory.SetCodeProtected(HostPage, false);
     } else {
       Memory.MappingAtProtection[HostPage] = GuestMemory::MappingIdentity(HostPage);
     }
-    Memory.EndChange();
+    Memory.EndChange(ChangeSlot);
   }
 }
 
@@ -853,11 +926,11 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
     // Write access first, then the mark: a fault handler that finds the page not marked
     // (HandleMisalignedAtomic, HandleCodeWrite) must find it writable (within the
     // embedder's limit: a write the limit refuses goes to the embedder first).
-    Memory.BeginChange();
+    const uint32_t ChangeSlot = Memory.BeginChange();
     Memory.SetHostBits(HostPage, GuestMemory::HostCodeWriteAllowed, 0);
     Memory.Apply(HostPage, false);
     Memory.SetCodeProtected(HostPage, false);
-    Memory.EndChange();
+    Memory.EndChange(ChangeSlot);
     Memory.CodeWriteFaults.fetch_add(1, std::memory_order_relaxed);
     Start = HostPage;
     End = HostPage + GuestMemory::HostPage;
@@ -1100,6 +1173,7 @@ namespace {
     // A guest fault taken before the change (on memory the embedder remapped, say) may be
     // stale (HandleGuestMemoryFault).
     Context->Memory.ChangeGeneration.fetch_add(1, std::memory_order_seq_cst);
+    Context->Memory.AnnounceGeneration.fetch_add(1, std::memory_order_seq_cst);
     const uint64_t First = Start / GuestMemory::HostPage;
     const uint64_t Last = (End + GuestMemory::HostPage - 1) / GuestMemory::HostPage;
     const uint64_t Packed = PackRange(First, Last - First);
@@ -1195,8 +1269,10 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
   // Only registered guest memory: the library computes a page's protection from its
   // registration, and for memory it knows nothing of, lifting a limit would give it read
   // and write whatever it had before (review of 1b, D8: read-only memory became writable).
+  // Registered NOW: a guest page of every host page mapped (one whose guest pages were all
+  // unmapped is the embedder's again: round 5, second review, E1).
   for (uint64_t Page = Address; Page < Address + Size; Page += GuestMemory::HostPage) {
-    if (!(Memory.HostBits(Page) & GuestMemory::HostRegistered)) {
+    if (!(Memory.HostBits(Page) & GuestMemory::HostRegistered) || !Memory.AnyMapped(Page)) {
       return FEXMAC_ERROR_INVALID_ARGUMENT;
     }
   }
@@ -1225,7 +1301,7 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
     sigdelset(&Block, Signal);
   }
   pthread_sigmask(SIG_BLOCK, &Block, &Old);
-  Memory.BeginChange();
+  const uint32_t ChangeSlot = Memory.BeginChange();
   for (uint64_t Page = Address; Page < Address + Size; Page += GuestMemory::HostPage) {
     Readability |= (Memory.HostBits(Page) & GuestMemory::HostLimitNoRead) != 0;
     Memory.SetHostBits(Page, Set, Clear);
@@ -1233,7 +1309,7 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
   if ((Size == GuestMemory::HostPage ? Memory.Apply(Address, false) : Memory.ApplyRange(Address, Address + Size)) != 0) {
     Result = FEXMAC_ERROR_UNSUPPORTED;
   }
-  Memory.EndChange();
+  Memory.EndChange(ChangeSlot);
   pthread_sigmask(SIG_SETMASK, &Old, nullptr);
   if (Readability) {
     // Whether guest code there may be read changed: translated code from memory that may
@@ -1312,9 +1388,9 @@ void ProcessChanges(fexmac_context* Context) {
         // there (and announced) gets it again (review of 1b, D5). Asynchronous signals are
         // blocked here already.
         if (Memory.HostBits(Page) & (GuestMemory::HostLimitNoRead | GuestMemory::HostLimitNoWrite)) {
-          Memory.BeginChange();
+          const uint32_t ChangeSlot = Memory.BeginChange();
           Memory.Apply(Page, false);
-          Memory.EndChange();
+          Memory.EndChange(ChangeSlot);
         }
         Page += GuestMemory::HostPage;
       }

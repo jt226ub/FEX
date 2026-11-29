@@ -267,7 +267,14 @@ namespace {
   }
 
   bool IsWriteFault(const Classification& Kind, uint64_t PC) {
-    return Kind.Write || IsWritingInstruction(*reinterpret_cast<const uint32_t*>(PC));
+    const uint32_t Inst = *reinterpret_cast<const uint32_t*>(PC);
+    // Cache maintenance other than DC ZVA (clflush, clflushopt, clwb: DC CIVAC, DC CVAC)
+    // faults with the syndrome's write bit set; x86 checks those as reads (round 5, second
+    // review, E6).
+    if ((Inst & 0xFFF80000) == 0xD5080000 && (Inst & 0xFFFFFFE0) != 0xD50B7420) {
+      return false;
+    }
+    return Kind.Write || IsWritingInstruction(Inst);
   }
 
   // Whether the host currently allows [Address, Address + Size) to be read, or written.
@@ -706,36 +713,58 @@ namespace {
   }
 
   // Whether a fault on an access the guest may make is stale, and so runs again rather
-  // than being reported (round 5 review, D0 and D3). Classified, not budgeted:
-  //  - a change is being applied (GuestMemory::Appliers): wait until it, or some other
-  //    change, is done (this thread holds nothing; a signal handler may interrupt it),
-  //    then run again: the protection the instruction meets next is newer;
-  //  - none is: if the host allows the access now (HostAllowsNow, the kernel's map), a
-  //    change completed after the fault: run again, but once per completed change
-  //    (GuestMemory::ChangeGeneration): the same instruction faulting on the same address
-  //    again with no change since is a fault the host can never satisfy (a read past the
-  //    end of a mapped file, a hardware error) and is reported;
-  //  - otherwise the host refuses it: reported.
-  // A stale fault runs again as often as changes complete, however long the thread lives.
+  // than being reported (round 5, reviews of 1b: D0, D3, E2). Classified, not budgeted, and
+  // from the faulting page's own history, not from unrelated activity:
+  //  - every protection change that began before the handler looked is waited for
+  //    (GuestMemory::WaitForChangesBefore; this thread holds nothing, a signal handler may
+  //    interrupt it; changes that begin later are not waited for);
+  //  - then, if the host allows the access now, it runs again, once per change of the
+  //    page's protection (GuestMemory::PageGeneration, raised by every Apply of it): the
+  //    same instruction faulting on the same address with the page unchanged is a fault the
+  //    host can never satisfy (a read past the end of a mapped file, a hardware error) or
+  //    the embedder's own protection, and is reported. An announced change (it may stand
+  //    for a remap) allows two more runs, not more: announcements elsewhere cannot hold it;
+  //  - otherwise the host refuses it: reported (or the embedder's, see LeftToEmbedder).
   template<typename F>
   bool RunAgainIfStale(fexmac_thread* Current, uint64_t PC, uint64_t FaultAddress, F&& HostAllowsNow) {
     auto& Memory = Current->Context->Memory;
-    const uint64_t Generation = Memory.ChangeGeneration.load(std::memory_order_seq_cst);
-    if (Memory.Appliers.load(std::memory_order_seq_cst) != 0) {
-      while (Memory.Appliers.load(std::memory_order_seq_cst) != 0 && Memory.ChangeGeneration.load(std::memory_order_seq_cst) == Generation) {
-        sched_yield();
-      }
+    Memory.WaitForChangesBefore();
+    const uint32_t PageGen = Memory.PageGeneration(FaultAddress) & ~1U;
+    const uint64_t Announced = Memory.AnnounceGeneration.load(std::memory_order_seq_cst);
+    if (!HostAllowsNow()) {
       Current->StalePC = 0;
+      return false;
+    }
+    const bool Same = Current->StalePC == PC && Current->StaleAddress == FaultAddress;
+    if (Same && Current->StalePageGeneration == PageGen &&
+        (Current->StaleAnnounceGeneration == Announced || Current->StaleAnnounceRuns >= 2)) {
+      Current->StalePC = 0;
+      return false;
+    }
+    Current->StaleAnnounceRuns = Same && Current->StalePageGeneration == PageGen ? Current->StaleAnnounceRuns + 1 : 0;
+    Current->StalePC = PC;
+    Current->StaleAddress = FaultAddress;
+    Current->StalePageGeneration = PageGen;
+    Current->StaleAnnounceGeneration = Announced;
+    return true;
+  }
+
+  // Runs the faulting guest instruction again through the dispatcher instead of returning
+  // to the host instruction, when the thread has a request to answer (a stop, a resync,
+  // an announced change): the lookup's block entry is a safe point, so repeated runs of a
+  // stale fault never hold a request back (round 5, second review, E2). The state is the
+  // one reported for a fault at the instruction.
+  bool RunAgain(fexmac_thread* Current, ucontext_t* Context) {
+    if (Current->StopRequested.load() == 0 && Current->ResyncRequested.load() == 0 && !ChangesPending(Current)) {
       return true;
     }
-    if (HostAllowsNow() && !(Current->StalePC == PC && Current->StaleAddress == FaultAddress && Current->StaleGeneration == Generation)) {
-      Current->StalePC = PC;
-      Current->StaleAddress = FaultAddress;
-      Current->StaleGeneration = Generation;
-      return true;
-    }
-    Current->StalePC = 0;
-    return false;
+    auto& State = Context->uc_mcontext->__ss;
+    SpillGuestState(Current, Context);
+    State.__sp = Current->Thread->CurrentFrame->ReturningStackLocation;
+    State.__x[1] = 0;
+    State.__x[28] = reinterpret_cast<uint64_t>(Current->Thread->CurrentFrame);
+    State.__pc = Current->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+    return true;
   }
 
   // A guest store to a page the library write-protected because code on it was
@@ -820,6 +849,20 @@ namespace {
     return Element > PageStart ? Element : PageStart;
   }
 
+  // Whether a read in translated code is the byte check of a block that checks its guest
+  // bytes (self-modifying code: the check loads the instruction's own bytes before it
+  // runs): a read of the current guest instruction's bytes. x86 fetches an instruction
+  // before any data access of it, so a fault there is an instruction fetch fault at that
+  // instruction (round 5, second review, E4), whoever made the bytes inaccessible. Rip
+  // receives the guest instruction's address.
+  bool IsCodeCheckRead(fexmac_thread* Current, bool Write, uint64_t PC, uint64_t FaultAddress, uint64_t* Rip) {
+    if (Write) {
+      return false;
+    }
+    *Rip = Current->Thread->CTX->RestoreRIPFromHostPC(Current->Thread, PC);
+    return FaultAddress >= *Rip && FaultAddress < *Rip + 15;
+  }
+
   uint64_t AccessSize(uint32_t Inst);
   bool LeftToEmbedder(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context);
 
@@ -834,7 +877,7 @@ namespace {
     const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
     const uint8_t Page = Memory.Page(FaultAddress);
     const bool GuestAllows = !Memory.Tracking() || ((Page & GuestMemory::Mapped) && (Write ? (Page & FEXMAC_PROT_WRITE) : (Page & GuestMemory::ProtMask)));
-    const uint64_t Generation = Memory.ChangeGeneration.load(std::memory_order_seq_cst);
+    const uint32_t PageGen = Memory.PageGeneration(FaultAddress) & ~1U;
     // An access the guest's registration allows, refused by the host: a protection being
     // changed (the library's own, or the embedder's limit from another thread) may have
     // refused it, and then it is not the guest's fault. One the registration forbids is the
@@ -842,6 +885,22 @@ namespace {
     if (GuestAllows && RunAgainIfStale(Current, PC, FaultAddress, [&] {
           return Memory.Tracking() && HostAllows(FaultAddress, AccessSize(*reinterpret_cast<const uint32_t*>(PC)), Write);
         })) {
+      return RunAgain(Current, Context);
+    }
+    // A byte check's read of the guest instruction's own bytes: an instruction fetch fault
+    // at the instruction, flagged as refused by the host (a no-read limit or the embedder's
+    // own protection), with the guest state before it.
+    uint64_t Rip;
+    if (IsCodeCheckRead(Current, Write, PC, FaultAddress, &Rip)) {
+      SpillGuestState(Current, Context);
+      fexmac_stop Stop {};
+      Stop.instruction_address = Current->Thread->CurrentFrame->State.rip;
+      uint64_t First = FaultAddress;
+      if (HostAllows(First & ~(GuestMemory::GuestPage - 1), 1, false)) {
+        First = (First & ~(GuestMemory::GuestPage - 1)) + GuestMemory::GuestPage;
+      }
+      DescribePageFault(Current->Context, &Stop, std::max(First, Rip), FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
+      LeaveDispatcherFromHandler(Current, Context, Stop);
       return true;
     }
     // An embedder's limit set since the fault was first looked at (it came from another
@@ -853,9 +912,9 @@ namespace {
     // A change that completed during this classification (an embedder's limit lifted
     // after the host was asked and before the limit was looked at) makes the answers
     // inconsistent: run the instruction again rather than report an allowed access.
-    if (GuestAllows && (Memory.ChangeGeneration.load(std::memory_order_seq_cst) != Generation || Memory.Appliers.load(std::memory_order_seq_cst) != 0)) {
+    if (GuestAllows && (Memory.PageGeneration(FaultAddress) | 1U) != (PageGen | 1U)) {
       Current->StalePC = 0;
-      return true;
+      return RunAgain(Current, Context);
     }
     SpillGuestState(Current, Context);
     fexmac_stop Stop {};
@@ -957,6 +1016,12 @@ namespace {
     }
     const bool Write = IsWriteFault(Kind, PC);
     const uint64_t Address = reinterpret_cast<uint64_t>(Info->si_addr);
+    // An instruction fetch (a byte check of the guest's own code) is never the embedder's:
+    // the guest stops with a fetch fault, as for any fetch from a no-read limit.
+    uint64_t Rip;
+    if (IsCodeCheckRead(Current, Write, PC, Address, &Rip)) {
+      return false;
+    }
     const uint64_t Size = AccessSize(*reinterpret_cast<const uint32_t*>(PC));
     for (uint64_t Piece = Address; Piece < Address + Size; Piece = (Piece & ~(GuestMemory::GuestPage - 1)) + GuestMemory::GuestPage) {
       if (Memory.Tracking()) {

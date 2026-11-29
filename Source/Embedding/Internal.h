@@ -114,6 +114,13 @@ class GuestMemory {
 public:
   static constexpr uint8_t ProtMask = 7;
   static constexpr uint8_t Mapped = 8;
+  // In a guest page's byte: the page was registered and then unmapped
+  // (fexmac_memory_unmap). A host page none of whose guest pages is mapped and one of
+  // which was unmapped is RELEASED: the memory is the embedder's again (it may munmap it,
+  // and another mapping may land there), so the library never changes its protection
+  // again (HostProtection returns -1), and no limit is accepted on it (round 5, second
+  // review, E1). Mapping a guest page there again ends that.
+  static constexpr uint8_t Unmapped = 16;
   static constexpr uint8_t HostCodeProtected = 1;
   // The core has translated code from the host page since its translations were last
   // discarded: changes to the page must discard them (and resync threads).
@@ -176,20 +183,58 @@ public:
   // result. Async-signal-safe. The caller has raised Appliers (BeginChange) before
   // changing the state it applies. BlockSignals false: the caller has blocked the
   // asynchronous signals already (WithCodeLocked, SetLimit).
-  int Apply(uint64_t HostPageAddress, bool BlockSignals = true);
+  // Releasing: the page is being released (its last guest page unmapped): applied once
+  // more, as no access, although HostProtection says -1.
+  int Apply(uint64_t HostPageAddress, bool BlockSignals = true, bool Releasing = false);
+  // Whether the host page is released (see Unmapped). Async-signal-safe.
+  bool Released(uint64_t HostPageAddress) const;
+  // Whether a guest page of the host page is mapped now. Async-signal-safe.
+  bool AnyMapped(uint64_t HostPageAddress) const;
   // The same for [Start, End) (host pages), one mprotect per run of equal protection; the
   // caller has blocked the asynchronous signals.
   int ApplyRange(uint64_t Start, uint64_t End);
-  void BeginChange() {
+  // A state change and its Apply: BeginChange before the bits change, EndChange with its
+  // result after the Apply. Async-signal-safe. Each change in progress holds a slot with
+  // its ticket, so that a fault handler can wait for exactly the changes that began before
+  // it looked (WaitForChangesBefore), not for changes that begin later (round 5, second
+  // review, E2: unrelated changes kept it waiting).
+  uint32_t BeginChange() {
     Appliers.fetch_add(1, std::memory_order_seq_cst);
+    const uint64_t Ticket = StartedChanges.fetch_add(1, std::memory_order_seq_cst) + 1;
+    for (;;) {
+      for (uint32_t Slot = 0; Slot < ChangeSlotCount; ++Slot) {
+        uint64_t Free = 0;
+        if (ActiveChanges[Slot].compare_exchange_strong(Free, Ticket, std::memory_order_seq_cst)) {
+          return Slot;
+        }
+      }
+      sched_yield();
+    }
   }
-  void EndChange() {
+  void EndChange(uint32_t Slot) {
     ChangeGeneration.fetch_add(1, std::memory_order_seq_cst);
+    ActiveChanges[Slot].store(0, std::memory_order_seq_cst);
     Appliers.fetch_sub(1, std::memory_order_seq_cst);
   }
-  // Raised by every state change once applied (EndChange) and every announced change
-  // (PostChange): a guest fault taken before it may be stale, one taken after it at the
-  // same value is not (HandleGuestMemoryFault). Sequentially consistent.
+  // Until every change that began before now has ended. Async-signal-safe (spins).
+  void WaitForChangesBefore() const {
+    const uint64_t Now = StartedChanges.load(std::memory_order_seq_cst);
+    for (uint32_t Slot = 0; Slot < ChangeSlotCount; ++Slot) {
+      for (uint64_t Ticket = ActiveChanges[Slot].load(std::memory_order_seq_cst); Ticket != 0 && Ticket <= Now;
+           Ticket = ActiveChanges[Slot].load(std::memory_order_seq_cst)) {
+        sched_yield();
+      }
+    }
+  }
+  // The host page's protection generation: raised by every Apply of it once its mprotect
+  // is done (the page lock word's upper bits; bit 0 is the lock). 0 without a table.
+  // Async-signal-safe.
+  uint32_t PageGeneration(uint64_t Address) const;
+  static constexpr uint32_t ChangeSlotCount = 256;
+  std::atomic<uint64_t> StartedChanges {};
+  std::atomic<uint64_t> ActiveChanges[ChangeSlotCount] {};
+  // Raised by every announced change (PostChange), which may stand for a remap anywhere.
+  std::atomic<uint64_t> AnnounceGeneration {};
   std::atomic<uint64_t> ChangeGeneration {};
   // State changes in progress (between BeginChange and EndChange). A guest fault taken
   // meanwhile may come from a protection that is about to change: the fault handler runs
@@ -208,7 +253,8 @@ public:
   // The protection the host page should have, from its state alone (see above): the
   // union of its guest pages' needs (or read and write for a host page never registered,
   // or for an open forced window), without write access while the library write-protects
-  // it for code, within the embedder's limit. Async-signal-safe.
+  // it for code, within the embedder's limit; -1 for a released page (not the library's:
+  // no mprotect). Async-signal-safe.
   int HostProtection(uint64_t HostPageAddress) const;
   // Host pages that the embedder is writing between fexmac_memory_write_begin and _end;
   // they are not write-protected meanwhile. Count per host page.
@@ -576,7 +622,10 @@ struct fexmac_thread {
   // stale fault runs again as often as changes complete. Only this thread's handler.
   uint64_t StalePC {};
   uint64_t StaleAddress {};
-  uint64_t StaleGeneration {};
+  uint32_t StalePageGeneration {};
+  uint64_t StaleAnnounceGeneration {};
+  // Runs again of that fault that only announcements (not a change of its page) allowed.
+  uint32_t StaleAnnounceRuns {};
 };
 
 namespace fexmac {
