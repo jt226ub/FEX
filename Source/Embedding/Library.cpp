@@ -217,6 +217,12 @@ namespace {
   static_assert(sizeof(fexmac_config) == 104);
   static_assert(ConfigSize21 == 72);
   static_assert(ConfigSize22 == 96);
+  // fexmac_translation_counters: before 2.4 without blocks_byte_checked.
+  constexpr uint32_t CountersSize23 = offsetof(fexmac_translation_counters, blocks_byte_checked);
+  template<>
+  bool KnownSize(const fexmac_translation_counters* Value) {
+    return Value->struct_size == CountersSize23 || Value->struct_size == sizeof(fexmac_translation_counters);
+  }
   template<>
   bool KnownSize(const fexmac_config* Value) {
     return Value->struct_size == ConfigSize21 || Value->struct_size == ConfigSize22 || Value->struct_size == sizeof(fexmac_config);
@@ -1137,6 +1143,9 @@ fexmac_result fexmac_context_get_counters(fexmac_context* context, fexmac_transl
   counters->cache_entries_dropped = Counters.CacheEntriesDropped;
   counters->untrusted_files_replaced = Counters.UntrustedFilesReplaced;
   counters->damaged_databases_reset = Counters.DamagedDatabasesReset;
+  if (counters->struct_size == sizeof(fexmac_translation_counters)) {
+    counters->blocks_byte_checked = Counters.BlocksByteChecked;
+  }
   // The core's states, in fexmac_cache_state's order.
   counters->cache_state = context->CacheRequested ? static_cast<fexmac_cache_state>(Counters.CacheState) : FEXMAC_CACHE_OFF;
   if (counters->cache_state > FEXMAC_CACHE_UNAVAILABLE) {

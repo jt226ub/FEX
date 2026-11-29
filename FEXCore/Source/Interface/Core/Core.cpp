@@ -510,6 +510,9 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
 TranslationCounters ContextImpl::GetTranslationCounters() const {
   return {
     .BlocksCompiled = BlocksCompiledCount.load(std::memory_order_relaxed),
+#ifdef __APPLE__
+    .BlocksByteChecked = BlocksByteCheckedCount.load(std::memory_order_relaxed),
+#endif
     .BlocksLoadedFromCache = BlocksLoadedFromCacheCount.load(std::memory_order_relaxed),
     .CacheEntriesRejected = DiskCache.GetRejectedCount(),
     .CacheEntriesQueued = DiskCache.GetQueuedCount(),
@@ -631,6 +634,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 #ifdef __APPLE__
     // Whether an x87 instruction was translated earlier in this unit (see below).
     bool SawX87 = false;
+#endif
+#ifdef __APPLE__
+    // Counted once per translation that checks its guest bytes anywhere (statistics for the
+    // embedding library: fexmac_translation_counters.blocks_byte_checked).
+    for (const auto& Block : CodeBlocks) {
+      if (Block.ForceFullSMCDetection || Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) {
+        BlocksByteCheckedCount.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+    }
 #endif
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
       const auto& Block = CodeBlocks[j];

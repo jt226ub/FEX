@@ -352,6 +352,12 @@ typedef struct fexmac_translation_counters {
   uint64_t cache_entries_dropped;  /* queued entries that were not saved */
   uint32_t untrusted_files_replaced; /* untrusted cache files removed and started again */
   uint32_t damaged_databases_reset;  /* damaged databases emptied and started again */
+  /* 2.4: compiled translations that check their guest bytes before instructions (self-
+   * modifying-code detection by bytes: SMCCHECKS full, code on a 16K host page it shares
+   * with guest-writable memory, or a page written as code while the context had several
+   * guest threads). Each costs 1.7 to 4 times as much to run. A caller built against an
+   * older fexmac.h passes the older size and does not get it. */
+  uint64_t blocks_byte_checked;
 } fexmac_translation_counters;
 
 /* Sets struct_size and zeroes the rest. */

@@ -210,6 +210,9 @@ public:
   TranslationCounters GetTranslationCounters() const override;
   bool FlushDiskCache() override;
   std::atomic<uint64_t> BlocksCompiledCount {};
+#ifdef __APPLE__
+  std::atomic<uint64_t> BlocksByteCheckedCount {};
+#endif
   std::atomic<uint64_t> BlocksLoadedFromCacheCount {};
 
   CodeCache& GetCodeCache() override {
