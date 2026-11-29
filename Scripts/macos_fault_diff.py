@@ -376,6 +376,7 @@ def _final_review_cases():
     C.append(("x2-retfq-pop1-none", "lea rsp, [r15]\nFAULT: .byte 0x48, 0xcb\nhlt", 0, False))
 
 
+    C.append(("x1-8b-cross4-ok-ro", "mov eax, [r15-4]\nmov edx, [r15]\nmov ebx, 5\nmov ecx, 6\nFAULT: lock cmpxchg8b [r15-4]\nhlt", 1))
     C.append(("x1-16b-mis-gp", "mov rax, 1\nFAULT: lock cmpxchg16b [rdi+8]\nhlt", 1, False))
     C.append(("x1-16b-mis-gp-fail", "mov rax, 1\nmov rdx, 2\nFAULT: lock cmpxchg16b [rdi+4]\nhlt", 1, False))
     return C

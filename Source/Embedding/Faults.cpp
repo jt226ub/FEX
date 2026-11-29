@@ -472,11 +472,21 @@ namespace {
         }
       }
     }
-    // The bytes the access touches: the size is in bits 31:30 of every load/store
-    // encoding; a pair (CASP, LDXP/STXP, LDP/STP) touches two.
+    // The bytes the access touches. A single access: the size is in bits 31:30. CASP and
+    // LDXP/STXP: two registers of 4 << bit 30 bytes each (CASP has bit 31 clear: the final
+    // review of round 4 found cmpxchg8b checked as 2 bytes and cmpxchg16b as 4, so a
+    // failing one across into a read-only page did not fault and a succeeding one ended
+    // the process). LDP/STP: opc in bits 31:30, general registers 4 or 8 bytes each (opc
+    // 0 or 1, 2), SIMD registers 4 << opc.
     const uint32_t Instruction = *reinterpret_cast<const uint32_t*>(PC);
-    const bool Pair = (Instruction & 0x3F200000) == 0x08200000 || (Instruction & 0x3A000000) == 0x28000000;
-    const uint64_t Size = (1ULL << (Instruction >> 30)) * (Pair ? 2 : 1);
+    uint64_t Size = 1ULL << (Instruction >> 30);
+    if ((Instruction & 0x3F200000) == 0x08200000) {
+      Size = 2 * (4ULL << ((Instruction >> 30) & 1));
+    } else if ((Instruction & 0x3A000000) == 0x28000000) {
+      const uint32_t Opc = Instruction >> 30;
+      const bool SIMD = (Instruction >> 26) & 1;
+      Size = 2 * (SIMD ? (4ULL << Opc) : (Opc == 2 ? 8 : 4));
+    }
     if (!HostAllows(Address, Size, Write)) {
       for (uint64_t Byte : {Address, (Address + Size - 1) & ~(GuestMemory::GuestPage - 1)}) {
         if (Byte < Address) {
