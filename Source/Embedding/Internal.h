@@ -246,7 +246,19 @@ struct GuestCallLevel {
   bool Nested;
   // Its dispatcher is on the host stack (not pending), from this host stack position.
   bool Active;
+  // Nested only, and not disarmed: guest code that moves rsp into the window above the
+  // call's frame (OuterRSP and up) is taken for unwinding across the host function
+  // (GuestLeftFrame). FEXMAC_CALL_NO_UNWIND_CHECK clears it, and so does continuing the
+  // call after an unwinding stop.
   bool UnwindCheck;
+  // Returning to the library's address with rsp not right above the pushed slot is the
+  // wrong frame returning; disarmed with UnwindCheck when the call is continued.
+  bool ReturnCheck;
+  // The last stop of this call was FEXMAC_STOP_GUEST_UNWOUND: continuing disarms both.
+  bool StoppedUnwound;
+  // The guest's rsp at the host-call point (nested calls only): the outer level's frames
+  // are at and above it.
+  uint64_t OuterRSP;
   uintptr_t HostSP;
 };
 // One host function in progress.
@@ -327,6 +339,11 @@ struct fexmac_context {
   fexmac::HostCallRegistry HostCalls;
   fextl::unique_ptr<fexmac::HostCallThunks> Thunks;
   void* ReturnPage {};
+  // Whether translated code orders memory between guest threads now (TSOENABLED in
+  // effect, also after a TSODEFERRED switch): the host-call boundary then has barriers.
+  bool OrderedNow() const {
+    return (CTX->GetEffectiveTSOEmulation() & 1) != 0;
+  }
 };
 
 struct fexmac_thread {
@@ -396,7 +413,9 @@ struct fexmac_thread {
   bool InHostLocked {};
   fextl::vector<fexmac::GuestCallLevel> Levels;
   uint32_t HostFrameCount {};
-  fexmac::HostCallFrame HostFrames[FEXMAC_CALL_DEPTH_LIMIT + 1] {};
+  // FEXMAC_CALL_DEPTH_LIMIT + 1 entries, allocated with the thread and freed when it is
+  // destroyed (the handle itself is kept until the context goes).
+  fexmac::HostCallFrame* HostFrames {};
   // The host thread inside fexmac_thread_run or a top-level fexmac_thread_call for it, and
   // its stack position there (for noticing a jump out of a host function).
   pthread_t RunHost {};

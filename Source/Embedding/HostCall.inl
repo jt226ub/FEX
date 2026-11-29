@@ -88,6 +88,38 @@ namespace {
     return SP;
   }
 
+  // How far above the host-call point's rsp a nested call's guest code may move rsp before
+  // it is taken for unwinding into the outer level's frames (which are at and above that
+  // rsp). The guest stack of a thread is rarely larger; a stack switch to memory beyond it
+  // (a fiber or coroutine stack elsewhere) is not taken for unwinding.
+  constexpr uint64_t UnwindWindow = 8ull << 20;
+
+  // Guest code of the innermost (running) call has left its frame for the outer level's.
+  bool InOuterFrames(const GuestCallLevel& Level, uint64_t RSP) {
+    return Level.Nested && Level.UnwindCheck && RSP >= Level.OuterRSP && RSP - Level.OuterRSP < UnwindWindow;
+  }
+  bool GuestLeftFrame(const GuestCallLevel& Level, uint64_t RSP) {
+    return Level.Active && InOuterFrames(Level, RSP);
+  }
+
+  // The barriers at the boundary between guest code and host code while memory ordering
+  // is emulated (fexmac.h, "Order of effects"). Translated code makes guest loads
+  // acquire and guest stores release; host code's accesses are plain. Into host code:
+  // the guest's earlier stores before the host's stores (dmb ishst; the guest's earlier
+  // loads are acquire already). Back into guest code: the host's earlier loads before the
+  // guest's loads (dmb ishld; the guest's stores are release already). x86 lets a store
+  // pass a later load, so nothing more is needed.
+  inline void BarrierIntoHost(fexmac_context* Context) {
+    if (Context->OrderedNow()) {
+      asm volatile("dmb ishst" ::: "memory");
+    }
+  }
+  inline void BarrierIntoGuest(fexmac_context* Context) {
+    if (Context->OrderedNow()) {
+      asm volatile("dmb ishld" ::: "memory");
+    }
+  }
+
   // ---- In and out of host code ----
 
   // InHost is what state access and the ordering switch see. While ordering is deferred
@@ -207,7 +239,8 @@ namespace {
     }
     auto& Level = Thread->Levels.back();
     // The `ret` popped the return address the call pushed: rsp is one above it.
-    if (Level.UnwindCheck && State.gregs[FEXCore::X86State::REG_RSP] != Level.EntryRSP + 8) {
+    if (Level.ReturnCheck && State.gregs[FEXCore::X86State::REG_RSP] != Level.EntryRSP + 8) {
+      Level.StoppedUnwound = true;
       Thread->PendingStop = MakeStop(FEXMAC_STOP_GUEST_UNWOUND, Address);
       LeaveDispatcher(Thread, Frame);
     }
@@ -229,6 +262,10 @@ namespace {
       return MakeStop(FEXMAC_STOP_REQUESTED, Frame->State.rip);
     }
     const uint64_t HostMode = ReadFPCR();
+    if (Level.StoppedUnwound) {
+      // Continued after an unwinding stop: the embedder has seen it.
+      Level.UnwindCheck = Level.ReturnCheck = Level.StoppedUnwound = false;
+    }
     Level.SavedReturningStackLocation = Frame->ReturningStackLocation;
     Level.HostSP = HostStackPosition();
     Level.Active = true;
@@ -237,7 +274,9 @@ namespace {
     Thread->PendingStop = {};
 
     ResumeGuestFPMode(Thread);
+    BarrierIntoGuest(Thread->Context);
     Thread->Context->CTX->ExecuteThread(Thread->Thread);
+    BarrierIntoHost(Thread->Context);
     LeaveGuestFPMode(Thread);
     if (ReadFPCR() != HostMode) {
       WriteFPCR(HostMode);
@@ -251,9 +290,19 @@ namespace {
     --Frame->SignalHandlerRefCounter;
     Frame->ReturningStackLocation = Done.SavedReturningStackLocation;
     Done.Active = false;
-    const fexmac_stop Stop = Thread->PendingStop;
+    fexmac_stop Stop = Thread->PendingStop;
     if (Stop.reason == FEXMAC_STOP_RETURNED) {
       PopLevel(Thread);
+    } else if (Stop.reason != FEXMAC_STOP_GUEST_UNWOUND && Stop.reason != FEXMAC_STOP_NONE &&
+               InOuterFrames(Done, Frame->State.gregs[FEXCore::X86State::REG_RSP])) {
+      // Any other stop with the guest already in the outer level's frames (a fault, hlt,
+      // a stop request after a longjmp out of the call) is reported as the unwinding,
+      // with the stop that revealed it in `reserved` (fexmac.h).
+      Stop.reserved = Stop.reason;
+      Stop.reason = FEXMAC_STOP_GUEST_UNWOUND;
+    }
+    if (Stop.reason == FEXMAC_STOP_GUEST_UNWOUND) {
+      Done.StoppedUnwound = true;
     }
     return Stop.reason == FEXMAC_STOP_NONE ? MakeStop(FEXMAC_STOP_NONE, 0) : Stop;
   }
@@ -288,6 +337,9 @@ namespace {
   // Pushes a level for `Call` and sets the guest up to start it. Nested: the stack below
   // the host-call point's. Returns FEXMAC_OK or the refusal.
   fexmac_result SetUpCall(fexmac_thread* Thread, fexmac_guest_call* Call, bool Nested) {
+    if (Call->flags & ~uint32_t {FEXMAC_CALL_NO_UNWIND_CHECK}) {
+      return FEXMAC_ERROR_INVALID_ARGUMENT;
+    }
     if (Thread->Levels.size() >= FEXMAC_CALL_DEPTH_LIMIT) {
       return FEXMAC_ERROR_TOO_DEEP;
     }
@@ -324,7 +376,12 @@ namespace {
     Level.Call = Call;
     Level.Nested = Nested;
     Level.Active = false;
-    Level.UnwindCheck = true;
+    // At the top level no host frame can be crossed: only the wrong-frame return is
+    // checked there.
+    Level.UnwindCheck = Nested && !(Call->flags & FEXMAC_CALL_NO_UNWIND_CHECK);
+    Level.ReturnCheck = !(Call->flags & FEXMAC_CALL_NO_UNWIND_CHECK);
+    Level.StoppedUnwound = false;
+    Level.OuterRSP = State.gregs[REG_RSP];
 
     static constexpr unsigned ArgRegisters[6] = {REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9};
     for (unsigned i = 0; i < 6; ++i) {
@@ -382,11 +439,13 @@ void HostCallEntry(void* Argument) {
   }
   using namespace FEXCore::X86State;
   if (!Thread->Levels.empty()) {
-    const auto& Level = Thread->Levels.back();
-    if (Level.Active && Level.UnwindCheck && State.gregs[REG_RSP] > Level.EntryRSP) {
+    auto& Level = Thread->Levels.back();
+    if (GuestLeftFrame(Level, State.gregs[REG_RSP])) {
+      Level.StoppedUnwound = true;
       StopAtPoint(Thread, Frame, FEXMAC_STOP_GUEST_UNWOUND, Site->Address);
     }
   }
+  BarrierIntoHost(Thread->Context);
 
   const uint32_t FrameIndex = Thread->HostFrameCount;
   Thread->HostFrames[FrameIndex] = {HostStackPosition(), static_cast<uint32_t>(Thread->Levels.size())};
@@ -433,6 +492,7 @@ void HostCallEntry(void* Argument) {
   switch (Action) {
   case FEXMAC_HOST_CALL_JUMP:
     ResumeGuestFPMode(Thread);
+    BarrierIntoGuest(Thread->Context);
     ReenterDispatcher(Thread, Frame);
   case FEXMAC_HOST_CALL_STOP: {
     State.gregs[REG_RAX] = Call.rax;
@@ -463,6 +523,7 @@ void HostCallEntry(void* Argument) {
     State.gregs[REG_RDX] = Call.rdx;
     SetXMM(State, Call.xmm, 2);
     ResumeGuestFPMode(Thread);
+    BarrierIntoGuest(Thread->Context);
     return;
   }
 }
@@ -648,16 +709,35 @@ bool SyscallHandler::HostCallInRange(uint64_t Begin, uint64_t End) {
 }
 
 // Context creation and destruction (Library.cpp).
-bool SetUpHostCalls(fexmac_context* Context) {
-  void* Page = ::mmap(nullptr, GuestMemory::HostPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+// The default place of the reserved return page: near the top of the 47-bit guest address
+// range, far from where guest images and the embedder's own mappings go.
+constexpr uint64_t DefaultReturnPage = 0x7FF000000000ull;
+
+fexmac_result SetUpHostCalls(fexmac_context* Context, uint64_t Wanted) {
+  // Never MAP_FIXED: whatever is mapped at the wanted address stays. Given by the embedder:
+  // that address or nothing; by default: the hint, else wherever the kernel puts it.
+  const uint64_t Hint = Wanted ? Wanted : DefaultReturnPage;
+  void* Page = ::mmap(reinterpret_cast<void*>(Hint), GuestMemory::HostPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (Page == MAP_FAILED) {
-    return false;
+    return FEXMAC_ERROR_OUT_OF_MEMORY;
+  }
+  if (Wanted && reinterpret_cast<uint64_t>(Page) != Wanted) {
+    ::munmap(Page, GuestMemory::HostPage);
+    return FEXMAC_ERROR_BUSY;
+  }
+  if (!Wanted && reinterpret_cast<uint64_t>(Page) != Hint) {
+    // The hint is taken: anywhere else above 4GB (the kernel's choice).
+    ::munmap(Page, GuestMemory::HostPage);
+    Page = ::mmap(nullptr, GuestMemory::HostPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (Page == MAP_FAILED) {
+      return FEXMAC_ERROR_OUT_OF_MEMORY;
+    }
   }
   Context->ReturnPage = Page;
   Context->HostCalls.SetReturnPoint(reinterpret_cast<uint64_t>(Page));
   Context->Thunks = fextl::make_unique<HostCallThunks>();
   Context->CTX->SetThunkHandler(Context->Thunks.get());
-  return true;
+  return FEXMAC_OK;
 }
 
 void TearDownHostCalls(fexmac_context* Context) {
@@ -672,8 +752,19 @@ bool GuestLeftCall(fexmac_thread* Thread, uint64_t RSP) {
   if (Thread->Levels.empty()) {
     return false;
   }
-  const auto& Level = Thread->Levels.back();
-  return Level.Active && Level.UnwindCheck && RSP > Level.EntryRSP;
+  auto& Level = Thread->Levels.back();
+  if (!GuestLeftFrame(Level, RSP)) {
+    return false;
+  }
+  Level.StoppedUnwound = true;
+  return true;
+}
+
+void BarrierIntoHostCode(fexmac_context* Context) {
+  BarrierIntoHost(Context);
+}
+void BarrierIntoGuestCode(fexmac_context* Context) {
+  BarrierIntoGuest(Context);
 }
 } // namespace fexmac
 
@@ -692,6 +783,14 @@ fexmac_result fexmac_host_call_add_range(fexmac_context* context, uint64_t first
     *Start = first;
     return context->HostCalls.Add(first, stride, count, fn, user_data, End);
   });
+}
+
+uint64_t fexmac_context_return_address(fexmac_context* context) {
+  if (InLogCallback) {
+    return 0;
+  }
+  ContextUse Use {context};
+  return Use ? reinterpret_cast<uint64_t>(context->ReturnPage) : 0;
 }
 
 fexmac_result fexmac_host_call_add(fexmac_context* context, uint64_t address, fexmac_host_fn fn, void* user_data) {

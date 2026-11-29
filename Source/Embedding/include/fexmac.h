@@ -48,8 +48,10 @@
  * cache_build_identity) and adds fexmac_context_cache_identity; a 2.1 fexmac_config (72
  * bytes) is still accepted and means the defaults for the new fields. 2.3 adds host-call
  * points, guest calls and nesting ("Host calls and guest calls"): new functions and
- * structures, the result FEXMAC_ERROR_TOO_DEEP and stop reasons 6 to 9, which only these
- * new functions produce.
+ * structures, a field of fexmac_config (return_page_address; a 2.2 config is still
+ * accepted), the result FEXMAC_ERROR_TOO_DEEP and stop reasons 6 to 9, which can only
+ * happen once the embedder registers host-call points or makes guest calls (then also
+ * from fexmac_thread_run).
  */
 #ifndef FEXMAC_H
 #define FEXMAC_H
@@ -247,6 +249,19 @@ typedef struct fexmac_config {
    * trusted. fexmac_context_cache_identity reports the bucket a context uses. */
   const void* cache_build_identity;
   size_t cache_build_identity_size;
+
+  /* 2.3. Where the library reserves the 16K page whose first address is the return
+   * address of guest calls (fexmac_thread_call): an address the guest never uses as
+   * memory. It is mapped inaccessible and is not guest memory: fexmac_memory_map, _protect
+   * and _unmap over it are refused (FEXMAC_ERROR_BUSY), and so is a host-call point in it.
+   * 0: the library chooses, near the top of the 47-bit range (0x7ff000000000 if free,
+   * else wherever the kernel puts it). Otherwise a 16K-aligned address from 4GB to
+   * 2^47 - 16K (FEXMAC_ERROR_BAD_CONFIG outside that) where nothing is mapped
+   * (FEXMAC_ERROR_BUSY if something is: it is never mapped over). The embedder must not
+   * map anything there itself while the context exists (the library cannot stop a
+   * MAP_FIXED). fexmac_context_return_address reports it. A 2.2 config (96 bytes) or 2.1
+   * (72) is accepted and means 0. */
+  uint64_t return_page_address;
 } fexmac_config;
 
 /* Fills a config with defaults: no options, no callbacks. */
@@ -553,6 +568,8 @@ typedef struct fexmac_stop {
   /* For a page fault (trap_number 14): FEXMAC_ACCESS_READ, _WRITE or _EXECUTE. 0 for
    * other stops. */
   uint32_t access;
+  /* 0, except for FEXMAC_STOP_GUEST_UNWOUND (2.3): the reason of the stop that revealed
+   * the unwinding (0 when it was found at a host call, system call or return). */
   uint32_t reserved;
 } fexmac_stop;
 
@@ -627,15 +644,35 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_request_stop(fexmac_thread* thread);
  * with set_state; nested guest calls restore them). rcx, rsi, rdi, r8 to r11, xmm2 to
  * xmm15, the upper halves of the ymm registers and the arithmetic flags are unspecified
  * (this implementation leaves them unchanged unless the host function made guest calls).
- * Values that do not fit these registers (long double, __m256, structures returned in
- * memory through rdi) are the host function's to handle: memory results it writes
- * itself, x87 and ymm results through fexmac_thread_set_state with FEXMAC_HOST_CALL_JUMP.
+ * Values that do not fit these registers are the host function's to handle. A structure
+ * returned in memory: the caller passed its address in rdi; the host function writes the
+ * structure there and, as the ABI requires, returns that address in rax (call->rax =
+ * call->args[0]). x87 (long double) and ymm results: through fexmac_thread_set_state
+ * with FEXMAC_HOST_CALL_JUMP. The x87 register stack is left as it was at the point,
+ * which the ABI requires to be empty; a host function that set a state with values on it
+ * (other than a long double result in st0) leaves the guest whatever it set.
+ *
+ * fexmac_thread_set_state inside the host function, then RETURN: the state set is kept
+ * (rsp included: the return pops from the rsp set) except rip, which the return replaces,
+ * and except rax, rdx, xmm0 and xmm1, which come from the record. To continue anywhere
+ * else use JUMP. Single-stepping (TF set by the guest): the call that reaches the point
+ * traps with rip at the point; the next step makes the whole host call and traps after
+ * the return.
  *
  * Order of effects: every guest instruction before the point has completed, and its
  * memory effects are visible to the host function (it is the same thread). What the host
  * function writes to memory is visible to the guest instructions after the return.
- * Towards OTHER threads, the host function's own accesses are ordinary native accesses:
- * ordering emulation does not apply to them.
+ * Towards OTHER threads, while memory-ordering emulation is in effect for the context
+ * (TSOENABLED, also once a TSODEFERRED context has switched it on), the boundary is
+ * ordered as x86 would order it: the guest's accesses before the point are seen by other
+ * threads before the host function's, and the host function's before the guest's after
+ * the return; the same holds into and out of a nested guest call, the system call
+ * callback, and fexmac_thread_run itself (a barrier at each crossing, about 1 ns
+ * measured). What the library cannot do is order the host function's accesses AMONG
+ * THEMSELVES: that is the host code's own (ARM's ordering). A host function that shares
+ * memory with other threads and needs x86's ordering between two of its own accesses
+ * (a seqlock read, a flag then data) must use acquire loads and release stores (C11
+ * atomics) itself. Without ordering emulation nothing is added.
  *
  * The host function runs with the host thread's floating-point mode (FPCR as it was when
  * fexmac_thread_run or the outermost fexmac_thread_call started), never the guest's
@@ -699,11 +736,22 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_request_stop(fexmac_thread* thread);
  * fexmac_thread_create, sets rsp (and anything else) with set_state, and calls.
  *
  * UNWINDING across the boundary is not supported. Two cases are detected:
- *  - Guest code in a guest call that moves rsp above the call's frame (a longjmp, or a
- *    switch to another stack, to an address higher than the one the call pushed its
- *    return address at) is stopped at its next host call or system call, before it is
- *    made, with FEXMAC_STOP_GUEST_UNWOUND (also if it returns to the library's return
- *    address from the wrong frame). Continuing the call disarms the check for it.
+ *  - Guest code in a NESTED guest call that moves rsp into the outer level's frames (a
+ *    longjmp to a frame of the code that made the host call): taken to be the case when
+ *    rsp is at or above the host-call point's rsp and less than 8M above it. Reported as
+ *    FEXMAC_STOP_GUEST_UNWOUND by that nested call at the next host call or system call
+ *    (before it is made) or at any other stop it reaches (a fault, hlt, a stop request,
+ *    an untranslatable instruction; the stop record keeps that stop's details, and its
+ *    reason is in `reserved`). Also, at any level, a return to the library's return
+ *    address with rsp not right above the slot it pushed. Not detected: a longjmp further
+ *    than 8M above the point, or one that returns, ends the thread or runs for ever
+ *    without a host call, system call or stop. A stack switch into that window that is
+ *    not unwinding (a fiber stack allocated just above the thread's stack) is reported
+ *    too: continuing the call (fexmac_thread_run, after which a fault or hlt that
+ *    revealed it happens again, a stop request does not) disarms both checks for that
+ *    call, and FEXMAC_CALL_NO_UNWIND_CHECK in call->flags switches them off from the
+ *    start. A top-level call has no host frame to unwind across: only the wrong-frame
+ *    return is checked there.
  *  - Host code that leaves a host function without returning: a C++ exception out of it
  *    is caught by the library; a longjmp (or a signal handler's siglongjmp) out of it is
  *    noticed at the next return of an outer host function, or at the next
@@ -744,11 +792,19 @@ typedef enum fexmac_host_call_action {
 typedef fexmac_host_call_action (*fexmac_host_fn)(fexmac_thread* thread, fexmac_host_call* call, void* user_data);
 
 /* Registers `address` (below 2^47, not 0) as a host-call point. FEXMAC_ERROR_BUSY if it
- * is already a point or in the span of a range. */
+ * is already a point, in the span of a range, or in the library's reserved return page.
+ * Register tables of imports as ONE range where they are evenly spaced: a range costs
+ * nothing per point until a point is first reached, a single point about 120 bytes and
+ * 0.4 µs each (measured: 40,000 single points 16-18 ms and 4.85 MB). Memory: the record
+ * of a point reached at least once, and the binding of each registration, are kept until
+ * the context is destroyed (a thread may still be using them): about 92 bytes per add
+ * and remove cycle of a point that was reached. Each point's own translation is made
+ * once per process (it is never cached). */
 FEXMAC_EXPORT fexmac_result fexmac_host_call_add(fexmac_context* context, uint64_t address, fexmac_host_fn fn, void* user_data);
-/* Registers count points first, first + stride, ... (stride >= 1), all with the same
- * function, which tells them apart by call->index. Refused (FEXMAC_ERROR_BUSY) if any
- * registered point or range lies within [first, last point]. */
+/* Registers count points first, first + stride, ... (stride >= 1, 1 <= count < 2^32), all
+ * with the same function, which tells them apart by call->index. Refused
+ * (FEXMAC_ERROR_BUSY) if any registered point or range, or the reserved return page, lies
+ * within [first, last point]. */
 FEXMAC_EXPORT fexmac_result fexmac_host_call_add_range(fexmac_context* context, uint64_t first, uint64_t stride, uint64_t count,
                                                        fexmac_host_fn fn, void* user_data);
 /* Removes a point, or a whole range given its first address. A thread that is inside the
@@ -756,14 +812,19 @@ FEXMAC_EXPORT fexmac_result fexmac_host_call_add_range(fexmac_context* context, 
  * registered at `address` (as a point or as the first of a range). */
 FEXMAC_EXPORT fexmac_result fexmac_host_call_remove(fexmac_context* context, uint64_t address);
 
+/* fexmac_guest_call.flags: no unwinding checks for this call (see "UNWINDING"). */
+#define FEXMAC_CALL_NO_UNWIND_CHECK 1u
+
 typedef struct fexmac_guest_call {
   uint32_t struct_size; /* sizeof(fexmac_guest_call): set by fexmac_guest_call_init */
   uint32_t vector_count;    /* al at entry (variadic functions) */
+  uint32_t flags;           /* 0 or FEXMAC_CALL_NO_UNWIND_CHECK; other bits refused */
+  uint32_t reserved;
   uint64_t function;        /* guest address called */
   uint64_t args[6];         /* rdi, rsi, rdx, rcx, r8, r9 */
   uint64_t xmm[8][2];       /* xmm0..xmm7 (low 128 bits) */
   const uint64_t* stack_args; /* copied to the guest stack; may be NULL when the count is 0 */
-  uint64_t stack_arg_count;
+  uint64_t stack_arg_count;   /* at most 2^20 (FEXMAC_ERROR_INVALID_ARGUMENT) */
   /* Top level only: the guest stack pointer to call on (0: the thread's rsp). */
   uint64_t stack;
   /* Results, written when the function returns: */
@@ -786,6 +847,9 @@ FEXMAC_EXPORT fexmac_result fexmac_thread_call(fexmac_thread* thread, fexmac_gue
  * was before that call. FEXMAC_ERROR_INVALID_ARGUMENT if there is none. From the host
  * function that made it, or (for a top-level call) while the thread is not running. */
 FEXMAC_EXPORT fexmac_result fexmac_thread_call_abandon(fexmac_thread* thread);
+
+/* The library's return address for guest calls (fexmac_config.return_page_address). */
+FEXMAC_EXPORT uint64_t fexmac_context_return_address(fexmac_context* context);
 
 /* Guest calls in progress or pending on the thread (0 when none). */
 FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);

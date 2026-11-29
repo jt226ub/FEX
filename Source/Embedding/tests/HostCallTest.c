@@ -1450,6 +1450,147 @@ static void TestUnwindGuest(void) {
   fexmac_context_destroy(N.Context);
 }
 
+/* The supported way out of FEXMAC_STOP_GUEST_UNWOUND when the guest really meant to
+ * leave: take the unwound state, abandon the call, set that state and return JUMP. The
+ * longjmp then completes at the outer level, and the outer code after the call runs once. */
+struct Adopt {
+  uint64_t Jumper, AfterCall, Counter;
+  fexmac_stop NestedStop;
+  int Calls;
+};
+static fexmac_host_call_action AdoptingHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  struct Adopt* U = UserData;
+  if (++U->Calls > 1) {
+    Call->rax = 7;
+    return FEXMAC_HOST_CALL_RETURN;
+  }
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = U->Jumper;
+  C.args[0] = Call->rsp + 8; /* the outer frame's rsp after the call */
+  C.args[1] = U->AfterCall;
+  C.args[3] = U->Counter;
+  fexmac_stop_init(&U->NestedStop);
+  fexmac_thread_call(Thread, &C, &U->NestedStop);
+  if (U->NestedStop.reason == FEXMAC_STOP_GUEST_UNWOUND) {
+    fexmac_x86_state Unwound = GetState(Thread);
+    fexmac_thread_call_abandon(Thread);
+    SetState(Thread, &Unwound);
+    return FEXMAC_HOST_CALL_JUMP;
+  }
+  Call->rax = 9;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+static void TestUnwindGuestAdopt(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Adopt U;
+  memset(&U, 0, sizeof(U));
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x300;
+  fexmac_host_call_add(Context, P, AdoptingHost, &U);
+  volatile uint64_t* Counter = (volatile uint64_t*)(M.Data + 0x40);
+  *Counter = 0;
+  U.Counter = (uint64_t)(uintptr_t)Counter;
+  struct Asm A = {M.Code, 0x400};
+  U.Jumper = Here(&A);
+  MovReg(&A, RSP, RDI);
+  MovImm(&A, RAX, 5);
+  JmpReg(&A, RSI);
+  A.At = 0;
+  MovImm(&A, RCX, (uint64_t)(uintptr_t)Counter);
+  CallTo(&A, P);
+  U.AfterCall = Here(&A);
+  Bytes(&A, "48 ff 01"); /* inc qword [rcx] */
+  MovReg(&A, RBX, RAX);
+  MovImm(&A, RDX, (uint64_t)(uintptr_t)M.Hole);
+  const uint64_t Load = Here(&A);
+  Bytes(&A, "48 8b 12"); /* a guest fault: any stop other than a host or system call */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  Check(U.NestedStop.reason == FEXMAC_STOP_GUEST_UNWOUND && U.NestedStop.reserved == FEXMAC_STOP_GUEST_FAULT && U.NestedStop.instruction_address == Load,
+        "the nested call reports the unwinding at the fault it reached (%s, revealed by %u)", StopName(U.NestedStop.reason), U.NestedStop.reserved);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == Load && *Counter == 1 && GetState(Thread).gpr[RBX] == 5,
+        "adopted with abandon + set_state + JUMP: the outer code ran once and then faulted (%s, counter %" PRIu64 ")", StopName(Stop.reason),
+        *Counter);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* A guest that switches to a stack just above its own inside a nested call (a fiber) is
+ * reported; continuing disarms the check, and the flag switches it off from the start. */
+static int FiberMode;
+static uint64_t FiberFn;
+static int FiberResult, FiberLeafCalls;
+static fexmac_host_call_action FiberLeaf(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  ++FiberLeafCalls;
+  Call->rax = 42;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static fexmac_host_call_action FiberOuter(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)UserData;
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = FiberFn;
+  C.args[0] = Call->rsp + 0x1000; /* the fiber stack: above the point's rsp */
+  C.flags = FiberMode == 1 ? FEXMAC_CALL_NO_UNWIND_CHECK : 0;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_thread_call(Thread, &C, &Stop);
+  int Unwound = 0;
+  while (Stop.reason == FEXMAC_STOP_GUEST_UNWOUND && Unwound < 3) {
+    ++Unwound;
+    fexmac_thread_run(Thread, &Stop);
+  }
+  FiberResult = Stop.reason == FEXMAC_STOP_RETURNED && C.rax == 42 ? Unwound + 1 : -1;
+  Call->rax = 1;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+static void TestUnwindFiber(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100, Leaf = P + 0x10;
+  fexmac_host_call_add(Context, P, FiberOuter, NULL);
+  fexmac_host_call_add(Context, Leaf, FiberLeaf, NULL);
+  struct Asm A = {M.Code, 0x400};
+  FiberFn = Here(&A);
+  MovReg(&A, R12, RSP);
+  MovReg(&A, RSP, RDI);
+  CallTo(&A, Leaf);
+  MovReg(&A, RSP, R12);
+  Ret(&A);
+  A.At = 0;
+  SubRsp(&A, 0x40);
+  CallTo(&A, P);
+  AddRsp(&A, 0x40);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  for (FiberMode = 0; FiberMode < 2; ++FiberMode) {
+    FiberResult = 0;
+    FiberLeafCalls = 0;
+    const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop - 0x8000);
+    Check(Stop.reason == FEXMAC_STOP_HALT, "ran (%s)", StopName(Stop.reason));
+    if (FiberMode == 0) {
+      Check(FiberResult == 2 && FiberLeafCalls == 1, "reported once as unwinding, then continued to its return (%d)", FiberResult);
+    } else {
+      Check(FiberResult == 1 && FiberLeafCalls == 1, "with FEXMAC_CALL_NO_UNWIND_CHECK: not reported at all (%d)", FiberResult);
+    }
+  }
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 static void TestUnwindGuestSyscall(void) {
   UnwindViaSyscall = 1;
   TestUnwindGuest();
@@ -2093,6 +2234,54 @@ static void TestNestCodeBufferSwitch(void) {
   fexmac_context_destroy(N.Context);
 }
 
+
+/* STOP pops the call/return stack's entry only when it is this call's: after a `call`
+ * the entry goes; after a hand-pushed return address and a `jmp`, the caller's entry stays. */
+static uint64_t StopSp;
+static fexmac_host_call_action StopRecordHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)UserData;
+  StopSp = fexmac_testing_callret_sp(Thread);
+  Call->rax = 1;
+  return FEXMAC_HOST_CALL_STOP;
+}
+static void TestStopCallRet(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P = (uint64_t)(uintptr_t)M.Hole + 0x100;
+  fexmac_host_call_add(Context, P, StopRecordHost, NULL);
+  struct Asm A = {M.Code, 0};
+  /* outer: call f; hlt.  f: call P (popped) ; then push ret; jmp P (kept); ret */
+  CallTo(&A, (uint64_t)(uintptr_t)M.Code + 0x100);
+  Hlt(&A);
+  A.At = 0x100;
+  CallTo(&A, P);
+  const size_t LeaAt = A.At;
+  Bytes(&A, "4c 8d 15");
+  D32(&A, 0);
+  Push(&A, R10);
+  JmpTo(&A, P);
+  const uint32_t Disp = (uint32_t)(Here(&A) - ((uint64_t)(uintptr_t)M.Code + LeaAt + 7));
+  memcpy(M.Code + LeaAt + 3, &Disp, 4);
+  Ret(&A);
+  fexmac_thread* Thread = NULL;
+  fexmac_thread_create(Context, &Thread);
+  fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+  const uint64_t AfterFirst = fexmac_testing_callret_sp(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HOST_CALL && AfterFirst == StopSp + 16, "after a call: the entry is popped (%#" PRIx64 " -> %#" PRIx64 ")", StopSp,
+        AfterFirst);
+  Stop = Run(Thread);
+  const uint64_t AfterSecond = fexmac_testing_callret_sp(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HOST_CALL && AfterSecond == StopSp, "after a jmp with a hand-pushed return: the caller's entry stays (%#" PRIx64
+        " -> %#" PRIx64 ")", StopSp, AfterSecond);
+  Stop = Run(Thread);
+  Check(Stop.reason == FEXMAC_STOP_HALT, "and f's own return still works (%s)", StopName(Stop.reason));
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 static void TestCallRetAfterNesting(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -2149,10 +2338,13 @@ static const struct Subtest Subtests[] = {
   {"nest-syscall", TestNestSyscall, 0, NULL, NULL, 0},
   {"unwind-guest", TestUnwindGuest, 0, NULL, NULL, 0},
   {"unwind-guest-syscall", TestUnwindGuestSyscall, 0, NULL, NULL, 0},
+  {"unwind-guest-adopt", TestUnwindGuestAdopt, 0, NULL, NULL, 0},
+  {"unwind-fiber", TestUnwindFiber, 0, NULL, NULL, 0},
   {"unwind-host", TestUnwindHost, 0, NULL, NULL, 0},
 #ifdef HOSTCALL_HOOKS
   {"nest-callret", TestCallRetAfterNesting, 0, NULL, NULL, 0},
   {"nest-code-buffer-switch", TestNestCodeBufferSwitch, 0, NULL, NULL, 0},
+  {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
 #endif
 };
 

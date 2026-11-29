@@ -209,12 +209,15 @@ namespace {
     return Value->struct_size == sizeof(T);
   }
   // fexmac_config: 2.0/2.1 (72 bytes, up to reserved2) or this version's layout.
+  // 2.2: 96 bytes, up to cache_build_identity_size.
   constexpr uint32_t ConfigSize21 = offsetof(fexmac_config, reserved2) + sizeof(uint32_t);
-  static_assert(sizeof(fexmac_config) == 96);
+  constexpr uint32_t ConfigSize22 = offsetof(fexmac_config, cache_build_identity_size) + sizeof(size_t);
+  static_assert(sizeof(fexmac_config) == 104);
   static_assert(ConfigSize21 == 72);
+  static_assert(ConfigSize22 == 96);
   template<>
   bool KnownSize(const fexmac_config* Value) {
-    return Value->struct_size == ConfigSize21 || Value->struct_size == sizeof(fexmac_config);
+    return Value->struct_size == ConfigSize21 || Value->struct_size == ConfigSize22 || Value->struct_size == sizeof(fexmac_config);
   }
 
   // ---- Leaving the dispatcher ----
@@ -652,7 +655,9 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
 fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Size, bool Begin, uint32_t Flags = 0,
                          uint64_t* FirstUnwritable = nullptr);
 bool GuestLeftCall(fexmac_thread* Thread, uint64_t RSP);
-bool SetUpHostCalls(fexmac_context* Context);
+void BarrierIntoHostCode(fexmac_context* Context);
+void BarrierIntoGuestCode(fexmac_context* Context);
+fexmac_result SetUpHostCalls(fexmac_context* Context, uint64_t Wanted);
 void TearDownHostCalls(fexmac_context* Context);
 
 void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
@@ -696,10 +701,12 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
     // The callback runs in the host's floating-point mode; a set_state it makes applies
     // when the guest resumes.
     LeaveGuestFPMode(Thread);
+    BarrierIntoHostCode(Context);
     Action = Context->SyscallFn(Thread, Context->SyscallUserData);
     SetInCallback(Thread, false);
     if (Action != FEXMAC_SYSCALL_STOP) {
       ResumeGuestFPMode(Thread);
+      BarrierIntoGuestCode(Context);
     }
   }
   if (Action == FEXMAC_SYSCALL_RESUME) {
@@ -807,6 +814,11 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
     return FEXMAC_ERROR_UNSUPPORTED;
   }
   if (config->guest_cpu_count > 64) {
+    return FEXMAC_ERROR_BAD_CONFIG;
+  }
+  if (config->return_page_address &&
+      (config->return_page_address % GuestMemory::HostPage || config->return_page_address < (4ull << 30) ||
+       config->return_page_address > GuestMemory::AddressLimit - GuestMemory::HostPage)) {
     return FEXMAC_ERROR_BAD_CONFIG;
   }
   if ((config->cache_build_identity != nullptr) != (config->cache_build_identity_size != 0) || config->cache_build_identity_size > 256 ||
@@ -923,9 +935,9 @@ fexmac_result fexmac_context_create(const fexmac_config* config, fexmac_context*
   Context->CTX->SetSyscallHandler(Context->Syscalls.get());
   // Before InitCore: the thunk handler (host-call points) is part of what the core is
   // set up with.
-  if (!SetUpHostCalls(Context)) {
+  if (const fexmac_result Reserved = SetUpHostCalls(Context, config->return_page_address); Reserved != FEXMAC_OK) {
     delete Context;
-    return Fail(FEXMAC_ERROR_OUT_OF_MEMORY, true);
+    return Fail(Reserved, true);
   }
   if (!Context->CTX->InitCore()) {
     TearDownHostCalls(Context);
@@ -1249,7 +1261,9 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
       delete Thread;
       return FEXMAC_ERROR_OUT_OF_MEMORY;
     }
-    if (!AllocateCallRetStack(Thread)) {
+    Thread->HostFrames = new (std::nothrow) fexmac::HostCallFrame[FEXMAC_CALL_DEPTH_LIMIT + 1] {};
+    if (!Thread->HostFrames || !AllocateCallRetStack(Thread)) {
+      delete[] Thread->HostFrames;
       context->CTX->DestroyThread(Thread->Thread);
       delete Thread;
       return FEXMAC_ERROR_OUT_OF_MEMORY;
@@ -1332,6 +1346,8 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
   }
   thread->Levels.clear();
   thread->Levels.shrink_to_fit();
+  delete[] thread->HostFrames;
+  thread->HostFrames = nullptr;
   if (thread->CallRetAllocation) {
     ::munmap(thread->CallRetAllocation, thread->CallRetAllocationSize);
     thread->CallRetAllocation = nullptr;
@@ -1515,6 +1531,10 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     // A guest call (just set up, or pending and continued now) runs in this dispatcher.
     if (!thread->Levels.empty()) {
       auto& Level = thread->Levels.back();
+      if (Level.StoppedUnwound) {
+        // Continued after an unwinding stop: the embedder has seen it (fexmac.h).
+        Level.UnwindCheck = Level.ReturnCheck = Level.StoppedUnwound = false;
+      }
       Level.Active = true;
       Level.HostSP = thread->RunHostSP;
       Level.SavedReturningStackLocation = thread->Thread->CurrentFrame->ReturningStackLocation;
@@ -1523,7 +1543,9 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     // run, however it ended (EnterGuestFPMode in Internal.h).
     FEXCore::CPUID::SetHostThreadVirtualCPU(thread->VirtualCPU);
     EnterGuestFPMode(thread);
+    BarrierIntoGuestCode(thread->Context);
     thread->Context->CTX->ExecuteThread(thread->Thread);
+    BarrierIntoHostCode(thread->Context);
     LeaveGuestFPMode(thread);
     FEXCore::CPUID::SetHostThreadVirtualCPU(0);
     // The run can end (a guest fault, a stop) before a store to write-protected code
@@ -1533,6 +1555,8 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
       thread->Levels.back().Active = false;
       if (thread->PendingStop.reason == FEXMAC_STOP_RETURNED) {
         PopLevel(thread);
+      } else if (thread->PendingStop.reason == FEXMAC_STOP_GUEST_UNWOUND) {
+        thread->Levels.back().StoppedUnwound = true;
       }
     }
   }

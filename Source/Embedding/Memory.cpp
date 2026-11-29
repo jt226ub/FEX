@@ -326,6 +326,12 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
   if (!ValidRange(Address, Size) || (Value & GuestMemory::ProtMask) != (Value & ~GuestMemory::Mapped)) {
     return FEXMAC_ERROR_INVALID_ARGUMENT;
   }
+  // The library's reserved return page (fexmac_config.return_page_address) is never guest
+  // memory: guest code there would be taken for the end of a guest call.
+  const uint64_t Reserved = reinterpret_cast<uint64_t>(Context->ReturnPage);
+  if (Reserved && Address < Reserved + GuestMemory::HostPage && Reserved < Address + Size) {
+    return FEXMAC_ERROR_BUSY;
+  }
   fexmac_result Result = FEXMAC_OK;
   WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
