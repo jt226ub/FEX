@@ -1896,9 +1896,10 @@ runtime needs the embedder and the dylib signed with one real Team ID (library v
 refuses an ad hoc signature); the static library and the prelinked archive have no such
 need (`docs/macOS-embedding-interface.md`).
 
-Of the speed figures (criterion 8): they are measured on the M4 with the machine nearly
-idle, but the generated blocks label them PROVISIONAL because the script's strict load
-gate saw a short background spike ("Guest program and benchmark" states the load).
+Of the speed figures (criterion 8): the figures now in the generated blocks were measured
+on the M6 Mac mini in round 4 (29 November 2026) and are labelled FINAL by the script's
+strict load gate (other processes 0.2 cores on average). The 1.0 figures from the M4 were
+PROVISIONAL and are superseded ("Guest program and benchmark" states the load).
 
 Of the test jobs (criterion 10): the physical-Mac job runs on one machine (an M4 Mac mini,
 macOS 27.0.1); its runner runs job code as the owner's account and is started by hand for
@@ -1919,9 +1920,11 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   remedy's steady-state code costs nothing measurable) and showed the gap on the M6 in a
   native stress test with the pair across a 128-byte line; it recommends the stub remedy for
   round 5.
-- **Benchmark figures:** accept the PROVISIONAL figures or re-measure on a quieter
-  machine (`python3 Scripts/macos_bench.py --loader build/Bin/FEXCoreBench --out
-  bench-out --final --write-docs`, from a clean tree).
+- **Benchmark figures:** the default set is FINAL since round 4 (M6). Still provisional:
+  the option-set figures ("best full" and its parts), which have not been run under the
+  strict gate from a clean tree (`python3 Scripts/macos_bench.py --loader
+  build/Bin/FEXCoreBench --out bench-out --configs e2,tso_on_pfown,tso_on_r2_pfown
+  --launches 9`), and anything on a second chip generation.
 - **Physical-Mac runner:** a dedicated non-admin macOS user for the runner (the owner's
   to set up); until then no nightly schedule. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
 - **Translation does not scale with threads in one process** (found by the round 4
