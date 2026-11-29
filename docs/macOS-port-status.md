@@ -1583,7 +1583,7 @@ Of the platform (macOS on Apple silicon):
   refused unless the embedder passes `FEXMAC_PROT_ALLOW_UNENFORCED`, and are then not
   enforced ("Fault handling for an embedder", last row; `fexmac.h`). Code on such a page
   that the guest may not write is translated with a byte check before every instruction
-  (round 4), so it never runs stale, at about 1.6 to 1.7 times the cost there.
+  (round 4), so it never runs stale, at about 1.7 to 2.1 times the cost there.
 - **No hardware x86 memory ordering for ordinary processes.** The ordering is emulated in
   software, which is most of the gap to Rosetta 2 ("Guest program and benchmark").
 - **`mprotect` inside a `MAP_JIT` mapping is refused**, so self-modifying code inside
@@ -1638,8 +1638,11 @@ Of fault handling (criterion 4, met with documented limits):
   round 4, by the byte checks above.)
 - **Floating-point mode in signal handlers the library does not own.** A handler for an
   asynchronous signal (SIGALRM, SIGUSR1, a profiler's SIGPROF) that interrupts guest code
-  runs in the guest's FPCR mode, because the kernel delivers it straight to the
-  embedder's handler; it must set FPCR itself if it does floating-point work. Handlers the
+  runs in the guest's FPCR mode (AH and NEP included), because the kernel delivers it
+  straight to the embedder's handler; it must call `fexmac_host_fp_mode_enter` / `_leave`
+  (2.2) if it does floating-point work.
+- **The guest never sees exception flags:** MXCSR's status bits always read as 0 (upstream
+  FEX). The host's FPSR is kept apart from the guest's since the round 4 review. Handlers the
   library calls (chained SIGSEGV/SIGBUS handlers) run in the host's mode
   (`docs/macOS-embedding-interface.md`, "Floating-point mode at the boundary").
 - **A sent SIGSEGV or SIGBUS re-enters a chained handler** that is running, even one

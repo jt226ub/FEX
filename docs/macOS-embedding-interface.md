@@ -132,6 +132,18 @@ The header documents every function. The design decisions:
   for a guest in round-toward-zero with FTZ). Such a handler that does floating-point
   work must set FPCR itself (save it, set the host's mode, restore it before returning);
   the kernel restores the interrupted FPCR from the signal context on return either way.
+  Since the round 4 review, `fexmac_host_fp_mode_enter` / `fexmac_host_fp_mode_leave`
+  (2.2, with a `fexmac_fp_mode_save` the handler keeps on its stack;
+  async-signal-safe) do exactly that: between them FPCR and FPSR are the host's, after
+  leave the interrupted code's (`fp-signals`, with a real SIGUSR2 during guest code).
+  **Exception flags (FPSR)** are separated at the same points (review): the callbacks
+  and the code after the run see only the host's own sticky flags, not the IXC, UFC and
+  IDC the guest raised (`fp-status-flags`; before, the host saw 0x90 in the callback and
+  0x92 after). Cost: about +7 to +10 ns per system call round trip when the guest's mode
+  is the host's (40 to 47 to 50 ns), +4 ns when it differs (61 to 65 ns), Performance
+  cores, user-interactive, load about 11; Efficiency cores too noisy (minima +11 ns).
+  The guest never sees exception flags: MXCSR's status bits always read as 0 (an
+  upstream FEX limit; Rosetta 2 reports them).
   Tests: `fexmac_library_test fp-*` (each rounding mode, FTZ and DAZ separately, with a
   computation whose result differs in each; from two host modes).
 - **Logical CPU count (2.2, round 4 A2).** The guest is told the host's active logical
@@ -205,7 +217,12 @@ The header documents every function. The design decisions:
   natively or register it with a new context. Before, translated pages stayed read-only
   after destroy (round 3 `destroy_prot.log`). Tests: `fexmac_library_test
   destroy-protections` (native writes after destroy, caught by the test's own handler)
-  and `unmap-protections`.
+  and `unmap-protections`. Destroy changes a page back only if it is still the memory
+  object the library protected (`mach_vm_region_recurse`, recorded when the library
+  changed it): before the round 4 review, memory the embedder had `munmap`ed without
+  `fexmac_memory_unmap` and mapped again with something else (a private read-only file
+  mapping) was made writable by destroy (`destroy-foreign-mapping`). Report an unmap with
+  `fexmac_memory_unmap` before `munmap`.
 - **Code buffers.** Translated code goes into the context's code buffers (16MB first,
   each next one twice the last, up to 128MB, each ending in an inaccessible 16K page).
   The first is made with the context's first `fexmac_thread_create`; if it cannot be
@@ -311,7 +328,12 @@ instruction abort or alignment fault needs `pc` (or `sp`) to be at fault; a data
 needs a load or store that can address 0 (a literal load cannot; a register-offset form
 is computed; any other form needs its base register within 64K of 0). The case still
 misread: a signal sent while the thread executes a load or store whose base is within
-64K of 0. Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
+64K of 0. FEAT_MOPS copies and sets (`CPY*`/`SET*`, which the core emits for `rep movs`
+/ `rep stos` on hosts with MOPS) are decoded by their own registers (destination, source,
+size), and `DC ZVA` (clzero on hosts with CLZERO) by its address register; before the
+round 4 review the size register was read as the base. NEVER EXECUTED on hardware (the
+M6 has neither): tested by feeding the encodings to the decoder
+(`fexmac_library_hook_test sent-decode-mops-not-executed`). Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
 reach the handler; real guest accesses to 0 and 0x10 stay page faults).
 
 ### What the library claims
@@ -1371,8 +1393,11 @@ stack reached through other registers), whose accesses would then need no orderi
   old translation, compiled in the run or loaded from the code cache. Now blocks from such
   pages check their guest bytes before every instruction (the core's
   `ForceFullSMCDetection`, what `SMCCHECKS full` does everywhere), and that is part of
-  the code cache key, so the new bytes always run; code there costs about 1.6 to 1.7
-  times as much (a short ALU loop, load about 7), code on every other page nothing.
+  the code cache key, so the new bytes always run (a cache filled while the page was not
+  mixed is not used for it: `mixed-page-cache-then-mixed`); code there costs 1.7 to 2.0
+  times as much on Performance cores and 1.9 to 2.1 times on Efficiency cores (a short
+  ALU loop, `FEXMAC_QOS=user-interactive|background fexmac_library_test
+  mixed-page-cost`, load about 11), code on every other page nothing.
   Across runs the cache never stood in for other bytes (entries are matched against the
   guest bytes at lookup). With `SMCCHECKS none` nothing is detected anywhere, on these
   pages either. Tests: `fexmac_library_test mixed-page-*`.
@@ -1498,25 +1523,36 @@ The on-disk code cache (design, keys, checks and trust model:
   is keyed by the core's build, the CPU model and features, the code-affecting options
   and the program. `fexmac_context_cache_identity` gives it as text
   (`<machine bucket>-<process bucket>`, the bucket directory's and the database's
-  names): two contexts with the same identity share the files. What identifies the
-  core's build: the standalone archive carries a SHA-256 of its own first prelinked
-  object, made when it is built (`MakeBuildID.cmake`; the same for every program linked
-  with that archive, different for any other build: flags, compiler, an edited source);
-  the dylib form, its own LC_UUID. The program is identified by its LC_UUID, so by
-  default a cache made by one program is not used by another, even with the same
-  library (round 3: 83 blocks compiled against 0). `fexmac_config.cache_build_identity`
-  (1 to 256 bytes) takes the place of the program's LC_UUID: programs linked with the
-  same library build that give the same identity share one cache deliberately (a
-  pre-translation helper and the program it prepares); the core's build stays in the
-  key. With the core linked in without the archive's build step (in-tree tools), nothing
-  but the program's LC_UUID identifies the core, so an identity is refused
-  (`FEXMAC_ERROR_UNSUPPORTED`). **Trust:** the identity is a name, not a secret or a
+  names): two contexts with the same identity share the files. The key always holds
+  what identifies the translator's build, then what identifies the program;
+  `fexmac_config.cache_build_identity` (1 to 256 bytes) replaces only the second, so
+  programs linked with the same library build that give the same identity share one
+  cache deliberately (a pre-translation helper and the program it prepares). By linking
+  form:
+
+  | Form | Translator's build | Program (replaced by an identity) |
+  |---|---|---|
+  | standalone archive in an executable | SHA-256 of the archive's first prelinked object (`MakeBuildID.cmake`) | the executable's LC_UUID |
+  | standalone archive in an embedder's dylib | that SHA-256 | that dylib's LC_UUID |
+  | `libfexmac.dylib` | the dylib's LC_UUID | (the same LC_UUID) |
+  | plain static core (`fexmac`, `fexmac_testing`) in an embedder's dylib | that dylib's LC_UUID | (the same LC_UUID) |
+  | plain static core in an executable (in-tree tools, `fexmac_testing` tests) | the executable's LC_UUID | (the same): an identity is refused, `FEXMAC_ERROR_UNSUPPORTED` |
+
+  The archive's hash differs between checkouts and build paths (the reviewer: three
+  builds of one source at three paths gave three hashes): it fails safe, a cache miss,
+  and two programs share only when they link the very same archive file. Before the
+  round 4 review, an identity also replaced the dylib's LC_UUID, so two dylib builds of
+  one commit shared a bucket and one ran the other's translations (fixed; test
+  `cache-identity-dylib`, as built only: a hardened copy cannot load an ad hoc dylib).
+  The default (no identity): a cache made by one program is not used by another (round
+  3: 83 blocks compiled against 0). **Trust:** the identity is a name, not a secret or a
   signature; a cache file is code that will run, and any program running as the user
   that gives the same identity with the same library build writes files this program
   runs (as any program running as the user can write the cache directory anyway). Share
   an identity only between equally trusted programs. Tests:
   `fexmac_library_test cache-identity-*` (two binaries of one library, a deliberately
-  different build of it, `libfexmac_bundle_variant.a`, and the plain static form).
+  different build of it, `libfexmac_bundle_variant.a`, the plain static form, and two
+  dylib builds).
 - **Flush:** `fexmac_context_flush_cache` waits for the cache writer and syncs the files
   (`F_FULLFSYNC`). Call it before exiting; `FEXMAC_ERROR_UNSUPPORTED` if the context does
   not write a cache. It waits for another process's lock at most once per process.

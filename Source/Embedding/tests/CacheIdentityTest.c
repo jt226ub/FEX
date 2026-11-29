@@ -141,6 +141,29 @@ static void TestCrossBinary(void) {
         B2.Compiled, A1.Compiled);
 }
 
+/* The dylib form: libfexmac.dylib and a variant dylib (one string differs), each loaded
+ * by its own helper. The core's image is the dylib, so its LC_UUID identifies the
+ * translator build, and must stay in the key when an embedder identity is given. Runs
+ * as built only: a program signed for the hardened runtime ad hoc cannot load an ad hoc
+ * signed dylib (library validation), and the helpers are found next to the test. */
+static void TestDylib(void) {
+  char Dir[256];
+  MakeTestTempDir(Dir, sizeof Dir, "cache-identity-dylib");
+  const struct HelperResult A = RunHelper("shared", Dir, "example-game-build-1");
+  if (!A.Ok && (strstr(A.Line, "cannot run") || A.Line[0] == 0)) {
+    printf("  skipped: the dylib helpers do not run here (a hardened copy cannot load an ad hoc dylib)\n");
+    return;
+  }
+  const struct HelperResult V = RunHelper("shared_variant", Dir, "example-game-build-1");
+  const struct HelperResult A2 = RunHelper("shared", Dir, "example-game-build-1");
+  Check(A.Ok && V.Ok && A2.Ok, "dylib helpers ran");
+  Check(A.Compiled > 0, "dylib, identity: compiled %llu cold", A.Compiled);
+  Check(V.Compiled == A.Compiled, "a variant dylib build with the same identity compiles everything (%llu of %llu): no sharing across builds",
+        V.Compiled, A.Compiled);
+  Check(strcmp(V.Identity, A.Identity) != 0, "and reports another bucket (%s, %s)", A.Identity, V.Identity);
+  Check(A2.Compiled == 0 && strcmp(A2.Identity, A.Identity) == 0, "the same dylib again uses its cache (compiled %llu)", A2.Compiled);
+}
+
 static fexmac_result CreateWith(int CacheOn, const void* Identity, size_t Size, fexmac_context** Out) {
   fexmac_config Config;
   fexmac_config_init(&Config);
@@ -179,5 +202,6 @@ static void TestIdentityArguments(void) {
 const struct Subtest CacheIdentitySubtests[] = {
   {"cache-identity-cross-binary", TestCrossBinary, 0, NULL, NULL, 0},
   {"cache-identity-arguments", TestIdentityArguments, 0, NULL, NULL, 0},
+  {"cache-identity-dylib", TestDylib, 0, NULL, NULL, 0},
 };
 const size_t CacheIdentitySubtestCount = sizeof(CacheIdentitySubtests) / sizeof(CacheIdentitySubtests[0]);

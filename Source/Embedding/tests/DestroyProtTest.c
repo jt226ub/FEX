@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static int HostProt(const void* P) {
@@ -150,7 +151,39 @@ static void TestUnmap(void) {
   Check(HostProt(B + 0x8000) == (VM_PROT_READ | VM_PROT_WRITE), "and the never-translated page read/write (%d)", HostProt(B + 0x8000));
 }
 
+/* The embedder munmaps translated (write-protected) memory without telling the library
+ * and maps something else there (a read-only file): destroy must leave that foreign
+ * mapping alone, not give it the old registered protection (round 4 review). */
+static void TestDestroyForeignMapping(void) {
+  InstallProbeHandler();
+  fexmac_install_fault_handlers();
+  uint8_t* B = MapFixedRegion(0x530000000000ull);
+  uint8_t* Stack = MapGuestMemory(0x10000) + 0x10000 - 64;
+  char Dir[256], Path[300];
+  MakeTestTempDir(Dir, sizeof Dir, "destroy-foreign");
+  snprintf(Path, sizeof Path, "%s/file", Dir);
+  FILE* F = fopen(Path, "w");
+  for (int i = 0; i < REGION; ++i) {
+    fputc('x', F);
+  }
+  fclose(F);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  CheckResult(fexmac_memory_map(Context, (uint64_t)B, REGION, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK, "map RWX");
+  TranslateAt(Context, B, Stack);
+  Check(HostProt(B) == VM_PROT_READ, "translated page write-protected (%d)", HostProt(B));
+  /* Behind the library's back. */
+  munmap(B, REGION);
+  const int FD = open(Path, O_RDONLY);
+  void* Foreign = mmap(B, REGION, PROT_READ, MAP_PRIVATE | MAP_FIXED, FD, 0); /* private: its maximum protection allows writing */
+  close(FD);
+  Check(Foreign == (void*)B && HostProt(B) == VM_PROT_READ, "a read-only file mapped at the same address (%d)", HostProt(B));
+  CheckResult(fexmac_context_destroy(Context), FEXMAC_OK, "fexmac_context_destroy");
+  Check(HostProt(B) == VM_PROT_READ, "after destroy the foreign mapping is still read-only (%d)", HostProt(B));
+  Check(!NativeWrite(B + 0x10, 'y'), "and a write to it faults");
+}
+
 const struct Subtest DestroyProtSubtests[] = {
+  {"destroy-foreign-mapping", TestDestroyForeignMapping, 0, NULL, NULL, 0},
   {"destroy-protections", TestDestroy, 0, NULL, NULL, 0},
   {"unmap-protections", TestUnmap, 0, NULL, NULL, 0},
 };

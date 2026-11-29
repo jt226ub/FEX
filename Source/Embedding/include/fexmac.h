@@ -226,13 +226,16 @@ typedef struct fexmac_config {
   uint32_t reserved3;
 
   /* 2.2. The code cache's bucket (which cache files a context uses) is keyed by the
-   * translator's own build and by the program: with the standalone archive
-   * (libfexmac_bundle.a) linked into a program, by a hash of the archive (made when it is
-   * built) and the program's LC_UUID; with the dylib, by the dylib's LC_UUID. So a cache
-   * made by one program is not used by another, even with the same library.
+   * translator's own build and by the program. The translator's build: with the
+   * standalone archive (libfexmac_bundle.a), a hash of the archive made when it is built
+   * (it differs between checkouts and build paths: two programs share only when they
+   * link the very same archive file); otherwise the LC_UUID of the image the core is in
+   * (the dylib, or an embedder's own dylib the core is linked into). The program: the
+   * LC_UUID of the image the core is in. So by default a cache made by one program is
+   * not used by another, even with the same library.
    *
    * cache_build_identity (cache_build_identity_size bytes, 1 to 256, any content) takes
-   * the place of the program's LC_UUID: programs linked with the same library build that
+   * the place of the program's identity only (never of the translator's): programs linked with the same library build that
    * give the same identity share one cache, deliberately (a pre-translation helper and
    * the program it prepares). The translator's build stays in the key whatever is given:
    * another build of the library never uses the cache. NULL with size 0: the default.
@@ -282,7 +285,11 @@ FEXMAC_EXPORT fexmac_result fexmac_context_create(const fexmac_config* config, f
 /* Destroys a context with no threads left and no call in progress on another host
  * thread (FEXMAC_ERROR_BUSY otherwise). Registered guest memory is left with the host
  * protection its registration gives it (see "Granularity"): the library's own changes
- * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone. */
+ * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone,
+ * on pages that are still the memory the library changed. Report an unmap with
+ * fexmac_memory_unmap BEFORE munmap: a page unmapped behind the library's back and
+ * mapped again with something else is left as it is (logged), but only because destroy
+ * checks the mapping's VM object first. */
 FEXMAC_EXPORT fexmac_result fexmac_context_destroy(fexmac_context* context);
 
 /* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx.
@@ -374,7 +381,11 @@ FEXMAC_EXPORT fexmac_result fexmac_context_flush_cache(fexmac_context* context);
  * run. The child keeps loading from the code cache but saves nothing (it shares the
  * parent's open cache files); its cache state is FEXMAC_CACHE_READ_ONLY. The cache also
  * notices a fork made without these calls and turns read-only in the child, but the
- * library's own locks are only safe with them. */
+ * library's own locks are only safe with them. A fork child's thread sometimes starts
+ * with JIT memory not executable (macOS; round 4): the library sets it executable in
+ * every child from a pthread_atfork handler and in fexmac_after_fork. A child made with
+ * the raw fork system call (syscall(SYS_fork)), which skips pthread_atfork, must call
+ * fexmac_after_fork (or pthread_jit_write_protect_np(1)) before running guest code. */
 FEXMAC_EXPORT fexmac_result fexmac_before_fork(fexmac_context* context);
 FEXMAC_EXPORT fexmac_result fexmac_after_fork(fexmac_context* context, int child);
 
@@ -592,10 +603,36 @@ FEXMAC_EXPORT void fexmac_stop_init(fexmac_stop* stop);
  * callback, a signal handler it chains to) runs with the FPCR this host thread had when it
  * called fexmac_thread_run, and that FPCR is back when fexmac_thread_run returns, however
  * the run ended. The guest's mode is kept for the next run as the guest left it (a
- * get_state / set_state of the unchanged state keeps it). A handler for a signal the
- * library does not handle (SIGALRM, SIGUSR1, ...) interrupting guest code runs in the
- * guest's mode: if it does floating-point work it must set FPCR itself and restore it. */
+ * get_state / set_state of the unchanged state keeps it). The host's sticky exception
+ * flags (FPSR) are kept apart the same way: the callbacks and the code after the run see
+ * only the flags the host raised (as of the run's start, plus those raised in earlier
+ * callbacks), never the guest's. The guest never sees exception flags at all: MXCSR's
+ * status bits (0 to 5) always read as 0 (stmxcsr, fxsave, get_state; an upstream FEX
+ * limit), whatever its arithmetic raised. A handler for a signal the library does not
+ * handle (SIGPROF, SIGUSR1, ...) interrupting guest code runs in the guest's mode: see
+ * fexmac_host_fp_mode_enter. */
 FEXMAC_EXPORT fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop);
+
+/* 2.2. Floating-point mode for an embedder's own signal handler. A handler for a signal
+ * the library does not own (SIGPROF, a garbage collector's suspend signal, SIGALRM, ...)
+ * that interrupts guest code runs with the guest's FPCR: its rounding and flush modes and
+ * the translator's AH and NEP bits, which also change what scalar SIMD instructions do
+ * with the other lanes and how FMIN/FMAX treat NaNs. Call fexmac_host_fp_mode_enter
+ * first in such a handler and fexmac_host_fp_mode_leave before it returns (or jumps
+ * out): in between, FPCR and FPSR are the host's as they were when the interrupted
+ * fexmac_thread_run started (or its last callback returned); after leave they are the
+ * interrupted code's again. When the signal did not interrupt guest code on this host
+ * thread, both do nothing. Async-signal-safe; also usable outside a handler. They nest
+ * if each enter has its own save. */
+typedef struct fexmac_fp_mode_save {
+  uint32_t struct_size; /* sizeof(fexmac_fp_mode_save), set by fexmac_fp_mode_save_init */
+  uint32_t active;      /* set by enter: 1 if it changed the mode */
+  uint64_t fpcr, fpsr;  /* the interrupted code's, for leave */
+} fexmac_fp_mode_save;
+FEXMAC_EXPORT void fexmac_fp_mode_save_init(fexmac_fp_mode_save* save);
+/* FEXMAC_ERROR_INVALID_ARGUMENT for NULL or an unknown struct_size, else FEXMAC_OK. */
+FEXMAC_EXPORT fexmac_result fexmac_host_fp_mode_enter(fexmac_fp_mode_save* save);
+FEXMAC_EXPORT fexmac_result fexmac_host_fp_mode_leave(const fexmac_fp_mode_save* save);
 
 /* Asks a thread to stop. May be called from any host thread, including from a signal
  * handler (it is async-signal-safe: an atomic store and an mprotect), and any number of
@@ -924,7 +961,7 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *   Self-modifying code there: a guest page that is not writable for the guest but
  *   shares a host page with a writable one cannot be write-protected, so with SMCCHECKS
  *   mtrack (the default) blocks translated from it check their guest bytes before every
- *   instruction (as SMCCHECKS full does everywhere; such code runs about 1.6 to 1.7 times
+ *   instruction (as SMCCHECKS full does everywhere; such code runs about 1.7 to 2.1 times
  *   slower), and a store the guest makes to it, which x86 would have refused, is seen at
  *   the next instruction. Still enforced everywhere:
  *   mapped/unmapped and protection reporting (fexmac_memory_query and the fault

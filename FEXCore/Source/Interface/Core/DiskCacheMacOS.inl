@@ -192,15 +192,24 @@ namespace {
     Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&PortCacheRevision),
                reinterpret_cast<const uint8_t*>(&PortCacheRevision) + sizeof(PortCacheRevision));
     Out.insert(Out.end(), GIT_HASH.begin(), GIT_HASH.end());
+    // The translator's build, always: the archive's own hash, or else the LC_UUID of the
+    // image the core is in (round 4 review: with an embedder identity the dylib form had
+    // left its LC_UUID out, so two dylib builds of one commit shared a bucket).
     uint8_t BuildID[32];
-    if (FEXCore::Context::ReadTranslatorBuildID(BuildID)) {
+    const bool HaveBuildID = FEXCore::Context::ReadTranslatorBuildID(BuildID);
+    if (HaveBuildID) {
       const char BuildTag[4] = {'B', 'I', 'D', '='};
       Out.insert(Out.end(), BuildTag, BuildTag + sizeof(BuildTag));
       Out.insert(Out.end(), BuildID, BuildID + sizeof(BuildID));
+    } else if (!AppendImageUUID(Out)) {
+      return {};
     }
+    // Then the program: the embedder's identity, or the LC_UUID of the image the core is
+    // in (already there when it identified the translator).
     if (!CTX.HostFeatures.CacheBuildIdentity.empty()) {
       if (!FEXCore::Context::TranslatorBuildIdentified()) {
-        // Nothing would identify the translator's build: sharing would be unsound.
+        // Only the program's LC_UUID identifies the translator (the core linked into the
+        // main executable without the archive step): the identity cannot replace it.
         return {};
       }
       const char EmbedderTag[4] = {'E', 'M', 'B', '='};
@@ -208,7 +217,7 @@ namespace {
       Out.insert(Out.end(), EmbedderTag, EmbedderTag + sizeof(EmbedderTag));
       Out.insert(Out.end(), reinterpret_cast<const uint8_t*>(&Size), reinterpret_cast<const uint8_t*>(&Size) + sizeof(Size));
       Out.insert(Out.end(), CTX.HostFeatures.CacheBuildIdentity.begin(), CTX.HostFeatures.CacheBuildIdentity.end());
-    } else if (!AppendImageUUID(Out)) {
+    } else if (HaveBuildID && !AppendImageUUID(Out)) {
       return {};
     }
     char Brand[256] {};

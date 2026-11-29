@@ -712,11 +712,22 @@ namespace {
     // The interrupted pc is code this thread was running, so it is mapped and readable
     // (translated code is readable while executable).
     const uint32_t Inst = *reinterpret_cast<const uint32_t*>(PC);
+    const auto& SS = Context->uc_mcontext->__ss;
+    const auto Near0 = [](uint64_t A) {
+      return A < 0x10000 || A > ~uint64_t(0) - 0x10000;
+    };
+    // DC ZVA, Xt (system class; the core emits it for clzero on hosts with CLZERO): the
+    // cache line holding Xt.
+    if ((Inst & 0xFFFFFFE0u) == 0xD50B7420u) {
+      const uint32_t T = Inst & 31;
+      const uint64_t Address = T < 29 ? SS.__x[T] : T == 29 ? SS.__fp : T == 30 ? SS.__lr : 0;
+      *MayAddressZero = Near0(Address);
+      return true;
+    }
     // Loads and stores: op0 (bits 28:25) = x1x0.
     if ((Inst & 0x0A000000u) != 0x08000000u) {
       return false;
     }
-    const auto& SS = Context->uc_mcontext->__ss;
     const auto Reg = [&](uint32_t N, bool SPForm) -> uint64_t {
       if (N < 29) {
         return SS.__x[N];
@@ -732,6 +743,23 @@ namespace {
     // Load register (literal): pc-relative, never address 0 from code at a non-zero pc.
     if ((Inst & 0x3B000000u) == 0x18000000u) {
       *MayAddressZero = false;
+      return true;
+    }
+    // FEAT_MOPS CPY* / SET* (the core emits them for rep movs / rep stos on hosts with
+    // MOPS): Rd (4:0) is the destination, Rn (9:5) the size, Rs (20:16) the source for
+    // CPY* and the value for SET*. The registers hold either the current addresses or
+    // end addresses with a negative size; either can reach 0. NOT EXECUTED on any host
+    // this was tested on (the M6 has no MOPS): tested by feeding the encodings
+    // (fexmac_library_hook_test sent-decode-mops-not-executed).
+    if ((Inst & 0x3B200C00u) == 0x19000400u) {
+      const bool Set = ((Inst >> 22) & 3) == 3;
+      const uint64_t Size = Reg((Inst >> 5) & 31, false);
+      const uint64_t D = Reg(Inst & 31, false);
+      *MayAddressZero = Near0(D) || Near0(D + Size);
+      if (!Set) {
+        const uint64_t S = Reg((Inst >> 16) & 31, false);
+        *MayAddressZero |= Near0(S) || Near0(S + Size);
+      }
       return true;
     }
     const uint64_t Base = Reg((Inst >> 5) & 31, true);
@@ -752,7 +780,7 @@ namespace {
       return true;
     }
     // Every other form: base plus an immediate of less than 64K either way (or none).
-    *MayAddressZero = Base < 0x10000 || Base > ~uint64_t(0) - 0x10000;
+    *MayAddressZero = Near0(Base);
     return true;
   }
 
@@ -1060,6 +1088,12 @@ fexmac_result fexmac_install_fault_handlers(void) {
 }
 
 #ifdef FEXMAC_TESTING
+// Tests: IsSentSignal on a signal context the test builds (it reads the instruction at
+// the context's pc), for decoding cases that cannot be executed on this host.
+int fexmac_testing_is_sent_signal(const siginfo_t* info, const void* ucontext) {
+  return fexmac::IsSentSignal(info, static_cast<const ucontext_t*>(ucontext)) ? 1 : 0;
+}
+
 void fexmac_testing_fault_inside_handler(int enable, volatile uint32_t* fired) {
   fexmac::TestFaultFired.store(enable ? fired : nullptr);
   if (!enable) {

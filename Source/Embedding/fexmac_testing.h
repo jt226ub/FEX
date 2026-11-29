@@ -68,6 +68,10 @@ FEXMAC_EXPORT fexmac_result fexmac_testing_fail_code_buffers(fexmac_context* con
  * their guard page fails: the request is made at a misaligned address, so the kernel
  * refuses it and the library's real failure path (free the buffer, report) runs. */
 FEXMAC_EXPORT fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, int count);
+/* Whether the fault handler would take a SIGSEGV/SIGBUS with this siginfo and signal
+ * context (whose pc points at readable memory holding an instruction) for a signal sent
+ * from outside (1) rather than a fault (0). For decoding cases this host cannot execute. */
+FEXMAC_EXPORT int fexmac_testing_is_sent_signal(const siginfo_t* info, const void* ucontext);
 FEXMAC_EXPORT void fexmac_testing_overrun_code_buffer(fexmac_thread* thread);
 
 /* Logs a core message at info level, outside any fault handler. */

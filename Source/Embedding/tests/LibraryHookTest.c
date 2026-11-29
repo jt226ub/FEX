@@ -13,6 +13,8 @@
 #include "fexmac_testing.h"
 
 #include <mach/mach.h>
+#include <signal.h>
+#include <sys/ucontext.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -179,7 +181,70 @@ static void TestCreationRacesReplacement(void) {
   fexmac_context_destroy(RaceContext);
 }
 
+/* The sent-signal decision for instructions the core emits but the M6 cannot execute
+ * (FEAT_MOPS CPY* / SET*, which it uses for rep movs / rep stos where the host has MOPS)
+ * and DC ZVA (clzero where the host has it). NEVER EXECUTED ON HARDWARE: the encodings
+ * are fed to the decoder in a signal context built here. A data-abort syndrome with
+ * address 0 (as macOS gives a signal sent from another thread), pc at the instruction:
+ * a real fault at 0 must stay a fault, an instruction that cannot address 0 means sent. */
+static int Decide(uint32_t Inst, const uint64_t* Regs, size_t RegCount) {
+  static uint32_t Code[4];
+  Code[0] = Inst;
+  _STRUCT_MCONTEXT64 M;
+  memset(&M, 0, sizeof M);
+  M.__es.__esr = 0x92000007; /* data abort, translation fault */
+  M.__es.__far = 0;
+  M.__ss.__pc = (uint64_t)(uintptr_t)Code;
+  M.__ss.__sp = 0x16f000000ull;
+  for (size_t i = 0; i < RegCount; ++i) {
+    M.__ss.__x[i] = Regs[i];
+  }
+  ucontext_t U;
+  memset(&U, 0, sizeof U);
+  U.uc_mcontext = &M;
+  siginfo_t Info;
+  memset(&Info, 0, sizeof Info);
+  Info.si_signo = SIGSEGV;
+  Info.si_code = SEGV_ACCERR;
+  Info.si_addr = NULL;
+  return fexmac_testing_is_sent_signal(&Info, &U);
+}
+static void TestSentDecodeMOPS(void) {
+  const uint64_t Big = 0x10000000ull, Big2 = 0x20000000ull;
+  const struct {
+    const char* Name;
+    uint32_t Inst;
+    uint64_t X0, X1, X2, X3;
+    int Sent;
+  } Cases[] = {
+    /* cpyfp [x0]!, [x1]!, x2! : destination x0, source x1, size x2 */
+    {"cpyfp, destination 0", 0x19010440u, 0, Big, 64, 0, 0},
+    {"cpyfp, source 0", 0x19010440u, Big, 0, 64, 0, 0},
+    {"cpyfp, both far from 0 (small size)", 0x19010440u, Big, Big2, 64, 0, 1},
+    {"cpyfp, both far from 0 (size 0)", 0x19010440u, Big, Big2, 0, 0, 1},
+    /* cpyfm, the main part: option A keeps end addresses and a negative size */
+    {"cpyfm, end address plus negative size reaches 0", 0x19410440u, 0x1000, Big, (uint64_t)-0x1000, 0, 0},
+    /* setp [x0]!, x1!, x2 : destination x0, size x1, value x2 */
+    {"setp, destination 0, large size", 0x19C20420u, 0, 0x100000, 0x41, 0, 0},
+    {"setp, destination far from 0, small size", 0x19C20420u, Big, 64, 0, 0, 1},
+    {"sete, destination far from 0, value 0", 0x19C28420u, Big, 64, 0, 0, 1},
+    /* dc zva, x3 */
+    {"dc zva, address 0", 0xD50B7423u, Big, Big, Big, 0, 0},
+    {"dc zva, address far from 0", 0xD50B7423u, 0, 0, 0, Big, 1},
+    /* controls: an ordinary load from x0, and an ALU instruction */
+    {"ldr w1, [x0] with x0 = 0", 0xB9400001u, 0, 0, 0, 0, 0},
+    {"ldr w1, [x0] with x0 far from 0", 0xB9400001u, Big, 0, 0, 0, 1},
+    {"add x0, x0, #1", 0x91000400u, 0, 0, 0, 0, 1},
+  };
+  for (unsigned i = 0; i < sizeof Cases / sizeof Cases[0]; ++i) {
+    const uint64_t Regs[4] = {Cases[i].X0, Cases[i].X1, Cases[i].X2, Cases[i].X3};
+    const int Got = Decide(Cases[i].Inst, Regs, 4);
+    Check(Got == Cases[i].Sent, "%s (0x%08x): %s (expected %s)", Cases[i].Name, Cases[i].Inst, Got ? "sent" : "fault", Cases[i].Sent ? "sent" : "fault");
+  }
+}
+
 static const struct Subtest Subtests[] = {
+  {"sent-decode-mops-not-executed", TestSentDecodeMOPS, 0, NULL, NULL, 0},
   {"code-buffer-guard-fails-first", TestGuardFailsFirst, 0, NULL, NULL, 1},
   {"code-buffer-guard-fails-later-dies", TestGuardFailsLaterDies, SIGILL, GUARD_TEXT("32"), NULL, 1},
   {"code-buffer-creation-race", TestCreationRacesReplacement, 0, NULL, NULL, 0},

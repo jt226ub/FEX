@@ -18,7 +18,10 @@
  */
 #include "TestSupport.h"
 
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -217,6 +220,12 @@ static double LoopNs(fexmac_context* Context, uint8_t* Code, uint64_t Iterations
   return ((double)(B.tv_sec - A.tv_sec) * 1e9 + (double)(B.tv_nsec - A.tv_nsec)) / (double)Iterations;
 }
 static void TestCost(void) {
+  /* FEXMAC_QOS=user-interactive (Super/Performance cores) or background (Efficiency). */
+  const char* Qos = getenv("FEXMAC_QOS");
+  if (Qos) {
+    pthread_set_qos_class_self_np(!strcmp(Qos, "background") ? QOS_CLASS_BACKGROUND : !strcmp(Qos, "utility") ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE,
+                                  0);
+  }
   fexmac_install_fault_handlers();
   uint8_t* P = SetUp();
   /* .l: add eax, ecx; xor edx, eax; imul eax, edx; dec rcx; jnz .l; hlt */
@@ -234,12 +243,46 @@ static void TestCost(void) {
     Mixed = M < Mixed ? M : Mixed;
     Plain = E < Plain ? E : Plain;
   }
-  printf("  loop iteration: %.2f ns on an enforced page, %.2f ns on the mixed page (with byte checks): %.1fx (best of 5, %llu iterations)\n", Plain,
-         Mixed, Mixed / Plain, (unsigned long long)N);
+  size_t Cpu = 0;
+  pthread_cpu_number_np(&Cpu);
+  printf("  loop iteration: %.2f ns on an enforced page, %.2f ns on the mixed page (with byte checks): %.1fx (best of 5, %llu iterations; qos %s, "
+         "last on CPU %zu)\n",
+         Plain, Mixed, Mixed / Plain, (unsigned long long)N, Qos ? Qos : "default", Cpu);
+  fexmac_context_destroy(Context);
+}
+
+/* The cache-key bit for checked code (round 4 review): a cache filled while P0's host
+ * page is NOT mixed holds an unchecked translation of P0; a later run in which the page
+ * is mixed must not use it, or a guest store to P0 is never seen. */
+static void TestCacheThenMixed(void) {
+  fexmac_install_fault_handlers();
+  char Dir[256];
+  MakeTestTempDir(Dir, sizeof Dir, "mixed-page-cache-then-mixed");
+  uint8_t* P = SetUp();
+  /* Run 1: the whole host page read+execute (enforced, not mixed), translated and saved. */
+  fexmac_context* Context = Create("mtrack", Dir);
+  CheckResult(fexmac_memory_map(Context, (uint64_t)P, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC), FEXMAC_OK, "run 1: P0's host page R+X, not mixed");
+  CheckResult(fexmac_memory_map(Context, (uint64_t)P + WRITER, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC), FEXMAC_OK, "run 1: the writer's page");
+  Check(RunCode(Context, P) == 1, "run 1: eax 1");
+  fexmac_context_flush_cache(Context);
+  const fexmac_translation_counters C1 = Counters(Context);
+  Check(C1.cache_entries_queued > 0, "run 1: saved (queued %llu)", (unsigned long long)C1.cache_entries_queued);
+  fexmac_context_destroy(Context);
+  /* Run 2: the same bytes, the host page now mixed; the guest stores to P0. */
+  Context = Create("mtrack", Dir);
+  Register(Context, P, 0);
+  Check(RunCode(Context, P) == 1, "run 2 (mixed): eax 1");
+  const fexmac_translation_counters C2 = Counters(Context);
+  printf("  run 2: compiled %llu loaded %llu\n", (unsigned long long)C2.blocks_compiled, (unsigned long long)C2.blocks_loaded);
+  const int Reason = GuestStore(Context, P, P + 1, 2);
+  const uint32_t After = RunCode(Context, P);
+  printf("  run 2: store reason %d, P0 after it: eax %u\n", Reason, After);
+  Check(Reason != FEXMAC_STOP_HALT || After == 2, "run 2: the translation cached from the unmixed page did not stand in for checked code (eax %u)", After);
   fexmac_context_destroy(Context);
 }
 
 const struct Subtest MixedPageSubtests[] = {
+  {"mixed-page-cache-then-mixed", TestCacheThenMixed, 0, NULL, NULL, 0},
   {"mixed-page-smc-mtrack", TestWithinMtrack, 0, NULL, NULL, 0},
   {"mixed-page-smc-full", TestWithinFull, 0, NULL, NULL, 0},
   {"mixed-page-smc-none", TestWithinNone, 0, NULL, NULL, 0},
