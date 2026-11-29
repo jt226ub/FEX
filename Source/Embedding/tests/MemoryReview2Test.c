@@ -600,7 +600,11 @@ static void AccHandler(int Signal, siginfo_t* Info, void* Uc) {
 struct AccCase {
   const char* Name;
   const char* Bytes;
-  int Expect; /* 0 no fault, 1 read, 2 write; for limit READ, reads never fault */
+  int Expect; /* 0 no fault, 1 read, 2 write; for limit READ, reads never fault.
+                * Adopted with the documented limits of fexmac_fault_access (fexmac.h):
+                * 3 read under NONE, write under READ (a non-atomic read-modify-write: its
+                * load faults first); 4 the access kind 0 (a crossing access the library
+                * emulates), under READ only if it writes. */
 };
 static int TestAccess(int Limit) {
   struct sigaction Act;
@@ -622,7 +626,7 @@ static int TestAccess(int Limit) {
   static const struct AccCase Cases[] = {
     {"load mov rax,[rdi]", "48 8b 07", 1},
     {"store mov [rdi],rax", "48 89 07", 2},
-    {"rmw add [rdi],rax", "48 01 07", 2},
+    {"rmw add [rdi],rax", "48 01 07", 3},
     {"cmpxchg [rdi],rcx failing", "48 0f b1 0f", 2},
     {"lock cmpxchg [rdi],rcx failing", "f0 48 0f b1 0f", 2},
     {"lock xadd [rdi],rax", "f0 48 0f c1 07", 2},
@@ -639,10 +643,10 @@ static int TestAccess(int Limit) {
     {"vmaskmovps [rdi] mask 0", "c5 f4 57 c9 c4 e2 75 2e 07", 0},
     {"prefetcht0 [rdi]", "0f 18 0f", 0},
     {"clflush [rdi]", "0f ae 3f", 1},
-    {"lock add [rdi+0x3ffc],rax crossing out of page (rdi=page)", "f0 48 01 87 fc 3f 00 00", 2},
+    {"lock add [rdi+0x3ffc],rax crossing out of page (rdi=page)", "f0 48 01 87 fc 3f 00 00", 4},
     {"lock add [rdi+1],rax misaligned inside the page", "f0 48 01 47 01", 2},
     {"lock xadd [rdi+1],rax misaligned inside the page", "f0 48 0f c1 47 01", 2},
-    {"mov rax,[rdi+0x3ffc] plain load crossing into page (rdi=before)", "48 8b 87 fc 3f 00 00", 1},
+    {"mov rax,[rdi+0x3ffc] plain load crossing into page (rdi=before)", "48 8b 87 fc 3f 00 00", 5},
   };
   int Bad = 0;
   const size_t NCases = sizeof(Cases) / sizeof(Cases[0]);
@@ -668,11 +672,14 @@ static int TestAccess(int Limit) {
     fexmac_memory_limit(C, A(AccPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
     int Want = Cases[I].Expect;
     if (Limit == 1 && Want == 1) Want = 0;
+    if (Want == 3) Want = Limit == 0 ? 1 : 2;
+    if (Want == 4) Want = 9;               /* a write: faults under both limits, kind 0 */
+    if (Want == 5) Want = Limit == 0 ? 9 : 0; /* a read: faults only under NONE, kind 0 */
     int Got = atomic_load(&AccFaults) == 0 ? 0 : atomic_load(&AccLast) == FEXMAC_ACCESS_READ ? 1 : atomic_load(&AccLast) == FEXMAC_ACCESS_WRITE ? 2 : 9;
     int Ok = S.reason == FEXMAC_STOP_HALT && Got == Want;
     Bad += !Ok;
     printf("%-58s stop %-11s faults %d access %d (want %s) %s\n", Cases[I].Name, StopName(S.reason), atomic_load(&AccFaults), atomic_load(&AccLast),
-           Want == 0 ? "none" : Want == 1 ? "read" : "write", Ok ? "ok" : "MISMATCH");
+           Want == 0 ? "none" : Want == 1 ? "read" : Want == 2 ? "write" : "kind 0", Ok ? "ok" : "MISMATCH");
     fexmac_thread_destroy(T);
   }
   char W[64];
@@ -1063,7 +1070,8 @@ static const struct {
   {"foreign", NULL, 60},               {"livelock 0 1", "REV_CHURNERS=4", 60}, {"livelock 1 1", "REV_CHURNERS=4", 60},
   {"livelock 0 2", NULL, 60},          {"checkedprot 1", NULL, 60},           {"forkstress 50", NULL, 300},
   {"nested 0", NULL, 60},              {"nested 2", NULL, 60},                {"nested 4", NULL, 60},
-  {"repwatch 32 0 1", NULL, 120},      {"repwatch 32 3 2", NULL, 120},
+  {"repwatch 32 0 1", NULL, 120},      {"repwatch 32 3 2", NULL, 120},      {"access 0", NULL, 120},
+  {"access 1", NULL, 120},
 };
 
 static int RunStanding(const char* Self) {
