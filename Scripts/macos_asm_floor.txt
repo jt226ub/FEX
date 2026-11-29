@@ -6,6 +6,8 @@
 #
 # tests_found   "Tests found" in the script's summary: upstream's 2,292 plus the port's 4.
 # pass          passes per mode, every mode, on a physical Apple silicon Mac (M4).
+#               Derived on the M4 and not re-derived since; the M6 (Mac mini, rounds 3 to 5)
+#               passes 2,266 per mode, so the floor still holds there.
 # pass_virtual  passes per mode on GitHub's hosted Mac (a virtual machine that lacks some
 #               CPU features, so 8 more tests are skipped there).
 tests_found 2296
