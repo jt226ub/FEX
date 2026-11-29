@@ -78,6 +78,29 @@ $end_info$
 #include <utility>
 #include <xxhash.h>
 
+#ifdef __APPLE__
+namespace {
+// That the code invalidation lock is held (exclusively, by someone: the caller). Only with
+// assertions on: the check takes the lock when it is free, so a release build must not run
+// it at all. LOGMAN_THROW_A_FMT evaluates its condition even with assertions off
+// (LogManager.h), and the upstream form `try_lock() == false` therefore took the lock and
+// kept it whenever it was free (round 5 review; fexmac_hostcall_hook_test
+// hc-assertion-takes-no-lock).
+inline void AssertInvalidationLockHeld([[maybe_unused]] FEXCore::Utils::WritePriorityMutex::Mutex& Mutex) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  if (Mutex.try_lock()) {
+    Mutex.unlock();
+    LOGMAN_MSG_A_FMT("CodeInvalidationMutex needs to be unique_locked here");
+  }
+#endif
+}
+} // namespace
+#define FEX_ASSERT_INVALIDATION_LOCKED() AssertInvalidationLockHeld(CodeInvalidationMutex)
+#else
+#define FEX_ASSERT_INVALIDATION_LOCKED() \
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here")
+#endif
+
 namespace FEXCore::Context {
 ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   : HostFeatures {Features}
@@ -1355,7 +1378,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
 void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
 
-  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  FEX_ASSERT_INVALIDATION_LOCKED();
   std::scoped_lock lk {CodeBufferListLock};
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
@@ -1369,7 +1392,7 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
 }
 
 void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
-  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  FEX_ASSERT_INVALIDATION_LOCKED();
 
   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
@@ -1449,13 +1472,13 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
 }
 
 void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {
-  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  FEX_ASSERT_INVALIDATION_LOCKED();
   ForceTSOValidRanges.Insert(ValidRanges);
   ForceTSOInstructions.merge(std::move(Instructions));
 }
 
 void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
-  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  FEX_ASSERT_INVALIDATION_LOCKED();
 
   ForceTSOValidRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
