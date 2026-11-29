@@ -136,16 +136,7 @@ namespace {
   // fexmac_testing_host_call_registry_counts: the registry's read path.
   std::atomic<uint64_t> TestRegistry[2] {};
 #define FEXMAC_COUNT_REGISTRY(i) fexmac::TestRegistry[i].fetch_add(1, std::memory_order_relaxed)
-  // fexmac_testing_set_registry_pause: 0, in HostCallEntry right after the site's binding
-  // is read; 1, in a lock-free site search right after the table is read; 2, in
-  // HostCallEntry right before the binding is read.
-  std::atomic<void (*)(void)> TestRegistryPause[3] {};
-#define FEXMAC_REGISTRY_PAUSE(i)                                                    \
-  do {                                                                              \
-    if (auto* Pause = fexmac::TestRegistryPause[i].load(std::memory_order_acquire)) { \
-      Pause();                                                                      \
-    }                                                                               \
-  } while (0)
+#define FEXMAC_REGISTRY_PAUSE(i) fexmac::registry::Pause(i)
 #else
 #define FEXMAC_REGISTRY_PAUSE(i) ((void)0)
 #define FEXMAC_COUNT_BARRIER(i) ((void)0)
@@ -589,47 +580,20 @@ FEXCore::ThunkedFunction* HostCallThunks::LookupThunk(const FEXCore::IR::SHA256S
 
 // ---- The registry ----
 
-// Bindings and the arrays of site tables. Test builds give each its own pages and make
-// them inaccessible when freed (never unmapped, so the addresses are not reused), so that a
-// read after an early free faults instead of reading stale memory
-// (hc-registry-binding-kept, hc-registry-old-table-kept).
+// Bindings: in the test build on pages of their own, made inaccessible when freed
+// (HostCallTables.h; hc-registry-binding-kept).
 namespace {
-#ifdef FEXMAC_TESTING
-  size_t TestPages(size_t Bytes) {
-    return (Bytes + GuestMemory::HostPage - 1) & ~(GuestMemory::HostPage - 1);
-  }
-  template<typename T>
-  T* NewArray(size_t Count) {
-    void* P = ::mmap(nullptr, TestPages(sizeof(T) * Count), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    LOGMAN_THROW_A_FMT(P != MAP_FAILED, "test build: cannot map a registry array");
-    return new (P) T[Count] {};
-  }
-  template<typename T>
-  void FreeArray(T* P, size_t Count) {
-    ::mprotect(P, TestPages(sizeof(T) * Count), PROT_NONE);
-  }
   HostCallBinding* NewBinding(fexmac_host_fn Fn, void* UserData, uint32_t Index) {
-    return new (NewArray<HostCallBinding>(1)) HostCallBinding {Fn, UserData, Index};
+    HostCallBinding* B = registry::NewArray<HostCallBinding>(1);
+    if (!B) {
+      throw std::bad_alloc();
+    }
+    *B = HostCallBinding {Fn, UserData, Index};
+    return B;
   }
   void FreeBinding(HostCallBinding* B) {
-    FreeArray(B, 1);
+    registry::FreeArray(B, 1);
   }
-#else
-  template<typename T>
-  T* NewArray(size_t Count) {
-    return new T[Count] {};
-  }
-  template<typename T>
-  void FreeArray(T* P, size_t) {
-    delete[] P;
-  }
-  HostCallBinding* NewBinding(fexmac_host_fn Fn, void* UserData, uint32_t Index) {
-    return new HostCallBinding {Fn, UserData, Index};
-  }
-  void FreeBinding(HostCallBinding* B) {
-    delete B;
-  }
-#endif
 } // namespace
 
 HostCallRegistry::~HostCallRegistry() {
@@ -640,102 +604,6 @@ HostCallRegistry::~HostCallRegistry() {
   for (auto* Binding : Bindings) {
     FreeBinding(Binding);
   }
-  FreeSiteTable(Sites.load(std::memory_order_relaxed));
-  for (auto* T : RetiredSiteTables) {
-    FreeSiteTable(T);
-  }
-}
-
-void HostCallRegistry::FreeSiteTable(SiteTable* T) {
-  if (T) {
-    FreeArray(T->Keys, T->Mask + 1);
-    FreeArray(T->Values, T->Mask + 1);
-    delete T;
-  }
-}
-
-// ---- The page filter (changed only with the invalidation lock held exclusively) ----
-
-HostCallRegistry::PageFilter::~PageFilter() {
-  delete[] Slots;
-}
-
-uint64_t HostCallRegistry::PageFilter::Home(uint64_t Key) const {
-  uint64_t H = Key * 0x9E3779B97F4A7C15ull;
-  return (H ^ (H >> 29)) & Mask;
-}
-
-bool HostCallRegistry::PageFilter::Contains(uint64_t Page) const {
-  if (!Slots) {
-    return false;
-  }
-  const uint64_t Key = Page + 1;
-  for (uint64_t i = Home(Key);; i = (i + 1) & Mask) {
-    if (Slots[i].Key == Key) {
-      return true;
-    }
-    if (Slots[i].Key == 0) {
-      return false;
-    }
-  }
-}
-
-void HostCallRegistry::PageFilter::Grow() {
-  Slot* Old = Slots;
-  const uint64_t OldSize = Old ? Mask + 1 : 0;
-  const uint64_t Size = OldSize ? OldSize * 2 : 64;
-  Slots = new Slot[Size]();
-  Mask = Size - 1;
-  for (uint64_t i = 0; i < OldSize; ++i) {
-    if (Old[i].Key) {
-      uint64_t j = Home(Old[i].Key);
-      while (Slots[j].Key) {
-        j = (j + 1) & Mask;
-      }
-      Slots[j] = Old[i];
-    }
-  }
-  delete[] Old;
-}
-
-void HostCallRegistry::PageFilter::Add(uint64_t Page) {
-  if (!Slots || (Used + 1) * 2 > Mask + 1) {
-    Grow();
-  }
-  const uint64_t Key = Page + 1;
-  uint64_t i = Home(Key);
-  while (Slots[i].Key && Slots[i].Key != Key) {
-    i = (i + 1) & Mask;
-  }
-  if (!Slots[i].Key) {
-    Slots[i].Key = Key;
-    ++Used;
-  }
-  ++Slots[i].Count;
-}
-
-void HostCallRegistry::PageFilter::Remove(uint64_t Page) {
-  const uint64_t Key = Page + 1;
-  uint64_t i = Home(Key);
-  while (Slots[i].Key != Key) {
-    LOGMAN_THROW_A_FMT(Slots[i].Key != 0, "host-call page filter: removing a page it does not hold");
-    i = (i + 1) & Mask;
-  }
-  if (--Slots[i].Count) {
-    return;
-  }
-  // Backward-shift deletion: move up every later entry of the cluster whose home slot is
-  // not cyclically in (i, j], so that no probe sequence crosses an empty slot.
-  for (uint64_t j = (i + 1) & Mask; Slots[j].Key; j = (j + 1) & Mask) {
-    const uint64_t K = Home(Slots[j].Key);
-    const bool Stays = i <= j ? (i < K && K <= j) : (i < K || K <= j);
-    if (!Stays) {
-      Slots[i] = Slots[j];
-      i = j;
-    }
-  }
-  Slots[i] = Slot {};
-  --Used;
 }
 
 uint64_t HostCallRegistry::PageCount(uint64_t First, uint64_t Stride, uint64_t Count) {
@@ -773,61 +641,6 @@ bool HostCallRegistry::MayBePoint(uint64_t Address) const {
 
 // ---- Sites (made by reads, under SiteMutex; found without a lock) ----
 
-namespace {
-  uint64_t SiteHome(uint64_t Address, uint64_t Mask) {
-    uint64_t H = Address * 0x9E3779B97F4A7C15ull;
-    return (H ^ (H >> 31)) & Mask;
-  }
-} // namespace
-
-HostCallSite* HostCallRegistry::FindSite(uint64_t Address) const {
-  const SiteTable* T = Sites.load(std::memory_order_acquire);
-  if (!T) {
-    return nullptr;
-  }
-  FEXMAC_REGISTRY_PAUSE(1);
-  for (uint64_t i = SiteHome(Address, T->Mask);; i = (i + 1) & T->Mask) {
-    const uint64_t Key = T->Keys[i].load(std::memory_order_acquire);
-    if (Key == Address) {
-      return T->Values[i].load(std::memory_order_relaxed);
-    }
-    if (Key == 0) {
-      return nullptr; // not made yet, or made after this (retired) copy was replaced
-    }
-  }
-}
-
-void HostCallRegistry::InsertSite(HostCallSite* Site) {
-  auto Place = [](SiteTable* T, HostCallSite* S) {
-    uint64_t i = SiteHome(S->Address, T->Mask);
-    while (T->Keys[i].load(std::memory_order_relaxed)) {
-      i = (i + 1) & T->Mask;
-    }
-    T->Values[i].store(S, std::memory_order_relaxed);
-    T->Keys[i].store(S->Address, std::memory_order_release);
-  };
-  SiteTable* T = Sites.load(std::memory_order_relaxed);
-  if (!T || (SiteCount + 1) * 2 > T->Mask + 1) {
-    // A larger copy, complete before it is published; the old one stays readable until the
-    // registry is destroyed (a reader may still be searching it). Sizes double, so the old
-    // copies together are smaller than the current one.
-    const uint64_t Size = T ? (T->Mask + 1) * 2 : 64;
-    auto* New = new SiteTable {Size - 1, NewArray<std::atomic<uint64_t>>(Size), NewArray<std::atomic<HostCallSite*>>(Size)};
-    if (T) {
-      for (uint64_t i = 0; i <= T->Mask; ++i) {
-        if (T->Keys[i].load(std::memory_order_relaxed)) {
-          Place(New, T->Values[i].load(std::memory_order_relaxed));
-        }
-      }
-      RetiredSiteTables.push_back(T);
-    }
-    Sites.store(New, std::memory_order_release);
-    T = New;
-  }
-  Place(T, Site);
-  ++SiteCount;
-}
-
 HostCallSite* HostCallRegistry::MakeSite(uint64_t Address, const Range& R, uint32_t Index) {
   std::lock_guard Lock {SiteMutex};
   HostCallSite* Site = FindSite(Address);
@@ -845,7 +658,7 @@ HostCallSite* HostCallRegistry::MakeSite(uint64_t Address, const Range& R, uint3
   }
   if (New) {
     SiteIndex[Address] = Site;
-    InsertSite(Site);
+    Sites.Insert(Site);
   }
   return Site;
 }
@@ -1212,7 +1025,7 @@ extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* 
 }
 extern "C" void fexmac_testing_set_registry_pause(int where, void (*hook)(void)) {
   if (where >= 0 && where < 3) {
-    fexmac::TestRegistryPause[where].store(hook, std::memory_order_release);
+    fexmac::registry::TestPause[where].store(hook, std::memory_order_release);
   }
 }
 extern "C" void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups) {

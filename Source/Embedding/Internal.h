@@ -4,6 +4,7 @@
 #pragma once
 
 #include "fexmac.h"
+#include "HostCallTables.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -245,29 +246,10 @@ private:
   // every address); true: ask Lookup.
   bool MayBePoint(uint64_t Address) const;
 
-  // The guest pages (4K) holding at least one registered point, each with the number of
-  // registrations that put it there: an open-addressed table (linear probing) that only
-  // changes modify. A registration whose points lie on more than MaxFilterPages pages is
+  // The guest pages (4K) holding at least one registered point (HostCallTables.h), changed
+  // only by changes. A registration whose points lie on more than MaxFilterPages pages is
   // listed in WideSpans instead (its first and last point), so a registration never costs
-  // more than MaxFilterPages entries (16 bytes each).
-  class PageFilter {
-  public:
-    ~PageFilter();
-    bool Contains(uint64_t Page) const;
-    void Add(uint64_t Page);
-    void Remove(uint64_t Page);
-
-  private:
-    struct Slot {
-      uint64_t Key;   // page + 1; 0: empty
-      uint64_t Count; // registrations with a point on the page
-    };
-    uint64_t Home(uint64_t Key) const;
-    void Grow();
-    Slot* Slots {};
-    uint64_t Mask {};
-    uint64_t Used {};
-  };
+  // more than MaxFilterPages entries.
   static constexpr uint64_t FilterPageShift = 12;
   static constexpr uint64_t MaxFilterPages = 65536;
   // Calls Fn(page) once for every guest page that holds a point of the registration.
@@ -275,24 +257,16 @@ private:
   static void ForEachPage(uint64_t First, uint64_t Stride, uint64_t Count, F&& Fn);
   static uint64_t PageCount(uint64_t First, uint64_t Stride, uint64_t Count);
 
-  // The sites made so far, by address: written under SiteMutex, read without a lock.
-  struct SiteTable {
-    uint64_t Mask;
-    std::atomic<uint64_t>* Keys;        // the site's address; 0: empty
-    std::atomic<HostCallSite*>* Values; // stored before the key is published
-  };
-  HostCallSite* FindSite(uint64_t Address) const;
+  HostCallSite* FindSite(uint64_t Address) const {
+    return Sites.Find(Address);
+  }
   HostCallSite* MakeSite(uint64_t Address, const Range& R, uint32_t Index);
-  void InsertSite(HostCallSite* Site); // SiteMutex held
-  static void FreeSiteTable(SiteTable* T);
 
   std::map<uint64_t, Range> Ranges; // by first point; spans never overlap
-  PageFilter Pages;
+  registry::PageFilter Pages;
   fextl::vector<std::pair<uint64_t, uint64_t>> WideSpans;
   std::mutex SiteMutex;
-  std::atomic<SiteTable*> Sites {};
-  fextl::vector<SiteTable*> RetiredSiteTables; // SiteMutex
-  uint64_t SiteCount {};                       // SiteMutex
+  registry::SiteSet<HostCallSite> Sites;       // inserted under SiteMutex, found without a lock
   std::map<uint64_t, HostCallSite*> SiteIndex; // SiteMutex: the sites in address order
   fextl::vector<HostCallBinding*> Bindings;    // SiteMutex
   uint64_t ReturnAddress {};

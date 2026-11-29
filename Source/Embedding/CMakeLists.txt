@@ -292,3 +292,10 @@ target_compile_options(fexmac_startup_bench PRIVATE -Wall -Wextra -Werror)
 add_dependencies(fexmac_startup_bench fexmac_bundle)
 target_link_libraries(fexmac_startup_bench PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
 set_property(TARGET fexmac_startup_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
+# The host-call registry's page filter and table of sites (HostCallTables.h), checked
+# directly against a model (round 5, adopted from the review's white-box harness).
+add_executable(fexmac_registry_tables_test tests/RegistryTablesTest.cpp)
+target_include_directories(fexmac_registry_tables_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_registry_tables_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(fexmac_registry_tables_test PRIVATE Threads::Threads)
