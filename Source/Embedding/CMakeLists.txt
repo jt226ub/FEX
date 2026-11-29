@@ -188,3 +188,21 @@ set_target_properties(fexmac_library_hook_test PROPERTIES C_STANDARD 11 C_STANDA
 target_include_directories(fexmac_library_hook_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_library_hook_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
 target_link_libraries(fexmac_library_hook_test PRIVATE fexmac_testing)
+
+# The dylib form of the cache identity test: a second dylib build differing by one string
+# (FEXMAC_TEST_BUILD_VARIANT), and the helper embedder linked against each dylib (as built
+# only: under the hardened runtime an ad hoc signed program cannot load an ad hoc dylib).
+add_library(fexmac_shared_variant SHARED ${FEXMAC_SRCS})
+fexmac_setup(fexmac_shared_variant)
+set_target_properties(fexmac_shared_variant PROPERTIES OUTPUT_NAME fexmac LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/variantlib")
+target_compile_definitions(fexmac_shared_variant PRIVATE FEXMAC_TEST_BUILD_VARIANT=1)
+target_link_options(fexmac_shared_variant PRIVATE "LINKER:-exported_symbols_list,${FEXMAC_EXPORTS}" "LINKER:-dead_strip")
+foreach(Helper shared shared_variant)
+  add_executable(fexmac_cache_identity_helper_${Helper} tests/CacheIdentityHelper.c)
+  set_target_properties(fexmac_cache_identity_helper_${Helper} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  target_compile_definitions(fexmac_cache_identity_helper_${Helper} PRIVATE HELPER_NAME="${Helper}")
+  target_include_directories(fexmac_cache_identity_helper_${Helper} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(fexmac_cache_identity_helper_${Helper} PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(fexmac_cache_identity_helper_${Helper} PRIVATE fexmac_${Helper})
+  add_dependencies(fexmac_library_test fexmac_cache_identity_helper_${Helper})
+endforeach()

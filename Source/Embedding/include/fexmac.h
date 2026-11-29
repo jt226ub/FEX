@@ -219,13 +219,16 @@ typedef struct fexmac_config {
   uint32_t reserved3;
 
   /* 2.2. The code cache's bucket (which cache files a context uses) is keyed by the
-   * translator's own build and by the program: with the standalone archive
-   * (libfexmac_bundle.a) linked into a program, by a hash of the archive (made when it is
-   * built) and the program's LC_UUID; with the dylib, by the dylib's LC_UUID. So a cache
-   * made by one program is not used by another, even with the same library.
+   * translator's own build and by the program. The translator's build: with the
+   * standalone archive (libfexmac_bundle.a), a hash of the archive made when it is built
+   * (it differs between checkouts and build paths: two programs share only when they
+   * link the very same archive file); otherwise the LC_UUID of the image the core is in
+   * (the dylib, or an embedder's own dylib the core is linked into). The program: the
+   * LC_UUID of the image the core is in. So by default a cache made by one program is
+   * not used by another, even with the same library.
    *
    * cache_build_identity (cache_build_identity_size bytes, 1 to 256, any content) takes
-   * the place of the program's LC_UUID: programs linked with the same library build that
+   * the place of the program's identity only (never of the translator's): programs linked with the same library build that
    * give the same identity share one cache, deliberately (a pre-translation helper and
    * the program it prepares). The translator's build stays in the key whatever is given:
    * another build of the library never uses the cache. NULL with size 0: the default.

@@ -1201,25 +1201,36 @@ The on-disk code cache (design, keys, checks and trust model:
   is keyed by the core's build, the CPU model and features, the code-affecting options
   and the program. `fexmac_context_cache_identity` gives it as text
   (`<machine bucket>-<process bucket>`, the bucket directory's and the database's
-  names): two contexts with the same identity share the files. What identifies the
-  core's build: the standalone archive carries a SHA-256 of its own first prelinked
-  object, made when it is built (`MakeBuildID.cmake`; the same for every program linked
-  with that archive, different for any other build: flags, compiler, an edited source);
-  the dylib form, its own LC_UUID. The program is identified by its LC_UUID, so by
-  default a cache made by one program is not used by another, even with the same
-  library (round 3: 83 blocks compiled against 0). `fexmac_config.cache_build_identity`
-  (1 to 256 bytes) takes the place of the program's LC_UUID: programs linked with the
-  same library build that give the same identity share one cache deliberately (a
-  pre-translation helper and the program it prepares); the core's build stays in the
-  key. With the core linked in without the archive's build step (in-tree tools), nothing
-  but the program's LC_UUID identifies the core, so an identity is refused
-  (`FEXMAC_ERROR_UNSUPPORTED`). **Trust:** the identity is a name, not a secret or a
+  names): two contexts with the same identity share the files. The key always holds
+  what identifies the translator's build, then what identifies the program;
+  `fexmac_config.cache_build_identity` (1 to 256 bytes) replaces only the second, so
+  programs linked with the same library build that give the same identity share one
+  cache deliberately (a pre-translation helper and the program it prepares). By linking
+  form:
+
+  | Form | Translator's build | Program (replaced by an identity) |
+  |---|---|---|
+  | standalone archive in an executable | SHA-256 of the archive's first prelinked object (`MakeBuildID.cmake`) | the executable's LC_UUID |
+  | standalone archive in an embedder's dylib | that SHA-256 | that dylib's LC_UUID |
+  | `libfexmac.dylib` | the dylib's LC_UUID | (the same LC_UUID) |
+  | plain static core (`fexmac`, `fexmac_testing`) in an embedder's dylib | that dylib's LC_UUID | (the same LC_UUID) |
+  | plain static core in an executable (in-tree tools, `fexmac_testing` tests) | the executable's LC_UUID | (the same): an identity is refused, `FEXMAC_ERROR_UNSUPPORTED` |
+
+  The archive's hash differs between checkouts and build paths (the reviewer: three
+  builds of one source at three paths gave three hashes): it fails safe, a cache miss,
+  and two programs share only when they link the very same archive file. Before the
+  round 4 review, an identity also replaced the dylib's LC_UUID, so two dylib builds of
+  one commit shared a bucket and one ran the other's translations (fixed; test
+  `cache-identity-dylib`, as built only: a hardened copy cannot load an ad hoc dylib).
+  The default (no identity): a cache made by one program is not used by another (round
+  3: 83 blocks compiled against 0). **Trust:** the identity is a name, not a secret or a
   signature; a cache file is code that will run, and any program running as the user
   that gives the same identity with the same library build writes files this program
   runs (as any program running as the user can write the cache directory anyway). Share
   an identity only between equally trusted programs. Tests:
   `fexmac_library_test cache-identity-*` (two binaries of one library, a deliberately
-  different build of it, `libfexmac_bundle_variant.a`, and the plain static form).
+  different build of it, `libfexmac_bundle_variant.a`, the plain static form, and two
+  dylib builds).
 - **Flush:** `fexmac_context_flush_cache` waits for the cache writer and syncs the files
   (`F_FULLFSYNC`). Call it before exiting; `FEXMAC_ERROR_UNSUPPORTED` if the context does
   not write a cache. It waits for another process's lock at most once per process.
