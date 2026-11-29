@@ -285,10 +285,12 @@ FEXMAC_EXPORT fexmac_result fexmac_context_create(const fexmac_config* config, f
  * thread (FEXMAC_ERROR_BUSY otherwise). Registered guest memory is left with the host
  * protection its registration gives it (see "Granularity"): the library's own changes
  * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone,
- * on pages that are still the memory the library changed. Report an unmap with
- * fexmac_memory_unmap BEFORE munmap: a page unmapped behind the library's back and
- * mapped again with something else is left as it is (logged), but only because destroy
- * checks the mapping's VM object first. */
+ * on pages that are still the memory the library changed. The rule is: report an unmap
+ * with fexmac_memory_unmap BEFORE munmap. After an munmap the library was not told about,
+ * destroy may change the protection of whatever is mapped there now (it can make it
+ * writable): it compares the mapping's VM object with the one it protected, as a best
+ * effort only, since the kernel reuses object ids (the final review of round 4 saw a new
+ * mapping made writable 3 to 5 times in 20). */
 FEXMAC_EXPORT fexmac_result fexmac_context_destroy(fexmac_context* context);
 
 /* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx.

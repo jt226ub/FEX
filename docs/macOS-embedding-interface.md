@@ -217,12 +217,15 @@ The header documents every function. The design decisions:
   natively or register it with a new context. Before, translated pages stayed read-only
   after destroy (round 3 `destroy_prot.log`). Tests: `fexmac_library_test
   destroy-protections` (native writes after destroy, caught by the test's own handler)
-  and `unmap-protections`. Destroy changes a page back only if it is still the memory
-  object the library protected (`mach_vm_region_recurse`, recorded when the library
-  changed it): before the round 4 review, memory the embedder had `munmap`ed without
-  `fexmac_memory_unmap` and mapped again with something else (a private read-only file
-  mapping) was made writable by destroy (`destroy-foreign-mapping`). Report an unmap with
-  `fexmac_memory_unmap` before `munmap`.
+  and `unmap-protections`. **The rule is: report an unmap with `fexmac_memory_unmap`
+  before `munmap`.** After an `munmap` the library was not told about, destroy may change
+  the protection of whatever is mapped there by then, and can make it writable. As a best
+  effort it changes a page back only if its memory object id (`mach_vm_region_recurse`,
+  recorded when the library changed it) is still the one it protected
+  (`destroy-foreign-mapping`), but the kernel reuses object ids: the final review of round 4
+  mapped the same file again (3 of 20 made writable) or a new anonymous mapping after one
+  read (5 of 20) at the address, so this is not a guarantee. Nothing the library can read
+  identifies "still my mapping" reliably on memory the embedder owns.
 - **Code buffers.** Translated code goes into the context's code buffers (16MB first,
   each next one twice the last, up to 128MB, each ending in an inaccessible 16K page).
   The first is made with the context's first `fexmac_thread_create`; if it cannot be
