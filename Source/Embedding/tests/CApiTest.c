@@ -1559,13 +1559,20 @@ static void TestCacheFork(void) {
     fexmac_after_fork(Context, 1);
     RunCacheProgram(Context, "in the child");
     const fexmac_translation_counters C = Counters(Context);
-    const int Ok = C.cache_state == FEXMAC_CACHE_READ_ONLY && fexmac_context_flush_cache(Context) == FEXMAC_ERROR_UNSUPPORTED;
+    const fexmac_result Flush = fexmac_context_flush_cache(Context);
+    const int Ok = C.cache_state == FEXMAC_CACHE_READ_ONLY && Flush == FEXMAC_ERROR_UNSUPPORTED;
+    if (!Ok || Failures != 0) {
+      printf("  child: cache state %d (read-only is %d), flush %s, %d failed checks\n", (int)C.cache_state, (int)FEXMAC_CACHE_READ_ONLY,
+             fexmac_result_string(Flush), Failures);
+      fflush(stdout);
+    }
     _exit(Ok && Failures == 0 ? 0 : 1);
   }
   CheckResult(fexmac_after_fork(Context, 0), FEXMAC_OK, "fexmac_after_fork in the parent");
   int Status = 0;
   waitpid(Child, &Status, 0);
-  Check(WIFEXITED(Status) && WEXITSTATUS(Status) == 0, "child ran guest code, read-only cache, flush refused");
+  Check(WIFEXITED(Status) && WEXITSTATUS(Status) == 0, "child ran guest code, read-only cache, flush refused (child %s %d)",
+        WIFSIGNALED(Status) ? "killed by signal" : "exit status", WIFSIGNALED(Status) ? WTERMSIG(Status) : WEXITSTATUS(Status));
   RunCacheProgram(Context, "parent after the fork");
   CheckResult(fexmac_context_flush_cache(Context), FEXMAC_OK, "parent still flushes");
   fexmac_context_destroy(Context);
