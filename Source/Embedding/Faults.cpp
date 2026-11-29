@@ -1015,21 +1015,47 @@ namespace {
   }
 
   // Says why a fault is passed on when the cause is a known misuse, so the crash that
-  // follows names it: host code writing a page the library write-protected for code.
+  // follows names it: host code writing a page the library write-protected for code; host
+  // code reading such a page that the host made inaccessible behind the library (round
+  // 4, G0: that read was called a write); an access the embedder's own limit refuses.
   void ReportUnhandledFault(int Signal, siginfo_t* Info, ucontext_t* Context) {
     if (IsSentSignal(Info, Context)) {
       return;
     }
     const auto Address = reinterpret_cast<uint64_t>(Info->si_addr);
     auto* Context_ = ProcessContext.load();
-    if (!Context_ || !Context_->Memory.CodeProtected(Address)) {
+    if (!Context_) {
       return;
     }
-    WriteRaw(Signal == SIGBUS ? "fexmac: SIGBUS" : "fexmac: SIGSEGV");
-    WriteRaw(": host code wrote guest address ");
-    WriteHex(Address);
-    WriteRaw(", which holds translated code and is write-protected for self-modifying-code detection; "
-             "bracket such writes with fexmac_memory_write_begin and fexmac_memory_write_end\n");
+    const auto Kind = ClassifyFault(Context);
+    if (Kind.Kind != FaultKind::Access && Kind.Kind != FaultKind::Alignment) {
+      return;
+    }
+    // A data abort: the instruction at pc is the one that faulted, and readable.
+    const bool Write = IsWriteFault(Kind, Context->uc_mcontext->__ss.__pc);
+    const char* Prefix = Signal == SIGBUS ? "fexmac: SIGBUS" : "fexmac: SIGSEGV";
+    if (LimitForbids(Context_->Memory, Address, Write)) {
+      WriteRaw(Prefix);
+      WriteRaw(Write ? ": a write to guest address " : ": a read of guest address ");
+      WriteHex(Address);
+      WriteRaw(" was refused by the embedder's own limit (fexmac_memory_limit) and no handler took the fault\n");
+      return;
+    }
+    if (!Context_->Memory.CodeProtected(Address)) {
+      return;
+    }
+    WriteRaw(Prefix);
+    if (Write) {
+      WriteRaw(": host code wrote guest address ");
+      WriteHex(Address);
+      WriteRaw(", which holds translated code and is write-protected for self-modifying-code detection; "
+               "bracket such writes with fexmac_memory_write_begin and fexmac_memory_write_end\n");
+    } else {
+      WriteRaw(": host code read guest address ");
+      WriteHex(Address);
+      WriteRaw(", which holds translated code; the page is not readable, so its protection was changed outside the library "
+               "(announce such changes with fexmac_memory_changed or fexmac_memory_limit)\n");
+    }
   }
 
   // The core keeps an inaccessible host page after each code buffer, so an access that
