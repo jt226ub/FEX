@@ -1790,6 +1790,21 @@ static void TestUnwindFiber(void) {
       Check(FiberResult == 1 && FiberLeafCalls == 1, "with FEXMAC_CALL_NO_UNWIND_CHECK: not reported at all (%d)", FiberResult);
     }
   }
+  /* At the top level there is no host frame to cross: a fiber stack above the thread's
+   * own is never reported. */
+  fexmac_x86_state S = GetState(Thread);
+  S.gpr[RSP] = M.StackTop - 0x10000;
+  SetState(Thread, &S);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = FiberFn;
+  C.args[0] = M.StackTop - 0x100;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  FiberLeafCalls = 0;
+  fexmac_thread_call(Thread, &C, &Stop);
+  Check(Stop.reason == FEXMAC_STOP_RETURNED && C.rax == 42 && FiberLeafCalls == 1,
+        "a top-level call on a fiber stack above its own returns with no unwinding stop (%s)", StopName(Stop.reason));
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);
 }
