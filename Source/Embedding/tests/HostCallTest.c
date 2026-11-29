@@ -2805,6 +2805,141 @@ static void TestRegistrySitesThreads(void) {
 }
 
 #ifdef HOSTCALL_HOOKS
+/* A pause, armed once, for fexmac_testing_set_registry_pause: the first thread to reach it
+ * waits there until the test releases it. */
+static volatile int PauseArmed, PauseReached, PauseRelease;
+static void PauseOnce(void) {
+  if (__atomic_exchange_n(&PauseArmed, 0, __ATOMIC_ACQ_REL)) {
+    __atomic_store_n(&PauseReached, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&PauseRelease, __ATOMIC_ACQUIRE)) {
+    }
+  }
+}
+static int WaitPaused(void) {
+  for (int i = 0; i < 10000 && !__atomic_load_n(&PauseReached, __ATOMIC_ACQUIRE); ++i) {
+    usleep(1000);
+  }
+  return __atomic_load_n(&PauseReached, __ATOMIC_ACQUIRE);
+}
+struct RunArgs {
+  fexmac_thread* Thread;
+  uint64_t Start, StackTop;
+  fexmac_stop Stop;
+};
+static void* RunArgsMain(void* Arg) {
+  struct RunArgs* R = Arg;
+  R->Stop = RunFrom(R->Thread, R->Start, R->StackTop);
+  return NULL;
+}
+
+/* hc-registry-binding-kept: a thread in a host call has read its point's binding when
+ * another thread removes the point; the call must complete with that binding (it is kept
+ * until the context is destroyed). The test build unmaps a freed binding, so a binding
+ * freed at removal makes the call fault. */
+static void TestRegistryBindingKept(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(0, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  Check(WaitPaused(), "the guest thread reached the host call");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove while the call holds the binding");
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(0, NULL);
+  Check(R.Stop.reason == FEXMAC_STOP_HALT && Calls[0] == 1, "the call completed: stop %s, %u calls", StopName(R.Stop.reason), Calls[0]);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
+ * read the table when another thread makes 200 sites (the table is replaced by larger
+ * copies three times); its search must go on in valid memory and the point must still be
+ * reached. The test build unmaps a freed table, so a replaced table freed at once makes the
+ * search fault. */
+static void TestRegistryOldTableKept(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, SitePoints, IndexCountHost, Counts), FEXMAC_OK, "add range");
+  /* Program at Code+0: call points [rcx_first, rcx_first + n) given in r11 (first) and rcx
+   * (count): push rcx; push r11; call r11; pop r11; pop rcx; add r11, 16; loop; hlt. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Loop = Here(&A);
+  const uint64_t Inner = Here(&A);
+  Push(&A, RCX);
+  Push(&A, R11);
+  CallReg(&A, R11);
+  Pop(&A, R11);
+  Pop(&A, RCX);
+  Bytes(&A, "49 83 c3 10");
+  LoopRcx(&A, Inner);
+  Hlt(&A);
+  fexmac_thread *TA = NULL, *TB = NULL;
+  CheckResult(fexmac_thread_create(Context, &TA), FEXMAC_OK, "thread A");
+  CheckResult(fexmac_thread_create(Context, &TB), FEXMAC_OK, "thread B");
+  /* A makes 10 sites (the first table exists). */
+  fexmac_x86_state S = GetState(TA);
+  S.gpr[R11] = Base;
+  S.gpr[RCX] = 10;
+  SetState(TA, &S);
+  fexmac_stop St = RunFrom(TA, Loop, M.StackTop);
+  Check(St.reason == FEXMAC_STOP_HALT, "A's first 10 points: stop %s", StopName(St.reason));
+  /* A goes on to point 10 and pauses in its first lock-free search there. */
+  S = GetState(TA);
+  S.gpr[R11] = Base + 16 * 10;
+  S.gpr[RCX] = 1;
+  SetState(TA, &S);
+  struct RunArgs RA = {TA, Loop, M.StackTop, {0}};
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(1, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &RA);
+  Check(WaitPaused(), "thread A paused in a site search");
+  /* Meanwhile B makes 200 sites. */
+  S = GetState(TB);
+  S.gpr[R11] = Base + 16 * 100;
+  S.gpr[RCX] = 200;
+  SetState(TB, &S);
+  St = RunFrom(TB, Loop, M.StackTop - 0x8000);
+  Check(St.reason == FEXMAC_STOP_HALT, "B's 200 points: stop %s", StopName(St.reason));
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(1, NULL);
+  Check(RA.Stop.reason == FEXMAC_STOP_HALT && Counts[10] == 1, "A after the tables were replaced: stop %s, point 10 called %u times",
+        StopName(RA.Stop.reason), Counts[10]);
+  int Wrong = 0;
+  for (int i = 0; i < 300; ++i) {
+    Wrong += Counts[i] != ((i < 11 || (i >= 100 && i < 300)) ? 1u : 0u);
+  }
+  Check(Wrong == 0, "%d points called a wrong number of times", Wrong);
+  fexmac_thread_destroy(TA);
+  fexmac_thread_destroy(TB);
+  fexmac_context_destroy(Context);
+}
+#endif
+
+#ifdef HOSTCALL_HOOKS
 /* hc-registry-no-read-lock: with a point registered (on a page of its own), translating
  * 600 blocks of ordinary code on other pages makes no registry lock acquisition and no
  * exact search: the decoder asks about every instruction, and each answer must come from
@@ -3096,6 +3231,8 @@ static const struct Subtest Subtests[] = {
   {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
   {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
+  {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
+  {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif
 };
 

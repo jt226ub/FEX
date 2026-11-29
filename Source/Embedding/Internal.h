@@ -284,6 +284,7 @@ private:
   HostCallSite* FindSite(uint64_t Address) const;
   HostCallSite* MakeSite(uint64_t Address, const Range& R, uint32_t Index);
   void InsertSite(HostCallSite* Site); // SiteMutex held
+  static void FreeSiteTable(SiteTable* T);
 
   std::map<uint64_t, Range> Ranges; // by first point; spans never overlap
   PageFilter Pages;

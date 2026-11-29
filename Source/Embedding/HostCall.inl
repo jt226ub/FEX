@@ -136,7 +136,17 @@ namespace {
   // fexmac_testing_host_call_registry_counts: the registry's read path.
   std::atomic<uint64_t> TestRegistry[2] {};
 #define FEXMAC_COUNT_REGISTRY(i) fexmac::TestRegistry[i].fetch_add(1, std::memory_order_relaxed)
+  // fexmac_testing_set_registry_pause: 0, in HostCallEntry right after the site's binding
+  // is read; 1, in a lock-free site search right after the table is read.
+  std::atomic<void (*)(void)> TestRegistryPause[2] {};
+#define FEXMAC_REGISTRY_PAUSE(i)                                                    \
+  do {                                                                              \
+    if (auto* Pause = fexmac::TestRegistryPause[i].load(std::memory_order_acquire)) { \
+      Pause();                                                                      \
+    }                                                                               \
+  } while (0)
 #else
+#define FEXMAC_REGISTRY_PAUSE(i) ((void)0)
 #define FEXMAC_COUNT_BARRIER(i) ((void)0)
 #define FEXMAC_COUNT_REGISTRY(i) ((void)0)
 #endif
@@ -471,6 +481,7 @@ void HostCallEntry(void* Argument) {
     ReturnPointReached(Thread, Frame, Site->Address);
   }
   HostCallBinding* Binding = Site->Binding.load(std::memory_order_acquire);
+  FEXMAC_REGISTRY_PAUSE(0);
   if (!Binding) {
     // Removed after this translation was found: run whatever is at the address now.
     ResumeGuestFPMode(Thread);
@@ -576,24 +587,67 @@ FEXCore::ThunkedFunction* HostCallThunks::LookupThunk(const FEXCore::IR::SHA256S
 
 // ---- The registry ----
 
+// Bindings and the arrays of site tables. Test builds give each its own pages and unmap
+// them when freed, so that a read after an early free faults instead of reading stale
+// memory (hc-registry-binding-kept, hc-registry-old-table-kept).
+namespace {
+#ifdef FEXMAC_TESTING
+  size_t TestPages(size_t Bytes) {
+    return (Bytes + GuestMemory::HostPage - 1) & ~(GuestMemory::HostPage - 1);
+  }
+  template<typename T>
+  T* NewArray(size_t Count) {
+    void* P = ::mmap(nullptr, TestPages(sizeof(T) * Count), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    LOGMAN_THROW_A_FMT(P != MAP_FAILED, "test build: cannot map a registry array");
+    return new (P) T[Count] {};
+  }
+  template<typename T>
+  void FreeArray(T* P, size_t Count) {
+    ::munmap(P, TestPages(sizeof(T) * Count));
+  }
+  HostCallBinding* NewBinding(fexmac_host_fn Fn, void* UserData, uint32_t Index) {
+    return new (NewArray<HostCallBinding>(1)) HostCallBinding {Fn, UserData, Index};
+  }
+  void FreeBinding(HostCallBinding* B) {
+    FreeArray(B, 1);
+  }
+#else
+  template<typename T>
+  T* NewArray(size_t Count) {
+    return new T[Count] {};
+  }
+  template<typename T>
+  void FreeArray(T* P, size_t) {
+    delete[] P;
+  }
+  HostCallBinding* NewBinding(fexmac_host_fn Fn, void* UserData, uint32_t Index) {
+    return new HostCallBinding {Fn, UserData, Index};
+  }
+  void FreeBinding(HostCallBinding* B) {
+    delete B;
+  }
+#endif
+} // namespace
+
 HostCallRegistry::~HostCallRegistry() {
   for (auto& [Address, Site] : SiteIndex) {
     delete Site;
   }
   delete ReturnSite;
   for (auto* Binding : Bindings) {
-    delete Binding;
+    FreeBinding(Binding);
   }
-  auto FreeTable = [](SiteTable* T) {
-    if (T) {
-      delete[] T->Keys;
-      delete[] T->Values;
-      delete T;
-    }
-  };
-  FreeTable(Sites.load(std::memory_order_relaxed));
+  FreeSiteTable(Sites.load(std::memory_order_relaxed));
   for (auto* T : RetiredSiteTables) {
-    FreeTable(T);
+    FreeSiteTable(T);
+  }
+}
+
+void HostCallRegistry::FreeSiteTable(SiteTable* T) {
+  if (T) {
+    FreeArray(T->Keys, T->Mask + 1);
+    FreeArray(T->Values, T->Mask + 1);
+    delete T;
   }
 }
 
@@ -728,6 +782,7 @@ HostCallSite* HostCallRegistry::FindSite(uint64_t Address) const {
   if (!T) {
     return nullptr;
   }
+  FEXMAC_REGISTRY_PAUSE(1);
   for (uint64_t i = SiteHome(Address, T->Mask);; i = (i + 1) & T->Mask) {
     const uint64_t Key = T->Keys[i].load(std::memory_order_acquire);
     if (Key == Address) {
@@ -754,7 +809,7 @@ void HostCallRegistry::InsertSite(HostCallSite* Site) {
     // registry is destroyed (a reader may still be searching it). Sizes double, so the old
     // copies together are smaller than the current one.
     const uint64_t Size = T ? (T->Mask + 1) * 2 : 64;
-    auto* New = new SiteTable {Size - 1, new std::atomic<uint64_t>[Size] {}, new std::atomic<HostCallSite*>[Size] {}};
+    auto* New = new SiteTable {Size - 1, NewArray<std::atomic<uint64_t>>(Size), NewArray<std::atomic<HostCallSite*>>(Size)};
     if (T) {
       for (uint64_t i = 0; i <= T->Mask; ++i) {
         if (T->Keys[i].load(std::memory_order_relaxed)) {
@@ -780,7 +835,7 @@ HostCallSite* HostCallRegistry::MakeSite(uint64_t Address, const Range& R, uint3
   if (!Site->Binding.load(std::memory_order_relaxed)) {
     HostCallBinding* Binding = R.Single;
     if (!Binding) {
-      Binding = new HostCallBinding {R.Fn, R.UserData, Index};
+      Binding = NewBinding(R.Fn, R.UserData, Index);
       Bindings.push_back(Binding);
     }
     Site->Binding.store(Binding, std::memory_order_release);
@@ -901,7 +956,7 @@ fexmac_result HostCallRegistry::Add(uint64_t First, uint64_t Stride, uint64_t Co
   }
   Range R {Stride, Count, Fn, UserData, nullptr};
   if (Count == 1) {
-    R.Single = new HostCallBinding {Fn, UserData, 0};
+    R.Single = NewBinding(Fn, UserData, 0);
     Bindings.push_back(R.Single);
   }
   Ranges.emplace(First, R);
@@ -916,7 +971,7 @@ fexmac_result HostCallRegistry::Add(uint64_t First, uint64_t Stride, uint64_t Co
     if (Offset % Stride == 0) {
       HostCallBinding* Binding = R.Single;
       if (!Binding) {
-        Binding = new HostCallBinding {Fn, UserData, static_cast<uint32_t>(Offset / Stride)};
+        Binding = NewBinding(Fn, UserData, static_cast<uint32_t>(Offset / Stride));
         Bindings.push_back(Binding);
       }
       SiteIt->second->Binding.store(Binding, std::memory_order_release);
@@ -1151,6 +1206,9 @@ fexmac_result fexmac_thread_call_abandon(fexmac_thread* thread) {
 extern "C" void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest) {
   *into_host = fexmac::TestBarriers[0].load();
   *into_guest = fexmac::TestBarriers[1].load();
+}
+extern "C" void fexmac_testing_set_registry_pause(int where, void (*hook)(void)) {
+  fexmac::TestRegistryPause[where & 1].store(hook, std::memory_order_release);
 }
 extern "C" void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups) {
   if (reader_locks) {

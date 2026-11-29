@@ -126,6 +126,11 @@ FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_
  * search. Either may be NULL. */
 FEXMAC_EXPORT void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups);
 
+/* Called (NULL to stop) on the thread concerned: where 0, in a host call right after the
+ * point's binding is read; where 1, in the registry's lock-free site search right after it
+ * has read the table. For tests that change the registry while a reader is there. */
+FEXMAC_EXPORT void fexmac_testing_set_registry_pause(int where, void (*hook)(void));
+
 #ifdef __cplusplus
 }
 #endif
