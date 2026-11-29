@@ -361,7 +361,11 @@ FEXMAC_EXPORT fexmac_result fexmac_context_flush_cache(fexmac_context* context);
  * run. The child keeps loading from the code cache but saves nothing (it shares the
  * parent's open cache files); its cache state is FEXMAC_CACHE_READ_ONLY. The cache also
  * notices a fork made without these calls and turns read-only in the child, but the
- * library's own locks are only safe with them. */
+ * library's own locks are only safe with them. A fork child's thread sometimes starts
+ * with JIT memory not executable (macOS; round 4): the library sets it executable in
+ * every child from a pthread_atfork handler and in fexmac_after_fork. A child made with
+ * the raw fork system call (syscall(SYS_fork)), which skips pthread_atfork, must call
+ * fexmac_after_fork (or pthread_jit_write_protect_np(1)) before running guest code. */
 FEXMAC_EXPORT fexmac_result fexmac_before_fork(fexmac_context* context);
 FEXMAC_EXPORT fexmac_result fexmac_after_fork(fexmac_context* context, int child);
 

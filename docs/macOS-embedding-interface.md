@@ -318,7 +318,12 @@ instruction abort or alignment fault needs `pc` (or `sp`) to be at fault; a data
 needs a load or store that can address 0 (a literal load cannot; a register-offset form
 is computed; any other form needs its base register within 64K of 0). The case still
 misread: a signal sent while the thread executes a load or store whose base is within
-64K of 0. Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
+64K of 0. FEAT_MOPS copies and sets (`CPY*`/`SET*`, which the core emits for `rep movs`
+/ `rep stos` on hosts with MOPS) are decoded by their own registers (destination, source,
+size), and `DC ZVA` (clzero on hosts with CLZERO) by its address register; before the
+round 4 review the size register was read as the base. NEVER EXECUTED on hardware (the
+M6 has neither): tested by feeding the encodings to the decoder
+(`fexmac_library_hook_test sent-decode-mops-not-executed`). Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
 reach the handler; real guest accesses to 0 and 0x10 stay page faults).
 
 ### What the library claims
