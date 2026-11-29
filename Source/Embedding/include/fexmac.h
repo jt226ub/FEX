@@ -846,12 +846,21 @@ typedef fexmac_host_call_action (*fexmac_host_fn)(fexmac_thread* thread, fexmac_
  * FEXMAC_ERROR_OUT_OF_MEMORY if the registry cannot get the memory it needs (nothing is
  * registered then; this, and FEXMAC_ERROR_OUT_OF_MEMORY from fexmac_host_call_add_range,
  * are new in round 5: before, the process ended).
- * Register tables of imports as ONE range where they are evenly spaced: a range costs
- * nothing per point until a point is first reached (apart from 16 bytes for each 4K guest
- * page holding one of its points, for at most 65,536 pages; a range over more pages is one
- * entry), a single point about 120 bytes and 0.4 µs each (measured: 40,000 single points
- * 16-18 ms and 4.85 MB). Translation looks points up without taking a lock, so registered
- * points do not serialise translation on several threads. Memory: the record
+ * Register tables of imports as ONE range where they are evenly spaced, on pages that
+ * hold no code. A range costs nothing per point until a point is first reached, apart
+ * from 32 to 64 bytes for each 4K guest page holding one of its points (the registry's page
+ * filter, kept at most half full; for at most 65,536 pages, so up to 4 MiB; a range over
+ * more pages is one entry); a single point about 120 bytes and 0.4 µs each (measured:
+ * 40,000 single points 16-18 ms and 4.85 MB), plus its filter page. The filter never
+ * shrinks: after 400,000 single points on separate pages are removed, about 16 MiB stay
+ * until the context is destroyed. A point's site, once it is reached, costs up to about
+ * 128 bytes more in the table translations search. Translation looks points up without
+ * taking a lock, so registered points do not serialise translation on several threads,
+ * and code on pages without points pays nothing measurable. Code on the SAME 4K pages as
+ * points (or inside the span of a range over more than 65,536 pages) pays an exact search
+ * for every decoded instruction: about +10 ns per instruction with 40,000 points
+ * registered, +30 ns with 400,000 (about +60% on that code's translation; round 5
+ * review). Memory: the record
  * of a point reached at least once, and the binding of each registration, are kept until
  * the context is destroyed (a thread may still be using them): about 92 bytes per add
  * and remove cycle of a point that was reached. Each point's own translation is made
