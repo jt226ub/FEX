@@ -844,8 +844,11 @@ typedef fexmac_host_call_action (*fexmac_host_fn)(fexmac_thread* thread, fexmac_
 /* Registers `address` (below 2^47, not 0) as a host-call point. FEXMAC_ERROR_BUSY if it
  * is already a point, in the span of a range, or in the library's reserved return page.
  * Register tables of imports as ONE range where they are evenly spaced: a range costs
- * nothing per point until a point is first reached, a single point about 120 bytes and
- * 0.4 µs each (measured: 40,000 single points 16-18 ms and 4.85 MB). Memory: the record
+ * nothing per point until a point is first reached (apart from 16 bytes for each 4K guest
+ * page holding one of its points, for at most 65,536 pages; a range over more pages is one
+ * entry), a single point about 120 bytes and 0.4 µs each (measured: 40,000 single points
+ * 16-18 ms and 4.85 MB). Translation looks points up without taking a lock, so registered
+ * points do not serialise translation on several threads. Memory: the record
  * of a point reached at least once, and the binding of each registration, are kept until
  * the context is destroyed (a thread may still be using them): about 92 bytes per add
  * and remove cycle of a point that was reached. Each point's own translation is made

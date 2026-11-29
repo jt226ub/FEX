@@ -929,7 +929,8 @@ how it is implemented, why, what it costs and how it is tested.
   `fexmac_thread_call_abandon` drops it. A host thread that has never run guest code
   creates a thread, sets `rsp`, and calls.
 - **Registration costs and limits.** A range costs nothing per point until a point is
-  first reached; a single point about 120 bytes and 0.4 µs (the reviewer: 40,000 single
+  first reached (apart from 16 bytes for each 4K guest page holding one of its points, for
+  at most 65,536 pages; a range over more pages is kept as one entry); a single point about 120 bytes and 0.4 µs (the reviewer: 40,000 single
   points in 16-18 ms and 4.85 MB, 400,000 in 184-351 ms and 44.8 MB; as one range under
   0.1 ms and nothing). Register evenly spaced import tables as ranges. A range has at
   most 2^32 - 1 points; a guest call at most 2^20 stack words. The per-point record of a
