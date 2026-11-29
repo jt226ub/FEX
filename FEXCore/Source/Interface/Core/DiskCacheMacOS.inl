@@ -46,7 +46,8 @@ namespace {
   // 8: round 4 task A1: with scalar ordering, stack accesses (RSP as base; push, pop,
   //    call, ret, enter, leave) are acquire loads and release stores; with vector ordering,
   //    vector accesses through RSP and movntdqa/vmovntdqa loads are ordered too.
-  constexpr uint32_t PortCacheRevision = 8;
+  // 9: round 4 task A9: a DMB ISH on the failure path of lock cmpxchg/cmpxchg8b/cmpxchg16b.
+  constexpr uint32_t PortCacheRevision = 9;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
