@@ -689,9 +689,73 @@ namespace {
   // after its kill system call (exception class 0x15, SVC). A signal sent by another
   // thread or process interrupts this one at any point and the syndrome is whatever this
   // thread's last exception left, so the fault address is compared as well: a sent signal
-  // has si_addr 0 while a stale abort's address is usually not 0. The one case this
-  // misreads is a signal sent while the last exception was a fault at address 0; it is
-  // then treated as a fault.
+  // has si_addr 0 while a stale abort's address is usually not 0.
+  //
+  // But macOS gives a signal sent from another thread a fault address of 0 in the context
+  // while the syndrome stays whatever this thread took last, often a page fault (measured
+  // on the M6: ESR 0x92000007, FAR 0), so "stale abort, address 0" is common, and a sent
+  // SIGSEGV was taken for a guest access to address 0 in about 1 to 5 of 100 signals
+  // sent to a thread running a loop of loads and stores (round 4, A7;
+  // fexmac_library_test sent-segv-during-guest-code). For that case the instruction at
+  // pc decides: a real fault at address 0 needs an instruction that accesses address 0.
+  // An instruction abort or PC alignment fault needs pc itself to be 0 or misaligned, an
+  // SP alignment fault a misaligned sp; a data abort an instruction of the load/store
+  // class whose address can be 0: a literal (pc-relative) load cannot, a register-offset
+  // form is computed exactly, every other form addresses its base register plus less
+  // than 64K. Any other instruction there means the signal was sent. A signal sent while
+  // the thread executes a load or store whose base register is within 64K of 0 is still
+  // taken for a fault (not seen in the test).
+  bool IsLoadStoreAt(uint64_t PC, const ucontext_t* Context, bool* MayAddressZero) {
+    if (PC & 3) {
+      return false;
+    }
+    // The interrupted pc is code this thread was running, so it is mapped and readable
+    // (translated code is readable while executable).
+    const uint32_t Inst = *reinterpret_cast<const uint32_t*>(PC);
+    // Loads and stores: op0 (bits 28:25) = x1x0.
+    if ((Inst & 0x0A000000u) != 0x08000000u) {
+      return false;
+    }
+    const auto& SS = Context->uc_mcontext->__ss;
+    const auto Reg = [&](uint32_t N, bool SPForm) -> uint64_t {
+      if (N < 29) {
+        return SS.__x[N];
+      }
+      if (N == 29) {
+        return SS.__fp;
+      }
+      if (N == 30) {
+        return SS.__lr;
+      }
+      return SPForm ? SS.__sp : 0; // 31: sp as a base, xzr as an index
+    };
+    // Load register (literal): pc-relative, never address 0 from code at a non-zero pc.
+    if ((Inst & 0x3B000000u) == 0x18000000u) {
+      *MayAddressZero = false;
+      return true;
+    }
+    const uint64_t Base = Reg((Inst >> 5) & 31, true);
+    // Load/store register (register offset): base + extend(Xm) << (0 or size).
+    if ((Inst & 0x3B200C00u) == 0x38200800u) {
+      const uint64_t M = Reg((Inst >> 16) & 31, false);
+      const uint32_t Option = (Inst >> 13) & 7;
+      uint64_t Index = M;
+      if (Option == 2) {
+        Index = static_cast<uint32_t>(M); // uxtw
+      } else if (Option == 6) {
+        Index = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(M))); // sxtw
+      }
+      *MayAddressZero = false;
+      for (uint32_t Shift = 0; Shift <= 4; ++Shift) {
+        *MayAddressZero |= Base + (Index << Shift) == 0;
+      }
+      return true;
+    }
+    // Every other form: base plus an immediate of less than 64K either way (or none).
+    *MayAddressZero = Base < 0x10000 || Base > ~uint64_t(0) - 0x10000;
+    return true;
+  }
+
   bool IsSentSignal(const siginfo_t* Info, const ucontext_t* Context) {
     if (Info->si_code == SI_USER || Info->si_code == SI_QUEUE || Info->si_code == SI_TIMER || Info->si_code == SI_ASYNCIO ||
         Info->si_code == SI_MESGQ) {
@@ -705,7 +769,29 @@ namespace {
     if (!Abort) {
       return true;
     }
-    return reinterpret_cast<uint64_t>(Info->si_addr) != Context->uc_mcontext->__es.__far;
+    const uint64_t FAR = Context->uc_mcontext->__es.__far;
+    if (reinterpret_cast<uint64_t>(Info->si_addr) != FAR) {
+      return true;
+    }
+    if (FAR != 0) {
+      return false;
+    }
+    // Address 0: the ambiguous case above.
+    const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+    if (ExceptionClass == 0x20 || ExceptionClass == 0x21) {
+      return PC != 0;
+    }
+    if (ExceptionClass == 0x22) {
+      return (PC & 3) == 0;
+    }
+    if (ExceptionClass == 0x26) {
+      return (Context->uc_mcontext->__ss.__sp & 15) == 0;
+    }
+    bool MayAddressZero = false;
+    if (PC == 0 || !IsLoadStoreAt(PC, Context, &MayAddressZero)) {
+      return PC != 0;
+    }
+    return !MayAddressZero;
   }
 
   void SetDefaultAction(int Signal) {

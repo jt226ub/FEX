@@ -654,11 +654,11 @@ static void* SignalLaterThread(void* Arg) {
   struct timespec T = {0, 20 * 1000000L};
   nanosleep(&T, NULL);
   pthread_kill(S->Target, SIGSEGV);
-  while (!SignalSeen[0]) {
+  for (int i = 0; i < 250 && !SignalSeen[0]; ++i) {
     nanosleep(&T, NULL);
   }
   pthread_kill(S->Target, SIGUSR1);
-  while (!SignalSeen[1]) {
+  for (int i = 0; i < 250 && !SignalSeen[1]; ++i) {
     nanosleep(&T, NULL);
   }
   fexmac_thread_request_stop(S->Thread);
@@ -688,6 +688,9 @@ static void TestSignals(void) {
   pthread_create(&Sender, NULL, SignalLaterThread, &Later);
   const struct Results Baseline = BaselineFor(HostMode);
   const fexmac_stop Stop = RunInHostMode(Thread, HostMode, NULL, &Baseline, "signals");
+  printf("  signals: the run ended with reason %d (trap %u, signal %d, si_code %d, address 0x%llx), SIGSEGV handler ran %d\n", Stop.reason,
+         Stop.trap_number, Stop.signal, Stop.si_code, (unsigned long long)Stop.fault_address, SignalSeen[0]);
+  fflush(stdout);
   pthread_join(Sender, NULL);
   Check(Stop.reason == FEXMAC_STOP_REQUESTED, "signals: stopped on request (%d)", Stop.reason);
   Check(SignalSeen[0] && (SignalFPCR[0] & FPCR_MODE_MASK) == HostMode && (SignalFPCR[0] & 0x7) == 0,
