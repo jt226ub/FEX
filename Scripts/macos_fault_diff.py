@@ -384,6 +384,53 @@ def _final_review_cases():
 
 CASES += _final_review_cases()
 
+# From the final review of round 4 (review-r4-final/tools/x3.py): masked moves and gathers.
+# Masked-off lanes on an inaccessible or read-only page must neither fault nor be written
+# (the *-off cases do the access and then fault on a plain load); with a lane on there, the
+# access faults. At the fault, three are known to differ from x86 (fault_diff_known.txt):
+# a 256-bit masked load has written the low half of its destination, a masked store the
+# lanes before the faulting one, and a gather its completed elements without clearing
+# their mask bits; resuming is exact in each.
+def _masked_cases():
+    def setmask(reg, lanes, n=8, q=False):
+        out = ["mov rax, 0x8000000000000000"] if q else []
+        size = 8 if q else 4
+        for i in range(n):
+            value = ("rax" if i in lanes else "0") if q else ("0x80000000" if i in lanes else "0")
+            out.append("mov %s ptr [rdi+0x800+%d], %s" % ("qword" if q else "dword", i * size, value))
+        return "\n".join(out) + "\nvmovdqu %s, [rdi+0x800]" % reg
+    def gidx(vals):
+        return "\n".join("mov dword ptr [rdi+0x880+%d], %d" % (i * 4, v) for i, v in enumerate(vals)) + "\nvmovdqu ymm2, [rdi+0x880]"
+    then = "\nvmovdqu [rdi+0x900], ymm0\nFAULT: mov rcx, [r15]\nhlt"
+    C = [
+        ("msk-vmaskmovps-ld-off-none", setmask("ymm1", [0, 1, 2, 3]) + "\nvmaskmovps ymm0, ymm1, [r15-16]" + then, 0),
+        ("msk-vpmaskmovd-x-ld-off-none", setmask("xmm1", [0, 1], 4) + "\nvpmaskmovd xmm0, xmm1, [r15-8]" + then, 0),
+        ("msk-vmaskmovps-st-off-ro", setmask("ymm1", [0, 1, 2, 3]) + "\nvpcmpeqb ymm0, ymm0, ymm0\nvmaskmovps [r15-16], ymm1, ymm0\nFAULT: mov [r15], rcx\nhlt", 1),
+        ("msk-vmaskmovpd-st-all-off-ro", setmask("ymm1", [], 4, True) + "\nvmaskmovpd [r15], ymm1, ymm0\nFAULT: mov [r15], rcx\nhlt", 1),
+        ("msk-gather-off-none", setmask("ymm1", [0, 1, 2]) + "\n" + gidx([0, 4, 8, 0x4000, 0x4004, 0x4008, 0x400c, 0x4010]) +
+         "\nmov dword ptr [r15-16], 7\nvpgatherdd ymm0, [r15-16+ymm2], ymm1" + then, 0),
+        ("msk-vmaskmovps-ld-on-none", setmask("ymm1", [0, 1, 5]) + "\nFAULT: vmaskmovps ymm0, ymm1, [r15-16]\nhlt", 0),
+        ("msk-vmaskmovps-x-ld-on-none", setmask("xmm1", [0, 3], 4) + "\nFAULT: vmaskmovps xmm0, xmm1, [r15-8]\nhlt", 0),
+        ("msk-vmaskmovps-st-on-ro", setmask("ymm1", [0, 6]) + "\nvpcmpeqb ymm0, ymm0, ymm0\nFAULT: vmaskmovps [r15-16], ymm1, ymm0\nhlt", 1),
+        ("msk-vpmaskmovq-st-on-ro", setmask("ymm1", [1, 3], 4, True) + "\nvpcmpeqb ymm0, ymm0, ymm0\nFAULT: vpmaskmovq [r15-16], ymm1, ymm0\nhlt", 1),
+        ("msk-gather-on-none", setmask("ymm1", [0, 1, 2, 3, 4, 5, 6, 7]) + "\n" + gidx([0, 4, 8, 0x4000, 0x4004, 0x4008, 0x400c, 0x4010]) +
+         "\nFAULT: vpgatherdd ymm0, [r15-16+ymm2], ymm1\nhlt", 0),
+        ("msk-gather-on-none-first", setmask("ymm1", [0, 1, 2, 3, 4, 5, 6, 7]) + "\n" + gidx([0x4000, 0, 4, 8, 12, 0, 4, 8]) +
+         "\nFAULT: vpgatherdd ymm0, [r15-16+ymm2], ymm1\nhlt", 0),
+        ("msk-gatherq-on-none", setmask("ymm1", [0, 1, 2, 3], 4, True) + "\n" + gidx([0, 0, 8, 0, 0x4000, 0, 16, 0]) +
+         "\nFAULT: vpgatherqq ymm0, [r15-16+ymm2], ymm1\nhlt", 0),
+        ("msk-gather-x-on-none", setmask("xmm1", [0, 1, 2, 3], 4) + "\n" + gidx([0, 4, 0x4000, 8]) + "\nFAULT: vpgatherdd xmm0, [r15-16+xmm2], xmm1\nhlt", 0),
+        ("msk-maskmovdqu-ro", "pcmpeqb xmm1, xmm1\nmov rdi, r15\nFAULT: maskmovdqu xmm0, xmm1\nhlt", 1),
+        # Bytes masked off on the inaccessible page: maskmovdqu writes only selected bytes,
+        # so it must neither fault there nor touch them (it was a 16-byte load, blend, store).
+        ("msk-maskmovdqu-off-none", "pcmpeqb xmm1, xmm1\npsrldq xmm1, 8\nlea rdi, [r15-8]\nmaskmovdqu xmm0, xmm1\nFAULT: mov rcx, [r15]\nhlt", 0),
+        ("msk-maskmovq-off-none", "pcmpeqb mm1, mm1\npsrlq mm1, 32\nlea rdi, [r15-4]\nmaskmovq mm0, mm1\nemms\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ]
+    return C
+
+
+CASES += _masked_cases()
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the

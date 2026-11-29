@@ -736,8 +736,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               return false;
             }
             const std::string_view Name {TableInfo->Name};
+            // (Also the byte-masked stores through rdi, maskmovq and (v)maskmovdqu: final
+            // review of round 4, the flags at their fault were not the canonical ones.)
             return Name == "CALL" || Name == "RET" || Name == "PUSHF" || Name == "POPF" || Name == "IRET" || Name == "RETF" ||
-                   Name == "CALLF" || Name == "PUSHA" || Name == "POPA";
+                   Name == "CALLF" || Name == "PUSHA" || Name == "POPA" || Name == "MASKMOVQ" || Name == "MASKMOVDQU" ||
+                   Name == "VMASKMOVDQU";
           };
           MayFault = (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) || IsMemory(DecodedInfo->Dest) ||
                      IsMemory(DecodedInfo->Src[0]) || IsMemory(DecodedInfo->Src[1]) || IsMemory(DecodedInfo->Src[2]) || ImplicitStack();

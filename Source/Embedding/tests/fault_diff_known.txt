@@ -17,3 +17,11 @@ fxsave-cross-ro        at-fault   # fxsave across a page: written in parts (x86 
 # (Since the final review of round 4 the 80-bit x87 store writes its upper 2 bytes first,
 # and enter with nesting and a far call probe their slots with an atomic add of 0 before
 # writing: their entries are gone.)
+# Masked moves and gathers at a fault (final review of round 4; also on macos/v1). Running
+# again gives x86's result in each.
+msk-vmaskmovps-ld-on-none at-fault  # 256-bit masked load: its low half is already in the destination
+msk-vmaskmovps-st-on-ro   at-fault  # masked store: the lanes before the faulting one are written
+msk-vpmaskmovq-st-on-ro   at-fault  # the same, qword lanes
+msk-gather-on-none        at-fault  # gather: completed elements written but their mask bits not cleared (x86 clears them)
+msk-gatherq-on-none       at-fault  # the same, vpgatherqq
+msk-gather-x-on-none      at-fault  # the same, 128-bit
