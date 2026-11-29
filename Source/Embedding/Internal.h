@@ -167,6 +167,9 @@ public:
   // changing the state it applies. BlockSignals false: the caller has blocked the
   // asynchronous signals already (WithCodeLocked, SetLimit).
   int Apply(uint64_t HostPageAddress, bool BlockSignals = true);
+  // The same for [Start, End) (host pages), one mprotect per run of equal protection; the
+  // caller has blocked the asynchronous signals.
+  int ApplyRange(uint64_t Start, uint64_t End);
   void BeginChange() {
     Appliers.fetch_add(1, std::memory_order_seq_cst);
   }

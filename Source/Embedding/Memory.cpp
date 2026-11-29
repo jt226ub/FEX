@@ -214,6 +214,53 @@ int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
   return Result;
 }
 
+int GuestMemory::ApplyRange(uint64_t Start, uint64_t End) {
+  // As Apply, for many host pages at once (a large limit): every page's lock is taken in
+  // address order (single-page appliers never wait while holding one, and every
+  // multi-page applier takes them in the same order, so nobody waits for ever), each
+  // page's protection computed under its lock, and runs of equal protection applied with
+  // one mprotect each. The caller has blocked the asynchronous signals.
+  ProtectionChanges.fetch_add(1, std::memory_order_seq_cst);
+  if (!InFaultHandling()) {
+    while (Emulations.load(std::memory_order_seq_cst) != 0) {
+      sched_yield();
+    }
+  }
+#ifdef FEXMAC_TESTING
+  const bool UseLock = !TestApplyNoLock.load();
+#else
+  constexpr bool UseLock = true;
+#endif
+  for (uint64_t Page = Start; Page < End && UseLock; Page += HostPage) {
+    uint32_t* Lock = PageLock(Page);
+    uint32_t Free = 0;
+    while (Lock && !__atomic_compare_exchange_n(Lock, &Free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      Free = 0;
+      sched_yield();
+    }
+  }
+  int Result = 0;
+  uint64_t RunStart = Start;
+  int RunProt = -1;
+  for (uint64_t Page = Start; Page <= End; Page += HostPage) {
+    const int Prot = Page < End ? HostProtection(Page) : -2;
+    if (Prot != RunProt) {
+      if (RunProt >= 0 && ::mprotect(reinterpret_cast<void*>(RunStart), Page - RunStart, RunProt) != 0) {
+        Result = -1;
+      }
+      RunStart = Page;
+      RunProt = Prot;
+    }
+  }
+  for (uint64_t Page = Start; Page < End && UseLock; Page += HostPage) {
+    if (uint32_t* Lock = PageLock(Page)) {
+      __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
+    }
+  }
+  ProtectionChanges.fetch_sub(1, std::memory_order_seq_cst);
+  return Result;
+}
+
 bool GuestMemory::SetPages(uint64_t Address, uint64_t Size, uint8_t Value) {
   for (uint64_t Page = Address; Page < Address + Size; Page += GuestPage) {
     uint8_t* Chunk = this->Chunk(Page, true);
@@ -1074,9 +1121,9 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
   for (uint64_t Page = Address; Page < Address + Size; Page += GuestMemory::HostPage) {
     Readability |= (Memory.HostBits(Page) & GuestMemory::HostLimitNoRead) != 0;
     Memory.SetHostBits(Page, Set, Clear);
-    if (Memory.Apply(Page, false) != 0) {
-      Result = FEXMAC_ERROR_UNSUPPORTED;
-    }
+  }
+  if ((Size == GuestMemory::HostPage ? Memory.Apply(Address, false) : Memory.ApplyRange(Address, Address + Size)) != 0) {
+    Result = FEXMAC_ERROR_UNSUPPORTED;
   }
   Memory.EndChange();
   pthread_sigmask(SIG_SETMASK, &Old, nullptr);

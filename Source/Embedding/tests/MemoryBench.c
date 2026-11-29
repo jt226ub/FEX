@@ -7,12 +7,13 @@
  * against the same round trip in native code with a raw mprotect. Prints the median and
  * a 95% interval of the mean over the trials. No assertion on timing.
  *
- *   fexmac_memory_bench [trials]
+ *   fexmac_memory_bench [trials]       (runs at user-interactive QoS)
  */
 #include "fexmac.h"
 
 #include <math.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,9 +27,7 @@
 #define GB (1ull << 30)
 
 static uint64_t Now(void) {
-  struct timespec T;
-  clock_gettime(CLOCK_MONOTONIC, &T);
-  return (uint64_t)T.tv_sec * 1000000000ull + (uint64_t)T.tv_nsec;
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 static int Compare(const void* A, const void* B) {
   const double X = *(const double*)A, Y = *(const double*)B;
@@ -129,6 +128,8 @@ static void* Spinner(void* Arg) {
 
 int main(int argc, char** argv) {
   const int Trials = argc > 1 ? atoi(argv[1]) : 31;
+  /* User-interactive QoS: on the M6 this is what reaches the Super cores (round 3 core map). */
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   double* V = calloc((size_t)Trials, sizeof(double));
   struct sigaction Action;
   memset(&Action, 0, sizeof(Action));
@@ -180,11 +181,13 @@ int main(int argc, char** argv) {
       const uint64_t Size = Big1 ? GB : P16K;
       for (int i = 0; i < Trials; ++i) {
         const uint64_t S = Now();
-        fexmac_memory_changed(Context, Address, Size);
-        V[i] = (Now() - S) / 1000.0;
+        for (int k = 0; k < 100; ++k) {
+          fexmac_memory_changed(Context, Address, Size);
+        }
+        V[i] = (Now() - S) / 1000.0 / 100;
         fexmac_memory_changed_wait(Context);
       }
-      snprintf(Name, sizeof(Name), "fexmac_memory_changed, %s%s", Big1 ? "1GB" : "1 page", Suffix);
+      snprintf(Name, sizeof(Name), "fexmac_memory_changed (mean of 100 calls), %s%s", Big1 ? "1GB" : "1 page", Suffix);
       Report(Name, V, Trials, "us");
       for (int i = 0; i < Trials; ++i) {
         const uint64_t S = Now();
