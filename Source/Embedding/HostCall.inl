@@ -587,9 +587,10 @@ FEXCore::ThunkedFunction* HostCallThunks::LookupThunk(const FEXCore::IR::SHA256S
 
 // ---- The registry ----
 
-// Bindings and the arrays of site tables. Test builds give each its own pages and unmap
-// them when freed, so that a read after an early free faults instead of reading stale
-// memory (hc-registry-binding-kept, hc-registry-old-table-kept).
+// Bindings and the arrays of site tables. Test builds give each its own pages and make
+// them inaccessible when freed (never unmapped, so the addresses are not reused), so that a
+// read after an early free faults instead of reading stale memory
+// (hc-registry-binding-kept, hc-registry-old-table-kept).
 namespace {
 #ifdef FEXMAC_TESTING
   size_t TestPages(size_t Bytes) {
@@ -603,7 +604,7 @@ namespace {
   }
   template<typename T>
   void FreeArray(T* P, size_t Count) {
-    ::munmap(P, TestPages(sizeof(T) * Count));
+    ::mprotect(P, TestPages(sizeof(T) * Count), PROT_NONE);
   }
   HostCallBinding* NewBinding(fexmac_host_fn Fn, void* UserData, uint32_t Index) {
     return new (NewArray<HostCallBinding>(1)) HostCallBinding {Fn, UserData, Index};
