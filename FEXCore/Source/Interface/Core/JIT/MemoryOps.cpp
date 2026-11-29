@@ -1262,9 +1262,23 @@ DEF_OP(VLoadVectorMasked) {
     // Move result.
     mov(Dst.Q(), TempDst.Q());
   }
+#ifdef __APPLE__
+  // macOS port (round 4 review): ordered like any vector load with vector ordering on
+  // (was plain): every element load before later accesses.
+  if (CTX->IsVectorAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+  }
+#endif
 }
 
 DEF_OP(VStoreVectorMasked) {
+#ifdef __APPLE__
+  // macOS port (round 4 review): ordered like any vector store with vector ordering on
+  // (was plain): every earlier access before the element stores.
+  if (CTX->IsVectorAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISH);
+  }
+#endif
   const auto Op = IROp->C<IR::IROp_VStoreVectorMasked>();
   const auto OpSize = IROp->Size;
 
@@ -1578,6 +1592,13 @@ DEF_OP(VLoadVectorGatherMasked) {
     Emulate128BitGather(IROp->Size, IROp->ElementSize, Dst, IncomingDst, BaseAddr, VectorIndexLow, VectorIndexHigh, MaskReg,
                         VectorIndexSize, DataElementOffsetStart, IndexElementOffsetStart, OffsetScale, Op->AddrSize, Op->MaskAllOnes);
   }
+#ifdef __APPLE__
+  // macOS port (round 4 review): ordered like any vector load with vector ordering on
+  // (was plain): every element load before later accesses.
+  if (CTX->IsVectorAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+  }
+#endif
 }
 
 DEF_OP(VLoadVectorGatherMaskedQPS) {
@@ -1665,6 +1686,13 @@ DEF_OP(VLoadVectorGatherMaskedQPS) {
     Emulate128BitGather(IR::OpSize::i128Bit, IR::OpSize::i32Bit, Dst, IncomingDst, BaseAddr, VectorIndexLow, VectorIndexHigh, MaskReg,
                         IR::OpSize::i64Bit, 0, 0, OffsetScale, Op->AddrSize, Op->MaskAllOnes);
   }
+#ifdef __APPLE__
+  // macOS port (round 4 review): ordered like any vector load with vector ordering on
+  // (was plain): every element load before later accesses.
+  if (CTX->IsVectorAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+  }
+#endif
 }
 
 DEF_OP(VLoadVectorElement) {

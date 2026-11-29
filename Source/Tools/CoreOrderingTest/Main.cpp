@@ -427,6 +427,33 @@ struct Asm {
     U8(0x2A);
     Mem(X, Base, Disp);
   }
+  // pcmpeqd x, x (all ones) and pxor x, x (zero), x < 8.
+  void AllOnes(int X) {
+    U8(0x66); U8(0x0F); U8(0x76); U8(0xC0 | (X << 3) | X);
+  }
+  void Zero(int X) {
+    U8(0x66); U8(0x0F); U8(0xEF); U8(0xC0 | (X << 3) | X);
+  }
+  // vmaskmovps xmm, xmmMask, [base + disp32] (VEX.128.66.0F38 2C) and the store form
+  // vmaskmovps [base + disp32], xmmMask, xmm (2E); registers < 8, base < 8.
+  void VmaskmovpsLoad(int X, int Mask, int Base, int32_t Disp) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x2C);
+    U8(0x80 | (X << 3) | (Base & 7));
+    U32(Disp);
+  }
+  void VmaskmovpsStore(int Base, int32_t Disp, int Mask, int X) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x2E);
+    U8(0x80 | (X << 3) | (Base & 7));
+    U32(Disp);
+  }
+  // vpgatherdd xmm, [base + xmmIndex*1 + disp32], xmmMask (VEX.128.66.0F38.W0 90 /VSIB);
+  // registers < 8, base < 8. The mask is cleared by the instruction.
+  void Vpgatherdd(int X, int Base, int Index, int32_t Disp, int Mask) {
+    U8(0xC4); U8(0xE2); U8(((~Mask & 0xF) << 3) | 0x1); U8(0x90);
+    U8(0x84 | (X << 3));
+    U8((Index << 3) | (Base & 7));
+    U32(Disp);
+  }
   void VmovntdqaLoad(int Y, int Base, int32_t Disp) {
     U8(0xC4);
     U8(((~Y >> 3) & 1) << 7 | 1 << 6 | ((~Base >> 3) & 1) << 5 | 0x02);
@@ -718,6 +745,52 @@ std::vector<LitmusTest> MakeTests() {
   };
   Dekker("SB+mfence", "store buffering with mfence between store and load", false);
   Dekker("SB+lock", "store buffering with a locked instruction between store and load", true);
+
+  // From the independent review of round 4 (A9): the failing compare-exchange's OWN read is the
+  // observation. T0: store own slot; lock cmpxchg on the OTHER thread's slot with an
+  // expected value that never matches (fails whether it reads 0 or 1); rax = what it read.
+  // T1: store own slot, mfence, load T0's slot. x86: the locked read cannot pass the
+  // earlier store, so rax 0 and T1's load 0 is forbidden in every mode.
+  for (int V = 0; V < 3; ++V) {
+    static const char* Names[] = {"SB+cmpxchg-fail-read", "SB-sse+cmpxchg-fail-read", "SB-stos+cmpxchg-fail-read"};
+    static const char* Descs[] = {"scalar store, failing lock cmpxchg on the other's flag (its read observed)",
+                                  "movdqu store, failing lock cmpxchg on the other's flag (its read observed)",
+                                  "rep stosq store, failing lock cmpxchg on the other's flag (its read observed)"};
+    LitmusTest t {Names[V], Descs[V], D};
+    t.Reset = {D.X, D.X + 8, D.Y, D.Y + 8};
+    t.Body = [V](Asm& A, int Role) {
+      if (Role == 0) {
+        if (V == 1) {
+          A.MovdquLoad(0, R8, ConstFull);
+          A.MovdquStore(RBX, D.X, 0);
+        } else if (V == 2) {
+          A.Lea(RDI, RBX, D.X);
+          A.MovImm(RAX, 1);
+          A.MovImm(RCX, 1);
+          A.RepStosq();
+        } else {
+          A.StoreImm(RBX, D.X, 1);
+        }
+        A.MovImm(RAX, 5);
+        A.MovImm(RCX, 7);
+        A.LockCmpxchg(RBX, D.Y, RCX);
+        A.Store(R12, 0, RAX);
+      } else {
+        A.StoreImm(RBX, D.Y, 1);
+        A.Mfence();
+        A.Load(RAX, RBX, D.X);
+        A.Store(R12, 0, RAX);
+      }
+    };
+    t.Labels = TwoBitLabels;
+    t.Forbidden = {0};
+    t.Interleaved = {3};
+    t.Off = t.Scalar = Expect::Hold;
+    t.Classify = [](const uint64_t* R0, const uint64_t* R1) {
+      return (R0[0] ? 2 : 0) + (R1[0] ? 1 : 0);
+    };
+    T.push_back(std::move(t));
+  }
 
   // Round 4, task A9: a FAILING lock cmpxchg (and cmpxchg8b/16b) is still a locked
   // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG: "the processor
@@ -1329,6 +1402,24 @@ std::vector<LitmusTest> MakeTests() {
       A.Store(R12, 8, RDX);
     }
   }));
+  // MP-pop-flag (from the independent review of round 4; fails on macos/v1 with --tso on): the reader pops only the flag into a register, tests it, and then
+  // loads the data through an ordinary base.
+  T.push_back(Stack("MP-pop-flag", "reader pops the flag, tests it, loads the data normally", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Lea(RSP, RBX, D.Y);
+      A.PopReg(RAX);
+      A.Mov(RSP, RDI);
+      A.Test(RAX, RAX);
+      const size_t Z = A.JccFwd(CC_Z);
+      A.Bind(Z);
+      A.Load(RDX, RBX, D.X);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
   {
     // The data and the flag are return addresses, pushed by two calls.
     auto t = Stack("MP-call", "message passing, writer's two calls push data and flag (return addresses)", [=](Asm& A, int Role) {
@@ -1448,6 +1539,91 @@ std::vector<LitmusTest> MakeTests() {
     };
     T.push_back(std::move(t));
   }
+  // Round 4 review: masked moves and gathers (AVX), which were plain with every ordering
+  // setting on (VLoadVectorMasked, VStoreVectorMasked, VLoadVectorGatherMasked in the JIT).
+  {
+    auto t = Stack("MP-vmaskmov-ld", "message passing, scalar stores, reader's vmaskmovps loads of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.X + 8, RAX);
+        A.Store(RBX, D.Y, RAX);
+        A.Store(RBX, D.Y + 8, RAX);
+      } else {
+        A.AllOnes(2);
+        A.VmaskmovpsLoad(1, 2, RBX, D.Y);
+        A.VmaskmovpsLoad(3, 2, RBX, D.X);
+        A.MovdquStore(R12, 0, 1);
+        A.MovdquStore(R12, 16, 3);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = Stack("MP-vmaskmov-st", "message passing, writer's vmaskmovps stores of data and flag, scalar loads", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovdquLoad(0, R8, ConstFull);
+        A.AllOnes(2);
+        A.VmaskmovpsStore(RBX, D.X, 2, 0);
+        A.VmaskmovpsStore(RBX, D.Y, 2, 0);
+      } else {
+        A.Load(RAX, RBX, D.Y);
+        A.Load(RDX, RBX, D.X + 8);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = Stack("MP-vpgather", "message passing, scalar stores, reader's vpgatherdd of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.Y, RAX);
+      } else {
+        A.Zero(1);
+        A.AllOnes(2);
+        A.Vpgatherdd(4, RBX, 1, D.Y, 2);
+        A.AllOnes(2);
+        A.Vpgatherdd(5, RBX, 1, D.X, 2);
+        A.MovdquStore(R12, 0, 4);
+        A.MovdquStore(R12, 16, 5);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  // Round 4 review: rep cmps loaded its RSI side with a plain load (the RDI side was
+  // ordered). The reader compares the flag (through rsi) with a constant 1 by repe cmpsq
+  // (rcx 1), then loads the data.
+  T.push_back(Stack("MP-repcmps-rsi", "message passing, reader's repe cmpsq reads the flag through rsi, then the data", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.MovImm(RAX, 0);
+      A.MovImm(RCX, 1);
+      A.Lea(RSI, RBX, D.Y);
+      A.Lea(RDI, R8, ConstOne);
+      A.U8(0xF3);
+      A.U8(0x48);
+      A.U8(0xA7); /* repe cmpsq */
+      A.U8(0x0F);
+      A.U8(0x94);
+      A.U8(0xC0); /* sete al */
+      A.Load(RDX, RBX, D.X);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
   {
     auto t = Stack("MP-vmovntdqa", "message passing, scalar stores, reader's 32-byte vmovntdqa loads of flag and data", [=](Asm& A, int Role) {
       if (Role == 0) {

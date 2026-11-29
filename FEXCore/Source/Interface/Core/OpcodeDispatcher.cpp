@@ -175,23 +175,30 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
 
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
 
+  // Every pop first, then the state changes, so that a fault on a later pop leaves the
+  // guest state as before the instruction (macOS embedding library: restartable guest
+  // faults; round 4 review: with ordered stack accesses the 64-bit form reported the
+  // popped rsp when the SS pop faulted).
   // RIP (64/32/16 bits)
   auto NewRIP = Pop(GPRSize, SP);
   // CS (lower 16 used)
   auto NewSegmentCS = Pop(GPRSize, SP);
-  _StoreContextGPR(OpSize::i16Bit, NewSegmentCS, offsetof(FEXCore::Core::CPUState, cs_idx));
-  UpdatePrefixFromSegment(NewSegmentCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX);
-
   // eflags (lower 16 used)
-  SetPackedRFLAG(false, Pop(GPRSize, SP));
-
+  auto NewFlags = Pop(GPRSize, SP);
+  Ref NewRSP {};
+  Ref NewSegmentSS {};
   if (Is64BitMode) {
     // RSP and SS only happen in 64-bit mode or if this is a CPL mode jump!
     // FEX doesn't support a CPL mode switch, so don't need to worry about this on 32-bit
-    StoreGPRRegister(X86State::REG_RSP, Pop(GPRSize, SP));
+    NewRSP = Pop(GPRSize, SP);
+    NewSegmentSS = Pop(GPRSize, SP);
+  }
 
-    // ss
-    auto NewSegmentSS = Pop(GPRSize, SP);
+  _StoreContextGPR(OpSize::i16Bit, NewSegmentCS, offsetof(FEXCore::Core::CPUState, cs_idx));
+  UpdatePrefixFromSegment(NewSegmentCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX);
+  SetPackedRFLAG(false, NewFlags);
+  if (Is64BitMode) {
+    StoreGPRRegister(X86State::REG_RSP, NewRSP);
     _StoreContextGPR(OpSize::i16Bit, NewSegmentSS, offsetof(FEXCore::Core::CPUState, ss_idx));
     UpdatePrefixFromSegment(NewSegmentSS, FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX);
   } else {
@@ -1011,11 +1018,24 @@ void OpDispatchBuilder::CALLFARIndirectOp(OpcodeArgs) {
 
   auto NewRIP = GetRelocatedPC(Op);
 
+#ifdef __APPLE__
+  // Both pushes before rsp is written, so that a fault on the second leaves rsp as before
+  // the instruction (round 4 review; the first push's memory stays written at the fault,
+  // fault_diff_known.txt).
+  {
+    Ref SP = LoadGPRRegister(X86State::REG_RSP);
+    SP = PushValue(SrcSize, CurrentCS, SP);
+    SP = PushValue(SrcSize, NewRIP, SP);
+    StoreGPRRegister(X86State::REG_RSP, SP);
+    FlushRegisterCache();
+  }
+#else
   // Push the current CS
   Push(SrcSize, CurrentCS);
 
   // Push the return address.
   Push(SrcSize, NewRIP);
+#endif
 
   // Set up the new CSSegment.
   _StoreContextGPR(OpSize::i16Bit, NewSegmentCS, offsetof(FEXCore::Core::CPUState, cs_idx));
@@ -3162,6 +3182,18 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   const uint16_t AllocSpace = Value & 0xFFFF;
   const uint8_t Level = (Value >> 16) & 0x1F;
 
+#ifdef __APPLE__
+  // The stack pointer is carried in a value and rsp and rbp are written once, after the
+  // last access, so that a fault on a later push or nested load leaves the registers as
+  // before the instruction (macOS embedding library: restartable guest faults; round 4
+  // review). Memory already pushed stays written at the fault, as with other multi-part
+  // stores (fault_diff_known.txt); running again writes the same values.
+  Ref CurrentSP = LoadGPRRegister(X86State::REG_RSP);
+  const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
+    CurrentSP = this->PushValue(Size, Src, CurrentSP);
+    return CurrentSP;
+  };
+#else
   const auto PushValue = [&](IR::OpSize Size, Ref Src) -> Ref {
     auto OldSP = LoadGPRRegister(X86State::REG_RSP);
     auto NewSP = this->PushValue(Size, Src, OldSP);
@@ -3170,6 +3202,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
     StoreGPRRegister(X86State::REG_RSP, NewSP);
     return NewSP;
   };
+#endif
 
   auto OldBP = LoadGPRRegister(X86State::REG_RBP);
   auto NewSP = PushValue(OperandSize, OldBP);
@@ -3627,7 +3660,13 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
         auto Src1 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
+#ifdef __APPLE__
+        // Ordered like the RDI side (round 4 review: was a plain load with every ordering
+        // setting on; non-rep cmps already orders both).
+        auto Src2 = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
+#else
         auto Src2 = _LoadMemGPR(Size, Dest_RSI, Size);
+#endif
 
         // We'll calculate PF/AF after the loop, so use them as temporaries here.
         StoreRegister(Core::CPUState::PF_AS_GREG, false, Src1);

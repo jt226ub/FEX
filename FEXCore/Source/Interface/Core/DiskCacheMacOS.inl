@@ -53,7 +53,12 @@ namespace {
   //    (macos/wp-r4-ordering).
   // 10: the round 4 integration of both branches: a cache made by either branch at 8 or 9
   //    holds code without the other's change, so neither may be used.
-  constexpr uint32_t PortCacheRevision = 10;
+  // 10 (macos/wp-r4-ordering's own 10): round 4 review fixes: a failing compare-exchange
+  //    fences and then retries; masked vector loads/stores and gathers ordered under
+  //    vector ordering; rep cmps's rsi load ordered; undo records for iretq, enter and far
+  //    call.
+  // 11: the integration of those fixes with the integration branch's 10.
+  constexpr uint32_t PortCacheRevision = 11;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

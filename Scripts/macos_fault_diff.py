@@ -271,6 +271,46 @@ CASES += [
     ("zero-cmpxchg8b-0x10", "mov esi, 0x10\nFAULT: lock cmpxchg8b [rsi]\nhlt", 0, False),
 ]
 
+# From the independent review of round 4 task A1 (round1-work/review-r4-A-ord): stack
+# forms with several pops or pushes faulting part-way (iretq, retfq, enter with nesting,
+# far call), 16-bit and rsp-based forms, pop rsp, push rsp, and failing lock cmpxchg of
+# every width on a read-only page.
+CASES += [
+    ("rv-enter-nest-load-none", "lea rbp, [r15+16]\nFAULT: enter 16, 3\nhlt", 0),
+    ("rv-enter-l1-push2-ro", "lea rsp, [r15+0x4008]\nFAULT: enter 16, 1\nhlt", 1),
+    ("rv-enter-l2-push3-ro", "lea rsp, [r15+0x4010]\nlea rbp, [r15+0x4100]\nFAULT: enter 16, 2\nhlt", 1),
+    ("rv-enter16-l1-push2-ro", "lea rsp, [r15+0x4002]\nFAULT: data16 enter 16, 1\nhlt", 1),
+    # (The review's 32-bit form, call fword ptr, pushes two 4-byte values that both fit, and
+    # then faults fetching at its target 0x1000, as x86 does: not a push fault. With REX.W
+    # the pushes are 8 bytes and the second faults.)
+    ("rv-callfar64-push2-ro", "lea rsp, [r15+0x4008]\nmov dword ptr [rdi], 0x1000\nmov word ptr [rdi+4], 0x33\nFAULT: rex64 call fword ptr [rdi]\nhlt", 1, False),
+    ("rv-retfq-pop2-none", "lea rsp, [r15-8]\nFAULT: .byte 0x48, 0xcb\nhlt", 0, False),
+    ("rv-iretq-pop5-none", "lea rsp, [r15-32]\nFAULT: iretq\nhlt", 0, False),
+    ("rv-ret16-cross-none", "lea rsp, [r15-4]\nFAULT: ret 16\nhlt", 0, False),
+    ("rv-push16-cross-ro", "lea rsp, [r15+1]\nFAULT: push ax\nhlt", 1),
+    ("rv-pop16-cross-none", "lea rsp, [r15-1]\nFAULT: pop ax\nhlt", 0),
+    ("rv-pushmem-rspbase-none", "lea rsp, [r15-8]\nFAULT: push qword ptr [rsp+8]\nhlt", 0),
+    ("rv-pushmem-cross-none", "FAULT: push qword ptr [r14]\nhlt", 0),
+    ("rv-poprsp-none", "lea rsp, [r15]\nFAULT: pop rsp\nhlt", 0),
+    ("rv-poprsp-cross-none", "lea rsp, [r15-4]\nFAULT: pop rsp\nhlt", 0),
+    ("rv-pushrsp-ro", "lea rsp, [r15+8]\nFAULT: push rsp\nhlt", 1),
+    ("rv-callind-rsp-none", "lea rsp, [r15-8]\nFAULT: call qword ptr [rsp+8]\nhlt", 0, False),
+    ("rv-popf-cross-none", "lea rsp, [r15-4]\nstc\nFAULT: popfq\nhlt", 0),
+    ("rv-pushfs-ro", "lea rsp, [r15+8]\nFAULT: push fs\nhlt", 1),
+    ("rv-popfs-none", "lea rsp, [r15]\nFAULT: pop fs\nhlt", 0),
+    ("rv-popmem-rsp-cross-ro", "lea rsp, [r15-0x10]\nFAULT: pop qword ptr [rsp+4]\nhlt", 1),
+    ("rv-popmem-loadfault-none", "lea rsp, [r15]\nFAULT: pop qword ptr [rdi]\nhlt", 0),
+    ("rv-cmpxchg-fail-ro", "mov rax, 1\nFAULT: lock cmpxchg [r15], rbx\nhlt", 1),
+    ("rv-cmpxchg8-fail-ro", "mov al, 1\nFAULT: lock cmpxchg byte ptr [r15], bl\nhlt", 1),
+    ("rv-cmpxchg16-fail-ro", "mov ax, 1\nFAULT: lock cmpxchg word ptr [r15], bx\nhlt", 1),
+    ("rv-cmpxchg32-fail-ro", "mov eax, 1\nFAULT: lock cmpxchg dword ptr [r15], ebx\nhlt", 1),
+    ("rv-cmpxchg-fail-cross-ro", "mov rax, 1\nFAULT: lock cmpxchg [r14], rbx\nhlt", 1),
+    ("rv-cmpxchg-fail-rsp-ro", "lea rsp, [r15]\nmov rax, 1\nFAULT: lock cmpxchg [rsp], rbx\nhlt", 1),
+    ("rv-cmpxchg16b-fail-ro", "xor eax, eax\nxor edx, edx\nFAULT: lock cmpxchg16b [r15]\nhlt", 1),
+    ("rv-cmpxchg8b-fail-ro", "xor eax, eax\nxor edx, edx\nFAULT: lock cmpxchg8b [r15]\nhlt", 1),
+    ("rv-cmpxchg-nolock-fail-ro", "mov rax, 1\nFAULT: cmpxchg [r15], rbx\nhlt", 1),
+]
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the

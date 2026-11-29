@@ -300,6 +300,9 @@ namespace {
     if (Undo & FEXCore::Core::CPUState::UNDO_RSP) {
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = Frame->State.UndoRSP;
     }
+    if (Undo & FEXCore::Core::CPUState::UNDO_RBP) {
+      Frame->State.gregs[FEXCore::X86State::REG_RBP] = Frame->State.UndoRBP;
+    }
     Frame->State.UndoMask = 0;
     Frame->InSyscallInfo = 0;
   }

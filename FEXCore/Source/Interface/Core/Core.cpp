@@ -795,6 +795,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           if (Name == "POP" && IsMemoryDest() && X86Tables::OperandUsesGPR(DecodedInfo->Dest, X86State::REG_RSP)) {
             UndoMask |= Core::CPUState::UNDO_RSP;
           }
+          // Several stack accesses, any of which can fault, with registers written in
+          // between or allocated into their guest registers early (round 4 review: iretq,
+          // enter with nesting, far call): the state before the instruction is restored.
+          if (Name == "IRET") {
+            UndoMask |= Core::CPUState::UNDO_RSP | Core::CPUState::UNDO_FLAGS | Core::CPUState::UNDO_PFAF;
+          } else if (Name == "ENTER") {
+            UndoMask |= Core::CPUState::UNDO_RSP | Core::CPUState::UNDO_RBP;
+          } else if (Name == "CALLF") {
+            UndoMask |= Core::CPUState::UNDO_RSP;
+          }
         }
         if (MayFault) {
           if (SawX87) {

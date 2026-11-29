@@ -713,11 +713,20 @@ have). This rested on the chip: the D0 review's native probe saw no store pass a
 `casal` in about 500 million tries on this M6, and the new litmus tests (`SB+cmpxchg-fail`,
 `SB+cmpxchg-fail-line`, `SB+cmpxchg8b-fail`, `SB+cmpxchg16b-fail`, `SB+lock-or0`,
 `SB+lock-add0`, `SB-sse+cmpxchg-fail`, `SB-sse+cmpxchg16b-fail`, `SB-sse+lock-or0`) hold with
-and without a fence in every mode, so they show nothing about the fence on this machine. Now,
-macOS only, the JIT compares the old value with the expected one in scratch registers
-(the flags are untouched) and executes `dmb ish` when they differ; `fexmac_hook_test
-cas-fail-fence-code` checks the translation for it (0 of 3 on `macos/v1`, 3 of 3 now).
-Code-cache port revision 9 on the branch (10 after the round 4 integration). The other locked forms (`xadd`, `xchg`, `lock
+and without a fence in every mode, so they show nothing about the fence on this machine. A
+barrier placed only after the failing `casal` would still not order an earlier non-release
+store before the compare-exchange's own read (the review of round 4; `SB+cmpxchg-fail-read`,
+`SB-sse+cmpxchg-fail-read`, `SB-stos+cmpxchg-fail-read` observe that read: 0 in 100 million
+on this M6 either way). Now, macOS only, the JIT compares the old value with the expected one
+(scratch registers for `cmpxchg`, the result registers themselves for `cmpxchg8b`/`16b`; the
+flags are untouched) and when they differ executes `dmb ish` and the compare-and-swap once
+more, whose result (value, flags, and the store if it succeeds now, an outcome x86 allows as
+the instruction is atomic at that moment) is the instruction's. `fexmac_hook_test
+cas-fail-fence-code` checks that exact failure path in the translation (it fails on
+`macos/v1`, on the earlier fence-after-only form and on a mutant that fences on success).
+Cost in a native contended lock (`caslock.c`, user-interactive QoS, 20 rounds, medians): pure
+compare-and-swap spinning 0.97 of no fence, test-and-test-and-set 0.71 (the review measured
+the fence-after form at 1.02 and 1.04, both intervals including 1). Code-cache port revision 10 on the branch (11 after the round 4 integration). The other locked forms (`xadd`, `xchg`, `lock
 add/adc/sub/sbb/or/and/xor/inc/dec/not`, `lock bts/btr/btc`, and the fence idioms `lock or
 [m], 0` and `lock add [m], 0`) are LSE atomic memory operations (`ldaddal`, `swpal`,
 `ldsetal`, `ldclral`, `ldeoral`), which always write, also when the value does not change, so
@@ -1668,8 +1677,18 @@ names.
   sent-segv-during-guest-code`).
 - **Fixed: a failing `lock cmpxchg`, `cmpxchg8b` or `cmpxchg16b` was not a full fence**
   (since 1.0, upstream's code): it rested on this chip never letting a store pass a failing
-  `casal`; now fenced ("A failing `lock cmpxchg` is a full fence (round 4, task A9)";
-  `fexmac_hook_test cas-fail-fence-code`, which failed before).
+  `casal`; now a barrier and a second compare-and-swap ("A failing `lock cmpxchg` is a full
+  fence (round 4, task A9)"; `fexmac_hook_test cas-fail-fence-code`, which failed before).
+- **Fixed: masked vector loads and stores, gathers and `rep cmps`'s rsi load were plain with
+  every ordering setting on** (since 1.0, upstream's code; the review of round 4): ordered
+  now ("Known limits"; `MP-vmaskmov-*`, `MP-vpgather`, `MP-repcmps-rsi` failed before).
+- **Fixed: `iretq` whose SS pop faulted reported the popped rsp** (a regression of the
+  ordered stack forms, found by the review of round 4), **`enter` with nesting whose second
+  push faulted left rbp at the new frame** (since 1.0; the resumed run went wrong), and a
+  64-bit far call whose second push faulted left rsp 8 lower: the undo record covers them
+  (`rv-iretq-pop5-none`, `rv-enter-*`, `rv-callfar64-push2-ro` in the fault differential).
+  What remains: memory already pushed by `enter` or a far call is written at the fault
+  (`fault_diff_known.txt`, as for other multi-part stores).
 
 ## Known limits
 
@@ -1725,6 +1744,18 @@ Of memory ordering (criterion 5):
   before later stores. (Round 4 found no litmus test that tells this from x86, which allows
   the reorderings the plain store permits.) `movntdqa`/`vmovntdqa` loads, which x86 orders
   like any load on ordinary memory, are ordered since round 4.
+- `maskmovdqu`/`maskmovq` (byte-masked non-temporal stores) are plain too, as the other
+  non-temporal stores.
+- **Plain with every ordering setting on, still:** loads and stores of the x87 and SSE state
+  instructions among themselves (`fxsave`, `xsave`, `fnstenv`, `fldenv`, `fxrstor`,
+  `xrstor`: only bracketed by barriers under vector ordering; x86 defines no order inside
+  them); segment-descriptor loads (a host table, not guest memory); `rep movs`/`rep stos`
+  without string ordering, and `rep movs` element by element with `GUESTMEMORYALIASED`
+  likewise follows string ordering (the string class). Ordered since the review of round 4:
+  masked vector loads and stores (`vmaskmovps/pd`, `vpmaskmovd/q`) and the AVX2 gathers under
+  vector ordering (`MP-vmaskmov-ld`, `MP-vmaskmov-st`, `MP-vpgather` failed before), and the
+  rsi-side load of `rep cmps` under scalar ordering (`MP-repcmps-rsi` failed before);
+  `rep scas`, `lods`, `xlat` and non-rep `cmps` were already ordered.
 - Inside a range that has force-TSO metadata, every instruction not listed in it is
   translated without ordering (only the testing hook `fexmac_testing_force_tso` adds such
   ranges on macOS).
