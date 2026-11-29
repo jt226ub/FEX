@@ -20,6 +20,11 @@ for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
         k, parent, branch = stack[-1]; stack[-1]=(k,parent,not branch); keep = parent and not branch; continue
     if re.match(r'#\s*elif', t) and stack and stack[-1][0]=='A':
         sys.exit("elif in apple block: "+line)
+    # `#elif defined(__APPLE__)` after a non-Apple #if: the Apple branch is never taken
+    # off Apple (the check compiles on a Mac, where __APPLE__ is defined).
+    if re.fullmatch(r'#\s*elif\s+defined\s*\(?\s*__APPLE__\s*\)?', t) and stack and stack[-1][0]=='O':
+        if keep: out.append('#elif 0\n')
+        continue
     if re.match(r'#\s*endif', t) and stack:
         k, parent, _ = stack.pop()
         if k=='A': keep=parent; continue
