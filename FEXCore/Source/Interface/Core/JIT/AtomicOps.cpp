@@ -49,22 +49,30 @@ DEF_OP(CASPair) {
 #ifdef __APPLE__
     // macOS port (round 4, task A9): a failing cmpxchg8b/cmpxchg16b is still a locked
     // read-modify-write on x86, a full fence; a failing caspal writes nothing, so it is
-    // only an acquire load and an earlier store that is not a release could pass it. A
-    // full barrier on the failure path (the comparison neither sets the flags nor needs
-    // a register beyond the scratch ones; Expected0/1 are still intact here).
+    // only an acquire load: an earlier store that is not a release could pass it (and
+    // later loads could pass the earlier store). On failure: a full barrier, then the
+    // compare-and-swap again, whose result is the instruction's (if it succeeds now, that
+    // is an outcome x86 allows: the instruction is atomic at that moment). The comparison
+    // uses the result registers themselves (eor with the expected values, undone on the
+    // match path), since the scratch registers may hold the desired values; the flags are
+    // untouched (the IR computes them from the result afterwards).
     {
-      ARMEmitter::ForwardLabel Matched;
-      eor(ARMEmitter::Size::i64Bit, TMP1, CaspalDst0, Expected0);
-      eor(ARMEmitter::Size::i64Bit, TMP2, CaspalDst1, Expected1);
-      if (EmitSize == ARMEmitter::Size::i32Bit) {
-        orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
-        (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Matched);
-      } else {
-        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
-        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Matched);
-      }
+      const auto W = EmitSize;
+      ARMEmitter::ForwardLabel Failed, Matched, Done;
+      eor(W, CaspalDst0, CaspalDst0, Expected0);
+      eor(W, CaspalDst1, CaspalDst1, Expected1);
+      (void)cbnz(W, CaspalDst0, &Failed);
+      (void)cbz(W, CaspalDst1, &Matched);
+      (void)Bind(&Failed);
       dmb(ARMEmitter::BarrierScope::ISH);
+      mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
+      mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
+      (void)b(&Done);
       (void)Bind(&Matched);
+      eor(W, CaspalDst0, CaspalDst0, Expected0);
+      eor(W, CaspalDst1, CaspalDst1, Expected1);
+      (void)Bind(&Done);
     }
 #endif
 
@@ -128,10 +136,12 @@ DEF_OP(CAS) {
     // macOS port (round 4, task A9): a failing lock cmpxchg is still a locked
     // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG); a failing
     // casal writes nothing and is architecturally only an acquire load, so an earlier store
-    // that is not a release (vector, string or unordered stores) could be passed by a later
-    // load. A full barrier on the failure path. The comparison uses scratch registers and
-    // leaves the flags alone (the IR computes them after); TMP1 holds the old value
-    // shifted so that only the operand's bits are compared.
+    // that is not a release (vector, string or unordered stores) is ordered neither before
+    // its read nor before later loads. On failure: a full barrier, then the compare-and-swap
+    // again, whose result is the instruction's (a success now is an outcome x86 allows).
+    // The comparison uses scratch registers and leaves the flags alone (the IR computes them
+    // from the result afterwards); TMP1 holds the difference shifted so that only the
+    // operand's bits are compared.
     {
       const int Bits = IR::OpSizeAsBits(IROp->Size);
       mov(ARMEmitter::Size::i64Bit, TMP2, Expected);
@@ -143,6 +153,8 @@ DEF_OP(CAS) {
       }
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Matched);
       dmb(ARMEmitter::BarrierScope::ISH);
+      mov(ARMEmitter::Size::i64Bit, TMP2, Expected);
+      casal(SubEmitSize, TMP2, Desired, MemSrc);
       (void)Bind(&Matched);
       mov(EmitSize, Dst, TMP2.R());
     }
