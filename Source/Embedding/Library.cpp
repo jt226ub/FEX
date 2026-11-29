@@ -1562,8 +1562,12 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
 
   if (thread->StopRequested.exchange(0)) {
     // A stop requested while the thread was not running (or one that arrived as the last
-    // run ended): answer it before running anything.
+    // run ended): answer it before running anything. Writable again unless a request
+    // came meanwhile (its flag is stored before its page is protected).
     ProtectInterruptPage(thread, false);
+    if (thread->StopRequested.load() || thread->ResyncRequested.load()) {
+      ProtectInterruptPage(thread, true);
+    }
     thread->PendingStop = fexmac_stop {.struct_size = sizeof(fexmac_stop),
                                        .reason = FEXMAC_STOP_REQUESTED,
                                        .instruction_address = thread->Thread->CurrentFrame->State.rip};

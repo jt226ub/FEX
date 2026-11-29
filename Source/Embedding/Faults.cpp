@@ -90,10 +90,28 @@ extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacCodeW
   return {reinterpret_cast<uint64_t>(Thread->Thread->CurrentFrame), Thread->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA};
 }
 
+#ifdef FEXMAC_TESTING
+namespace fexmac {
+std::atomic<void (*)(fexmac_thread*)> TestFinishCodeWriteHook {};
+}
+#endif
+
 extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacFinishCodeWriteResume(fexmac_thread* Thread) {
   fexmac::FinishCodeWrite(Thread);
-  // Requests that arrived meanwhile keep the page read-only.
-  fexmac::ProtectInterruptPage(Thread, Thread->StopRequested.load() || Thread->ResyncRequested.load());
+  // The interrupt fault page was read-only for the single-instruction store's checks.
+  // Writable again first, then the requests looked at: a request (a stop, a resync) made
+  // in between stores its flag before it makes the page read-only, so it is seen here or
+  // its page stays read-only. (Read first, as before round 5, a request made between the
+  // read and the mprotect was lost: its read-only page was made writable.)
+  fexmac::ProtectInterruptPage(Thread, false);
+#ifdef FEXMAC_TESTING
+  if (auto Hook = fexmac::TestFinishCodeWriteHook.load()) {
+    Hook(Thread);
+  }
+#endif
+  if (Thread->StopRequested.load() || Thread->ResyncRequested.load()) {
+    fexmac::ProtectInterruptPage(Thread, true);
+  }
   return {reinterpret_cast<uint64_t>(Thread->Thread->CurrentFrame), Thread->Context->Delegator->GetConfig().AbsoluteLoopTopAddressFillSRA};
 }
 
@@ -1336,6 +1354,10 @@ void fexmac_testing_log_from_fault_handler(int enable) {
 
 void fexmac_testing_log(const char* message) {
   LogMan::Msg::IFmt("{}", message);
+}
+
+void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac_thread* thread)) {
+  fexmac::TestFinishCodeWriteHook.store(hook);
 }
 #endif
 

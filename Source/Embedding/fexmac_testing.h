@@ -130,6 +130,11 @@ FEXMAC_EXPORT void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page
 /* A deliberately broken protocol, to show the ownership test can fail: the page lock is
  * not taken (the computation and the mprotect of two appliers may interleave). */
 FEXMAC_EXPORT void fexmac_testing_apply_without_page_lock(int enable);
+/* Called (NULL to stop) where a thread, after a store to write-protected code has run as
+ * a single instruction, gives its interrupt fault page its write access back: between
+ * making it writable and looking at the requests. The hook may make a request (as
+ * another thread or a signal handler would at that moment). */
+FEXMAC_EXPORT void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac_thread* thread));
 
 #ifdef __cplusplus
 }

@@ -289,6 +289,9 @@ namespace {
     auto& Level = Thread->Levels.back();
     if (Thread->StopRequested.exchange(0)) {
       ProtectInterruptPage(Thread, false);
+      if (Thread->StopRequested.load() || Thread->ResyncRequested.load()) {
+        ProtectInterruptPage(Thread, true);
+      }
       return MakeStop(FEXMAC_STOP_REQUESTED, Frame->State.rip);
     }
     const uint64_t HostMode = ReadFPCR();
