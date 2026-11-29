@@ -752,6 +752,39 @@ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState
   Invalidate(Context, Thread, Start, Length);
 }
 
+// Until every thread of the context that is running translated code, other than Self, has
+// caught up with ChangeRequests value Target (SyncChanges at a safe point). With SyncSelf,
+// Self (a guest thread in ordinary context) catches up itself on every round, so that
+// two threads waiting for each other this way both make progress.
+void WaitForSafePoints(fexmac_context* Context, fexmac_thread* Self, uint64_t Target, bool SyncSelf) {
+  for (unsigned Round = 0;; ++Round) {
+    if (SyncSelf) {
+      SyncChanges(Self);
+    }
+    bool Waiting = false;
+    {
+      std::lock_guard Registry {RegistryMutex};
+      std::lock_guard ThreadsLock {Context->ThreadsMutex};
+      for (auto* Thread : Context->Threads) {
+        if (Thread != Self && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+            Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
+          Waiting = true;
+          break;
+        }
+      }
+    }
+    if (!Waiting) {
+      return;
+    }
+    if (Round < 64) {
+      sched_yield();
+    } else {
+      const timespec Pause {0, 20'000};
+      nanosleep(&Pause, nullptr);
+    }
+  }
+}
+
 #ifdef FEXMAC_TESTING
 void CallTestMarkHook(uint64_t Start, uint64_t Length) {
   if (auto Hook = TestMarkHook.load()) {
@@ -1809,30 +1842,8 @@ fexmac_result fexmac_memory_changed_wait(fexmac_context* context) {
   // Then every thread that is executing translated code passes a safe point. A thread
   // that is not (stopped, in its system call callback, in a host function: the caller
   // itself may be one) passes one before its next guest instruction.
-  auto* Current = GetCurrentThread();
-  for (unsigned Round = 0;; ++Round) {
-    bool Waiting = false;
-    {
-      std::lock_guard Registry {RegistryMutex};
-      std::lock_guard ThreadsLock {context->ThreadsMutex};
-      for (auto* Thread : context->Threads) {
-        if (Thread != Current && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
-            Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
-          Waiting = true;
-          break;
-        }
-      }
-    }
-    if (!Waiting) {
-      return FEXMAC_OK;
-    }
-    if (Round < 64) {
-      sched_yield();
-    } else {
-      const timespec Pause {0, 20'000};
-      nanosleep(&Pause, nullptr);
-    }
-  }
+  WaitForSafePoints(context, GetCurrentThread(), Target, false);
+  return FEXMAC_OK;
 }
 
 uint64_t fexmac_memory_unenforced_count(fexmac_context* context) {

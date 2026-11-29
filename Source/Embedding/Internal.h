@@ -442,6 +442,11 @@ struct fexmac_context {
   // Announcements made (raised after the range is in a slot) and the count of them that
   // ProcessChanges has handled (every translation of their ranges discarded).
   std::atomic<uint64_t> ChangeRequests {};
+  // The ChangeRequests value every thread running translated code must have caught up
+  // with before a page moved to byte checks (GuestMemory::HostSMCChecked) may lose its write
+  // protection: the change that discarded its translations without checks (Memory.cpp,
+  // ReleaseSMCChecked).
+  std::atomic<uint64_t> SMCReleaseTarget {};
   std::atomic<uint64_t> ChangesDone {};
   // Every thread handle of the context, newest first, linked through
   // fexmac_thread::NextInContext; handles are freed only with the context, so the
@@ -621,6 +626,7 @@ bool LimitForbids(const GuestMemory& Memory, uint64_t Address, bool Write);
 // code up anew: processes announced changes not yet processed and clears its call/return
 // stack if any change was announced since its last one. Cheap when there is none.
 void SyncChanges(fexmac_thread* Thread);
+void WaitForSafePoints(fexmac_context* Context, fexmac_thread* Self, uint64_t Target, bool SyncSelf);
 inline bool ChangesPending(fexmac_thread* Thread) {
   return Thread->ChangesSeen.load(std::memory_order_relaxed) != Thread->Context->ChangeRequests.load(std::memory_order_acquire);
 }
@@ -630,6 +636,7 @@ void ClearCallRetStack(fexmac_thread* Thread);
 // for translated code moves to byte checks, its translations are discarded (Memory.cpp).
 // Ordinary context, no lock held.
 void EnterMultiThreadedSMC(fexmac_context* Context);
+void RaiseSMCReleaseTarget(fexmac_context* Context);
 // The 2.4 entry points' work (Memory.cpp); the exported functions are in Library.cpp.
 fexmac_result NotifyChanged(fexmac_context* Context, uint64_t Address, uint64_t Size);
 fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size, uint32_t MaxProt);

@@ -136,6 +136,12 @@ FEXMAC_EXPORT void fexmac_testing_apply_without_page_lock(int enable);
  * another thread or a signal handler would at that moment). */
 FEXMAC_EXPORT void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac_thread* thread));
 
+/* Called inside the conversion of a context's write-protected code pages to byte checks
+ * when its second guest thread is created (Memory.cpp, EnterMultiThreadedSMC), after the
+ * pages are marked and before their translations are discarded, with the library's locks
+ * held. NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_smc_convert_hook(void (*hook)(void));
+
 #ifdef __cplusplus
 }
 #endif
