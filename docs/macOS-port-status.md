@@ -1029,8 +1029,8 @@ rewrites it while other threads may be running the same code:
   different instruction-cache lines, and no instruction synchronisation barrier is
   executed by the other thread) makes that load without the barrier.
 
-Each case affects at most one access per thread per patched instruction, once, and has not
-been observed. ARM guarantees concurrent modification only between B, BL, NOP, BRK, SVC,
+Each case affects at most one access per thread per patched instruction, once (round 4: shown
+in a native stress test when the pair straddles a 128-byte line; see below). ARM guarantees concurrent modification only between B, BL, NOP, BRK, SVC,
 HVC, SMC and ISB, so no order of writes fixes it. Two remedies were weighed. Patching a
 single `nop` into a branch to an out-of-line stub would be safe but needs stub space for
 every such access, a change to code generation. Leaving the instruction alone and
@@ -1046,11 +1046,24 @@ is: with every ordering setting on, the benchmark's `rep_movs` makes 241 million
 acquire/release accesses per run and went from 150 ms to 22.9 s (the headline +32% from that
 kernel alone). The stub remedy's steady-state code (a `nop` before every scalar acquire load,
 12 bytes of stub per access) showed no slowdown within this machine's noise (about ±4%); its
-misaligned path was not built. A native reproduction that rewrites a `nop; stlur` or
-`ldapur; nop` pair hundreds of millions of times while other threads execute it saw no
-barrier-less reordering (0 in 200 million tries over 450 million rewrites), while the same
-harness with the barrier-less form fixed in place saw 32 to 28,624 per 50 million: this chip
-has not shown the gap, which the architecture permits. Details: the umbrella's round 4
+misaligned path was not built. The gap is shown on this M6 (found by the review of round 4, reproduced):
+`Source/Tools/OrderingCostProbe/XModProbe.c` rewrites a `nop; stlur` or `ldapur; nop` pair
+between its original and patched forms while other threads execute it. With the pair across
+a 128-byte line (`straddle`), on Efficiency cores, the barrier-less mix happened: 2 in 300
+million tries on the load side (297 million rewrites) and 35 in 200 million on the store side
+(229 million rewrites); the review saw 4 in 300 million and 1 in 200 million. Controls: the
+straddled pair never rewritten, 0 in 200 million; the pair in the middle of a line and
+rewritten, 0 in about 230 million (rounds 4 and its review); the barrier-less form fixed in
+place, 486 and 17 per 50 million. So it is rare (about 1 per 10^7 to 10^8 rewrites in a stress
+test far harsher than the translator, which patches each instruction once, the first time a
+thread finds it misaligned) and needs the pair to straddle a line (about 1 in 32 translated
+pairs do), but it is real on this chip, not only permitted by the architecture. A partial
+mitigation that keeps pairs off line boundaries is possible but not small: blocks are
+compiled in a scratch buffer and copied into the shared code buffer at 16-byte alignment, so
+the code buffer and the cache loads would have to keep 128-byte alignment of every block (an
+average of 56 bytes of padding per block) plus a `nop` before about 1 in 32 pairs; it would
+close only the case shown, not what the architecture permits within a line (described for the
+owner, not done). Details: the umbrella's round 4
 report (tasks A1 and A8).
 
 ## Guest program and benchmark (criteria 7 and 8)
@@ -1791,8 +1804,9 @@ Of memory ordering (criterion 5):
 
 - **Known gap, for the owner to judge against criterion 5:** the misaligned back-patch is
   cross-modifying code that the architecture does not guarantee; at most one access per
-  thread per patched instruction, once, can miss its barrier. Never observed. Kept as
-  upstream's design ("x86 memory ordering between threads", "Known gap").
+  thread per patched instruction, once, can miss its barrier. Shown on the M6 in a native
+  stress test when the pair straddles a 128-byte line (round 4: about 1 in 10^7 to 10^8
+  rewrites); never seen in translated code. Kept as upstream's design ("x86 memory ordering between threads", "Known gap").
 - **`rep movs` through aliased mappings.** The copy paths judge overlap from the addresses;
   a destination that reaches the source's memory through a second mapping 1 to 64 bytes
   ahead of it in the copy's direction gives a result x86 does not: with string ordering
@@ -1861,10 +1875,11 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:
 
 - **Criterion 5 known gap** (above, the misaligned back-patch): the owner decides whether it
-  is accepted or needs one of the two remedies described. Round 4 measured both (task A8:
-  emulating every time makes `rep_movs` with every ordering setting on 156 times slower; the
-  stub remedy's steady-state code costs nothing measurable; no test on the M6 shows the gap)
-  and recommends the stub remedy for round 5.
+  is accepted or needs one of the two remedies described. Round 4 measured both (emulating
+  every time makes `rep_movs` with every ordering setting on 156 times slower; the stub
+  remedy's steady-state code costs nothing measurable) and showed the gap on the M6 in a
+  native stress test with the pair across a 128-byte line; it recommends the stub remedy for
+  round 5.
 - **Benchmark figures:** accept the PROVISIONAL figures or re-measure on a quieter
   machine (`python3 Scripts/macos_bench.py --loader build/Bin/FEXCoreBench --out
   bench-out --final --write-docs`, from a clean tree).
