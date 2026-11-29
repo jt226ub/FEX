@@ -638,8 +638,8 @@ static void TestLogCallback(void) {
  *  - SIGUSR1: the library has no handler for it; the kernel runs the embedder's handler
  *    directly, in whatever mode the interrupted code had (the guest's). Recorded here as
  *    the documented behaviour ("Floating-point mode" in the embedding document). */
-static volatile uint64_t SignalFPCR[2];
-static volatile int SignalSeen[2];
+static volatile uint64_t SignalFPCR[4];
+static volatile int SignalSeen[3];
 static void ChainedSegv(int Signal, siginfo_t* Info, void* Context) {
   (void)Signal;
   (void)Info;
@@ -651,6 +651,18 @@ static void Usr1(int Signal) {
   (void)Signal;
   SignalFPCR[1] = ReadFPCR();
   SignalSeen[1] = 1;
+}
+/* An embedder handler that uses fexmac_host_fp_mode_enter / _leave (2.2). */
+static volatile int SaveResults[2];
+static void Usr2(int Signal) {
+  (void)Signal;
+  fexmac_fp_mode_save Save;
+  fexmac_fp_mode_save_init(&Save);
+  SaveResults[0] = fexmac_host_fp_mode_enter(&Save);
+  SignalFPCR[2] = ReadFPCR();
+  SaveResults[1] = fexmac_host_fp_mode_leave(&Save);
+  SignalFPCR[3] = ReadFPCR();
+  SignalSeen[2] = 1 + (int)Save.active;
 }
 struct SignalLater {
   fexmac_thread* Thread;
@@ -668,6 +680,10 @@ static void* SignalLaterThread(void* Arg) {
   for (int i = 0; i < 250 && !SignalSeen[1]; ++i) {
     nanosleep(&T, NULL);
   }
+  pthread_kill(S->Target, SIGUSR2);
+  for (int i = 0; i < 250 && !SignalSeen[2]; ++i) {
+    nanosleep(&T, NULL);
+  }
   fexmac_thread_request_stop(S->Thread);
   return NULL;
 }
@@ -678,6 +694,7 @@ static void TestSignals(void) {
   A.sa_flags = SA_SIGINFO | SA_NODEFER;
   sigaction(SIGSEGV, &A, NULL);
   signal(SIGUSR1, Usr1);
+  signal(SIGUSR2, Usr2);
   fexmac_install_fault_handlers();
   fexmac_context* Context = CreateContext(NULL, NULL);
   uint8_t* Mem = SetupGuest();
@@ -707,11 +724,67 @@ static void TestSignals(void) {
          (unsigned long long)SignalFPCR[1], (unsigned long long)HostMode);
   Check(SignalSeen[1] && (SignalFPCR[1] & FPCR_MODE_MASK) == 0x01C00000ull,
         "SIGUSR1 (no library handler) runs in the interrupted guest code's mode, as documented: FPCR 0x%llx", (unsigned long long)SignalFPCR[1]);
+  Check(SignalSeen[2] == 2 && SaveResults[0] == FEXMAC_OK && SaveResults[1] == FEXMAC_OK, "SIGUSR2: fexmac_host_fp_mode_enter found guest code interrupted");
+  Check(SignalFPCR[2] == HostMode, "SIGUSR2 handler between fexmac_host_fp_mode_enter and _leave: FPCR 0x%llx, the host's 0x%llx exactly",
+        (unsigned long long)SignalFPCR[2], (unsigned long long)HostMode);
+  Check(SignalFPCR[3] == SignalFPCR[1], "after fexmac_host_fp_mode_leave: the interrupted guest code's FPCR again (0x%llx)", (unsigned long long)SignalFPCR[3]);
+  {
+    fexmac_fp_mode_save Save;
+    fexmac_fp_mode_save_init(&Save);
+    const uint64_t Before = ReadFPCR();
+    CheckResult(fexmac_host_fp_mode_enter(&Save), FEXMAC_OK, "fexmac_host_fp_mode_enter outside guest code");
+    Check(Save.active == 0 && ReadFPCR() == Before, "outside guest code it changes nothing");
+    CheckResult(fexmac_host_fp_mode_leave(&Save), FEXMAC_OK, "fexmac_host_fp_mode_leave outside guest code");
+    Save.struct_size = 4;
+    CheckResult(fexmac_host_fp_mode_enter(&Save), FEXMAC_ERROR_INVALID_ARGUMENT, "an unknown struct_size");
+    CheckResult(fexmac_host_fp_mode_enter(NULL), FEXMAC_ERROR_INVALID_ARGUMENT, "NULL");
+  }
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);
 }
 
+/* Sticky exception flags (FPSR: IOC 0, DZC 1, OFC 2, UFC 3, IXC 4, IDC 7). The guest's
+ * computations raise IXC, UFC and IDC; the host enters with no flag set, sees none in
+ * the callback, raises DZC there (1/0), and after the run must see exactly its own DZC,
+ * not the guest's flags. */
+static uint64_t ReadFPSR(void) {
+  uint64_t V;
+  __asm__ volatile("mrs %0, fpsr" : "=r"(V)::"memory");
+  return V;
+}
+static void WriteFPSR(uint64_t V) {
+  __asm__ volatile("msr fpsr, %0" ::"r"(V) : "memory");
+}
+static volatile float VZeroDivisor = 0.0f;
+static volatile float VQuotient;
+static uint64_t FlagsInCallback;
+static fexmac_syscall_action FlagSyscall(fexmac_thread* Thread, void* User) {
+  (void)Thread;
+  (void)User;
+  FlagsInCallback = ReadFPSR();
+  VQuotient = VOne / VZeroDivisor; /* the host's own DZC */
+  return FEXMAC_SYSCALL_RESUME;
+}
+static void TestStatusFlags(void) {
+  fexmac_install_fault_handlers();
+  fexmac_context* Context = CreateContext(FlagSyscall, NULL);
+  uint8_t* Mem = SetupGuest();
+  for (unsigned m = 0; m < MODE_COUNT; ++m) {
+    fexmac_thread* Thread = NewThread(Context, Mem, OFF_PLAIN, Modes[m].MXCSR);
+    WriteFPSR(0);
+    const fexmac_stop Stop = Run(Thread);
+    const uint64_t After = ReadFPSR();
+    Check(Stop.reason == FEXMAC_STOP_HALT, "%s: halted", Modes[m].Name);
+    Check((FlagsInCallback & 0x9F) == 0, "%s: no guest exception flag in the host's FPSR in the callback (0x%llx)", Modes[m].Name,
+          (unsigned long long)FlagsInCallback);
+    Check((After & 0x9F) == 0x2, "%s: after the run the host's FPSR has exactly its own DZC (0x%llx)", Modes[m].Name, (unsigned long long)After);
+    fexmac_thread_destroy(Thread);
+  }
+  fexmac_context_destroy(Context);
+}
+
 const struct Subtest FPModeSubtests[] = {
+  {"fp-status-flags", TestStatusFlags, 0, NULL, NULL, 0},
   {"fp-host-control", TestHostControl, 0, NULL, NULL, 0},
   {"fp-set-state-first-block", TestSetStateFirstBlock, 0, NULL, NULL, 0},
   {"fp-ldmxcsr-reentry", TestLdmxcsrAndReentry, 0, NULL, NULL, 0},

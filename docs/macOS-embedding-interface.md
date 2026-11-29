@@ -122,6 +122,18 @@ The header documents every function. The design decisions:
   for a guest in round-toward-zero with FTZ). Such a handler that does floating-point
   work must set FPCR itself (save it, set the host's mode, restore it before returning);
   the kernel restores the interrupted FPCR from the signal context on return either way.
+  Since the round 4 review, `fexmac_host_fp_mode_enter` / `fexmac_host_fp_mode_leave`
+  (2.2, with a `fexmac_fp_mode_save` the handler keeps on its stack;
+  async-signal-safe) do exactly that: between them FPCR and FPSR are the host's, after
+  leave the interrupted code's (`fp-signals`, with a real SIGUSR2 during guest code).
+  **Exception flags (FPSR)** are separated at the same points (review): the callbacks
+  and the code after the run see only the host's own sticky flags, not the IXC, UFC and
+  IDC the guest raised (`fp-status-flags`; before, the host saw 0x90 in the callback and
+  0x92 after). Cost: about +7 to +10 ns per system call round trip when the guest's mode
+  is the host's (40 to 47 to 50 ns), +4 ns when it differs (61 to 65 ns), Performance
+  cores, user-interactive, load about 11; Efficiency cores too noisy (minima +11 ns).
+  The guest never sees exception flags: MXCSR's status bits always read as 0 (an
+  upstream FEX limit; Rosetta 2 reports them).
   Tests: `fexmac_library_test fp-*` (each rounding mode, FTZ and DAZ separately, with a
   computation whose result differs in each; from two host modes).
 - **Logical CPU count (2.2, round 4 A2).** The guest is told the host's active logical

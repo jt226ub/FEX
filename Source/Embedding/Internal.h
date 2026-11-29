@@ -298,6 +298,10 @@ struct fexmac_thread {
   // thread's signal handlers.
   uint64_t GuestFPCR {};
   uint64_t HostFPCR {};
+  // The host's FPSR (sticky exception flags) while guest code runs: taken at the start of
+  // the run, updated with what the host raised in a callback, put back whenever the guest
+  // leaves. The guest's own flags are never read by the core (MXCSR's flags read as 0).
+  uint64_t HostFPSR {};
   std::atomic<bool> InGuestFPMode {};
 
   // The guest's logical CPU number (fexmac_config.guest_cpu_count), fixed at creation.
@@ -376,6 +380,14 @@ inline uint64_t ReadFPCR() {
 inline void WriteFPCR(uint64_t Value) {
   asm volatile("msr fpcr, %0" ::"r"(Value) : "memory");
 }
+inline uint64_t ReadFPSR() {
+  uint64_t Value;
+  asm volatile("mrs %0, fpsr" : "=r"(Value)::"memory");
+  return Value;
+}
+inline void WriteFPSR(uint64_t Value) {
+  asm volatile("msr fpsr, %0" ::"r"(Value) : "memory");
+}
 
 // FPCR mode bits for an MXCSR: RC (bits 13-14; 0 nearest, 1 down, 2 up, 3 toward zero)
 // to RMode (bits 22-23; 0 nearest, 1 up, 2 down, 3 toward zero), FZ (bit 15) to FZ (bit
@@ -390,6 +402,7 @@ inline uint64_t FPCRModeFromMXCSR(uint32_t MXCSR) {
 
 inline void EnterGuestFPMode(fexmac_thread* Thread) {
   Thread->HostFPCR = ReadFPCR();
+  Thread->HostFPSR = ReadFPSR();
   Thread->InGuestFPMode.store(true, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_seq_cst);
   WriteFPCR(Thread->GuestFPCR);
@@ -405,10 +418,16 @@ inline void LeaveGuestFPMode(fexmac_thread* Thread) {
   if (Current != Thread->HostFPCR) {
     WriteFPCR(Thread->HostFPCR);
   }
+  // The guest's sticky flags out of the host's FPSR (the guest cannot read them back).
+  if (ReadFPSR() != Thread->HostFPSR) {
+    WriteFPSR(Thread->HostFPSR);
+  }
   std::atomic_signal_fence(std::memory_order_seq_cst);
   Thread->InGuestFPMode.store(false, std::memory_order_relaxed);
 }
 inline void ResumeGuestFPMode(fexmac_thread* Thread) {
+  // Flags the host raised in the callback are the host's, kept for after the run.
+  Thread->HostFPSR = ReadFPSR();
   Thread->InGuestFPMode.store(true, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_seq_cst);
   if (ReadFPCR() != Thread->GuestFPCR) {
@@ -416,26 +435,43 @@ inline void ResumeGuestFPMode(fexmac_thread* Thread) {
   }
 }
 
+// Async-signal-safe (fexmac_host_fp_mode_enter uses it from embedder signal handlers):
+// a TSD read and register moves. In the scope, FPCR is the host's and FPSR the host's
+// flags as of the run's start (or last callback); at the end both are put back as they
+// were, so flags the scope's code raises are not kept.
+struct HostFPState {
+  uint64_t FPCR {}, FPSR {};
+  bool Restore {};
+};
+inline HostFPState EnterHostFPState() {
+  HostFPState State;
+  auto* Current = GetCurrentThread();
+  if (Current && Current->InGuestFPMode.load(std::memory_order_relaxed)) {
+    State.FPCR = ReadFPCR();
+    State.FPSR = ReadFPSR();
+    State.Restore = true;
+    WriteFPCR(Current->HostFPCR);
+    WriteFPSR(Current->HostFPSR);
+  }
+  return State;
+}
+inline void LeaveHostFPState(const HostFPState& State) {
+  if (State.Restore) {
+    WriteFPCR(State.FPCR);
+    WriteFPSR(State.FPSR);
+  }
+}
 class HostFPScope {
 public:
-  HostFPScope() {
-    auto* Current = GetCurrentThread();
-    if (Current && Current->InGuestFPMode.load(std::memory_order_relaxed)) {
-      Saved = ReadFPCR();
-      Restore = true;
-      WriteFPCR(Current->HostFPCR);
-    }
-  }
+  HostFPScope()
+    : State(EnterHostFPState()) {}
   ~HostFPScope() {
-    if (Restore) {
-      WriteFPCR(Saved);
-    }
+    LeaveHostFPState(State);
   }
   HostFPScope(const HostFPScope&) = delete;
   HostFPScope& operator=(const HostFPScope&) = delete;
 
 private:
-  uint64_t Saved {};
-  bool Restore {};
+  HostFPState State;
 };
 } // namespace fexmac

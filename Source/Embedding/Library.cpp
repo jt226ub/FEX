@@ -1464,6 +1464,33 @@ fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop) {
   return Result.reason == FEXMAC_STOP_NONE ? FEXMAC_ERROR_INTERNAL : FEXMAC_OK;
 }
 
+void fexmac_fp_mode_save_init(fexmac_fp_mode_save* save) {
+  if (save) {
+    memset(save, 0, sizeof(*save));
+    save->struct_size = sizeof(*save);
+  }
+}
+
+// Async-signal-safe: no lock, no allocation (EnterHostFPState).
+fexmac_result fexmac_host_fp_mode_enter(fexmac_fp_mode_save* save) {
+  if (!save || save->struct_size != sizeof(*save)) {
+    return FEXMAC_ERROR_INVALID_ARGUMENT;
+  }
+  const auto State = EnterHostFPState();
+  save->active = State.Restore;
+  save->fpcr = State.FPCR;
+  save->fpsr = State.FPSR;
+  return FEXMAC_OK;
+}
+
+fexmac_result fexmac_host_fp_mode_leave(const fexmac_fp_mode_save* save) {
+  if (!save || save->struct_size != sizeof(*save)) {
+    return FEXMAC_ERROR_INVALID_ARGUMENT;
+  }
+  LeaveHostFPState(HostFPState {.FPCR = save->fpcr, .FPSR = save->fpsr, .Restore = save->active != 0});
+  return FEXMAC_OK;
+}
+
 fexmac_result fexmac_thread_request_stop(fexmac_thread* thread) {
   // Async-signal-safe: no lock, no allocation. The store comes first so that the fault
   // the read-only page causes always finds the request.

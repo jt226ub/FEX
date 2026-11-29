@@ -558,10 +558,36 @@ FEXMAC_EXPORT void fexmac_stop_init(fexmac_stop* stop);
  * callback, a signal handler it chains to) runs with the FPCR this host thread had when it
  * called fexmac_thread_run, and that FPCR is back when fexmac_thread_run returns, however
  * the run ended. The guest's mode is kept for the next run as the guest left it (a
- * get_state / set_state of the unchanged state keeps it). A handler for a signal the
- * library does not handle (SIGALRM, SIGUSR1, ...) interrupting guest code runs in the
- * guest's mode: if it does floating-point work it must set FPCR itself and restore it. */
+ * get_state / set_state of the unchanged state keeps it). The host's sticky exception
+ * flags (FPSR) are kept apart the same way: the callbacks and the code after the run see
+ * only the flags the host raised (as of the run's start, plus those raised in earlier
+ * callbacks), never the guest's. The guest never sees exception flags at all: MXCSR's
+ * status bits (0 to 5) always read as 0 (stmxcsr, fxsave, get_state; an upstream FEX
+ * limit), whatever its arithmetic raised. A handler for a signal the library does not
+ * handle (SIGPROF, SIGUSR1, ...) interrupting guest code runs in the guest's mode: see
+ * fexmac_host_fp_mode_enter. */
 FEXMAC_EXPORT fexmac_result fexmac_thread_run(fexmac_thread* thread, fexmac_stop* stop);
+
+/* 2.2. Floating-point mode for an embedder's own signal handler. A handler for a signal
+ * the library does not own (SIGPROF, a garbage collector's suspend signal, SIGALRM, ...)
+ * that interrupts guest code runs with the guest's FPCR: its rounding and flush modes and
+ * the translator's AH and NEP bits, which also change what scalar SIMD instructions do
+ * with the other lanes and how FMIN/FMAX treat NaNs. Call fexmac_host_fp_mode_enter
+ * first in such a handler and fexmac_host_fp_mode_leave before it returns (or jumps
+ * out): in between, FPCR and FPSR are the host's as they were when the interrupted
+ * fexmac_thread_run started (or its last callback returned); after leave they are the
+ * interrupted code's again. When the signal did not interrupt guest code on this host
+ * thread, both do nothing. Async-signal-safe; also usable outside a handler. They nest
+ * if each enter has its own save. */
+typedef struct fexmac_fp_mode_save {
+  uint32_t struct_size; /* sizeof(fexmac_fp_mode_save), set by fexmac_fp_mode_save_init */
+  uint32_t active;      /* set by enter: 1 if it changed the mode */
+  uint64_t fpcr, fpsr;  /* the interrupted code's, for leave */
+} fexmac_fp_mode_save;
+FEXMAC_EXPORT void fexmac_fp_mode_save_init(fexmac_fp_mode_save* save);
+/* FEXMAC_ERROR_INVALID_ARGUMENT for NULL or an unknown struct_size, else FEXMAC_OK. */
+FEXMAC_EXPORT fexmac_result fexmac_host_fp_mode_enter(fexmac_fp_mode_save* save);
+FEXMAC_EXPORT fexmac_result fexmac_host_fp_mode_leave(const fexmac_fp_mode_save* save);
 
 /* Asks a thread to stop. May be called from any host thread, including from a signal
  * handler (it is async-signal-safe: an atomic store and an mprotect), and any number of

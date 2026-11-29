@@ -1627,8 +1627,11 @@ Of fault handling (criterion 4, met with documented limits):
   round 4, by the byte checks above.)
 - **Floating-point mode in signal handlers the library does not own.** A handler for an
   asynchronous signal (SIGALRM, SIGUSR1, a profiler's SIGPROF) that interrupts guest code
-  runs in the guest's FPCR mode, because the kernel delivers it straight to the
-  embedder's handler; it must set FPCR itself if it does floating-point work. Handlers the
+  runs in the guest's FPCR mode (AH and NEP included), because the kernel delivers it
+  straight to the embedder's handler; it must call `fexmac_host_fp_mode_enter` / `_leave`
+  (2.2) if it does floating-point work.
+- **The guest never sees exception flags:** MXCSR's status bits always read as 0 (upstream
+  FEX). The host's FPSR is kept apart from the guest's since the round 4 review. Handlers the
   library calls (chained SIGSEGV/SIGBUS handlers) run in the host's mode
   (`docs/macOS-embedding-interface.md`, "Floating-point mode at the boundary").
 - **A sent SIGSEGV or SIGBUS re-enters a chained handler** that is running, even one
