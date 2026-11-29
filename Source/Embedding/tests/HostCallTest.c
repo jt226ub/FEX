@@ -1993,7 +1993,19 @@ static void SetHostFPCR(uint64_t V) {
   __asm__ volatile("msr fpcr, %0" ::"r"(V));
 }
 
+static uint64_t HostFPSR(void) {
+  uint64_t V;
+  __asm__ volatile("mrs %0, fpsr" : "=r"(V));
+  return V;
+}
+static void SetHostFPSR(uint64_t V) {
+  __asm__ volatile("msr fpsr, %0" ::"r"(V));
+}
+static volatile double FPZero = 0.0, FPOne = 1.0;
+enum { FPSR_IOC = 1, FPSR_DZC = 2 };
+
 struct FPRecord {
+  uint64_t FPSRIn, FPSRAfterNested;
   uint64_t Divide, Denormal, FPCR;
   uint64_t AfterNestedFPCR;
   uint64_t NestedResult;
@@ -2002,6 +2014,12 @@ struct FPRecord {
 static fexmac_host_call_action FPHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
   struct FPRecord* R = UserData;
   R->FPCR = HostFPCR();
+  if (!Call->args[0]) {
+    R->FPSRIn = HostFPSR();
+  }
+  /* A flag only host code raises (divide by zero). */
+  volatile double Q = FPOne / FPZero;
+  (void)Q;
   R->Divide = Bits(HostDivide());
   R->Denormal = Bits(HostDenormal());
   if (Call->args[0]) {
@@ -2017,6 +2035,7 @@ static fexmac_host_call_action FPHost(fexmac_thread* Thread, fexmac_host_call* C
     fexmac_thread_call(Thread, &C, &Stop);
     R->NestedResult = C.rax;
     R->AfterNestedFPCR = HostFPCR();
+    R->FPSRAfterNested = HostFPSR();
     SetHostFPCR(R->FPCR);
   }
   return FEXMAC_HOST_CALL_RETURN;
@@ -2045,6 +2064,7 @@ static void TestFPMode(void) {
     MovImm(&A, RAX, Bits(3.0));
     MovqToXmm(&A, 1, RAX);
     Bytes(&A, "f2 0f 5e c1"); /* divsd xmm0, xmm1 */
+    Bytes(&A, "66 0f ef d2 f2 0f 5e d2"); /* pxor xmm2, xmm2; divsd xmm2, xmm2: 0/0, a flag only guest code raises (invalid) */
     MovqFromXmm(&A, RAX, 0);
     Ret(&A);
     A.At = 0;
@@ -2053,8 +2073,9 @@ static void TestFPMode(void) {
     Push(&A, RAX);
     Bytes(&A, "0f ae 14 24"); /* ldmxcsr [rsp] */
     Pop(&A, RAX);
-    MovImm(&A, RDI, 0);
     SubRsp(&A, 8);
+    CallTo(&A, GuestDivide); /* the guest raises invalid before the first host call */
+    MovImm(&A, RDI, 0);
     CallTo(&A, P);
     MovImm(&A, RDI, GuestDivide);
     CallTo(&A, P);
@@ -2065,8 +2086,15 @@ static void TestFPMode(void) {
     Hlt(&A);
     fexmac_thread* Thread = NULL;
     fexmac_thread_create(Context, &Thread);
+    SetHostFPSR(0);
     const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
+    const uint64_t FPSRAfter = HostFPSR();
     const fexmac_x86_state S = GetState(Thread);
+    Check(!(R.FPSRIn & FPSR_IOC), "FPSR: the guest's invalid flag is not in the host function's FPSR (%#" PRIx64 ")", R.FPSRIn);
+    Check((R.FPSRAfterNested & FPSR_DZC) && !(R.FPSRAfterNested & FPSR_IOC),
+          "FPSR: after a nested guest call the host function has its own flags, not the guest's (%#" PRIx64 ")", R.FPSRAfterNested);
+    Check((FPSRAfter & FPSR_DZC) && !(FPSRAfter & FPSR_IOC), "FPSR: after the run the host has the host function's flags, not the guest's (%#" PRIx64 ")",
+          FPSRAfter);
     /* The guest's 1/3 under its rounding mode, computed natively for comparison. */
     uint64_t GuestExpected = Expected;
     if (Mode < 4) {
