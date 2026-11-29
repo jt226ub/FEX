@@ -25,6 +25,7 @@
 //     The next block translated from the page protects it again.
 #include "Internal.h"
 
+#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include <algorithm>
@@ -170,11 +171,40 @@ int GuestMemory::HostProtection(uint64_t HostPageAddress, bool IgnoreCodeProtect
   return Host;
 }
 
+uint64_t GuestMemory::MappingIdentity(uint64_t HostPageAddress) {
+  mach_vm_address_t Address = HostPageAddress;
+  mach_vm_size_t Size = 0;
+  natural_t Depth = 0;
+  vm_region_submap_info_data_64_t Info {};
+  mach_msg_type_number_t Count = VM_REGION_SUBMAP_INFO_COUNT_64;
+  if (mach_vm_region_recurse(mach_task_self(), &Address, &Size, &Depth, reinterpret_cast<vm_region_recurse_info_t>(&Info), &Count) != KERN_SUCCESS ||
+      Address > HostPageAddress) {
+    return 0;
+  }
+  // The object id identifies the memory object behind the region (another mmap there
+  // is another object), and is never 0 for a mapped region with an object.
+  return (static_cast<uint64_t>(Info.object_id) << 1) | 1;
+}
+
 void GuestMemory::RestoreRegisteredProtections() {
   if (!Chunks) {
     return;
   }
   std::lock_guard Lock {Mutex};
+  uint64_t Skipped = 0;
+  const auto Restore = [&](uint64_t HostPageAddress) {
+    const auto It = MappingAtProtection.find(HostPageAddress);
+    if (It == MappingAtProtection.end() || It->second != MappingIdentity(HostPageAddress)) {
+      // Unmapped and replaced behind the library's back: not the library's to change.
+      if (Skipped++ < 4) {
+        LogMan::Msg::EFmt("fexmac: at destroy, 0x{:x} is no longer the memory the library protected (munmapped without "
+                          "fexmac_memory_unmap?); its protection is left as it is",
+                          HostPageAddress);
+      }
+      return;
+    }
+    ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+  };
   for (size_t i = 0; i < ChunkCount; ++i) {
     const uint8_t* Chunk = Chunks[i].load(std::memory_order_acquire);
     if (!Chunk) {
@@ -183,14 +213,15 @@ void GuestMemory::RestoreRegisteredProtections() {
     for (size_t h = 0; h < HostBytesPerChunk; ++h) {
       if (Chunk[GuestBytesPerChunk + h] & HostCodeProtected) {
         const uint64_t HostPageAddress = (static_cast<uint64_t>(i) << ChunkShift) + h * HostPage;
-        ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+        Restore(HostPageAddress);
         SetCodeProtected(HostPageAddress, false);
       }
     }
   }
   for (const auto& [HostPageAddress, Count] : Forced) {
-    ::mprotect(reinterpret_cast<void*>(HostPageAddress), HostPage, HostProtection(HostPageAddress, true));
+    Restore(HostPageAddress);
   }
+  MappingAtProtection.clear();
   Forced.clear();
   Writers.clear();
 }
@@ -417,6 +448,7 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
         if (Force) {
           if (Memory.Forced[HostPage]++ == 0) {
             ::mprotect(reinterpret_cast<void*>(HostPage), GuestMemory::HostPage, PROT_READ | PROT_WRITE);
+            Memory.MappingAtProtection[HostPage] = GuestMemory::MappingIdentity(HostPage);
           }
           Memory.SetCodeProtected(HostPage, false);
         } else if (Memory.CodeProtected(HostPage)) {
@@ -552,6 +584,8 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
     Memory.SetCodeProtected(HostPage, true);
     if (Memory.ReduceProtection(HostPage, GuestMemory::HostPage, Memory.HostProtection(HostPage)) != 0) {
       Memory.SetCodeProtected(HostPage, false);
+    } else {
+      Memory.MappingAtProtection[HostPage] = GuestMemory::MappingIdentity(HostPage);
     }
   }
 }

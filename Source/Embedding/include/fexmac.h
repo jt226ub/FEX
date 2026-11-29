@@ -265,7 +265,11 @@ FEXMAC_EXPORT fexmac_result fexmac_context_create(const fexmac_config* config, f
 /* Destroys a context with no threads left and no call in progress on another host
  * thread (FEXMAC_ERROR_BUSY otherwise). Registered guest memory is left with the host
  * protection its registration gives it (see "Granularity"): the library's own changes
- * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone. */
+ * (write protection of translated code, an open FEXMAC_WRITE_FORCE window) are undone,
+ * on pages that are still the memory the library changed. Report an unmap with
+ * fexmac_memory_unmap BEFORE munmap: a page unmapped behind the library's back and
+ * mapped again with something else is left as it is (logged), but only because destroy
+ * checks the mapping's VM object first. */
 FEXMAC_EXPORT fexmac_result fexmac_context_destroy(fexmac_context* context);
 
 /* Runs the guest CPUID instruction as the guest would see it. out: eax, ebx, ecx, edx.

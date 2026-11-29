@@ -161,6 +161,13 @@ public:
   // FEXMAC_WRITE_FORCE window still open) gets the protection its registration gives it
   // again. Pages never registered, and the rest, are not touched.
   void RestoreRegisteredProtections();
+  // Which mapping a host page belonged to when the library last changed its protection
+  // for itself (code write protection, a forced write window), so that destroy changes it
+  // back only if it is still that mapping: an embedder that munmapped it without
+  // fexmac_memory_unmap and mapped something else there keeps the new mapping as it is.
+  // The VM object id of the page's region (0: not mapped). Guarded by Mutex.
+  std::map<uint64_t, uint64_t> MappingAtProtection;
+  static uint64_t MappingIdentity(uint64_t HostPageAddress);
 
 private:
   uint8_t* Chunk(uint64_t Address, bool Create);

@@ -207,7 +207,12 @@ The header documents every function. The design decisions:
   natively or register it with a new context. Before, translated pages stayed read-only
   after destroy (round 3 `destroy_prot.log`). Tests: `fexmac_library_test
   destroy-protections` (native writes after destroy, caught by the test's own handler)
-  and `unmap-protections`.
+  and `unmap-protections`. Destroy changes a page back only if it is still the memory
+  object the library protected (`mach_vm_region_recurse`, recorded when the library
+  changed it): before the round 4 review, memory the embedder had `munmap`ed without
+  `fexmac_memory_unmap` and mapped again with something else (a private read-only file
+  mapping) was made writable by destroy (`destroy-foreign-mapping`). Report an unmap with
+  `fexmac_memory_unmap` before `munmap`.
 - **Code buffers.** Translated code goes into the context's code buffers (16MB first,
   each next one twice the last, up to 128MB, each ending in an inaccessible 16K page).
   The first is made with the context's first `fexmac_thread_create`; if it cannot be
