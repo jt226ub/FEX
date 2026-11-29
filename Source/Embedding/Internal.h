@@ -164,8 +164,9 @@ public:
   bool SetHostBits(uint64_t HostPageAddress, uint8_t Set, uint8_t Clear);
   // Applies HostProtection to the host page as described above. Returns mprotect's
   // result. Async-signal-safe. The caller has raised Appliers (BeginChange) before
-  // changing the state it applies.
-  int Apply(uint64_t HostPageAddress);
+  // changing the state it applies. BlockSignals false: the caller has blocked the
+  // asynchronous signals already (WithCodeLocked, SetLimit).
+  int Apply(uint64_t HostPageAddress, bool BlockSignals = true);
   void BeginChange() {
     Appliers.fetch_add(1, std::memory_order_seq_cst);
   }

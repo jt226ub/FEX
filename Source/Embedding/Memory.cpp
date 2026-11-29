@@ -151,7 +151,7 @@ std::atomic<void*> TestApplyHookData {};
 std::atomic<bool> TestApplyNoLock {};
 #endif
 
-int GuestMemory::Apply(uint64_t HostPageAddress) {
+int GuestMemory::Apply(uint64_t HostPageAddress, bool BlockSignals) {
   uint32_t* Lock = PageLock(HostPageAddress);
   if (!Lock) {
     return -1;
@@ -159,13 +159,15 @@ int GuestMemory::Apply(uint64_t HostPageAddress) {
   // Asynchronous signals stay blocked while the page lock is held, so that no signal
   // handler (an embedder's limit call) can interrupt its holder on this thread and wait
   // for it for ever; nothing in here can fault. The lock is held for one computation and
-  // one mprotect.
+  // one mprotect. (Callers that block them already pass false.)
   sigset_t Block, Old;
-  sigfillset(&Block);
-  for (int Signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS}) {
-    sigdelset(&Block, Signal);
+  if (BlockSignals) {
+    sigfillset(&Block);
+    for (int Signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS}) {
+      sigdelset(&Block, Signal);
+    }
+    pthread_sigmask(SIG_BLOCK, &Block, &Old);
   }
-  pthread_sigmask(SIG_BLOCK, &Block, &Old);
   // No reduction lands between a misaligned atomic's access check and its emulation
   // (Faults.cpp, HandleMisalignedAtomic): emulations in progress are waited for, new ones
   // back off while ProtectionChanges is raised. A call from a signal handler that
@@ -206,7 +208,9 @@ int GuestMemory::Apply(uint64_t HostPageAddress) {
     __atomic_store_n(Lock, 0, __ATOMIC_RELEASE);
   }
   ProtectionChanges.fetch_sub(1, std::memory_order_seq_cst);
-  pthread_sigmask(SIG_SETMASK, &Old, nullptr);
+  if (BlockSignals) {
+    pthread_sigmask(SIG_SETMASK, &Old, nullptr);
+  }
   return Result;
 }
 
@@ -516,7 +520,7 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
       // overwritten.)
       Memory.BeginChange();
       Memory.SetHostBits(HostPage, GuestMemory::HostRegistered | GuestMemory::HostCodeWriteAllowed, 0);
-      if (Memory.Apply(HostPage) != 0 && Mapped) {
+      if (Memory.Apply(HostPage, false) != 0 && Mapped) {
         Result = FEXMAC_ERROR_UNSUPPORTED;
       }
       Memory.SetHostBits(HostPage, 0, GuestMemory::HostCodeProtected | GuestMemory::HostCodeWriteAllowed);
@@ -563,7 +567,7 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
           if (Memory.Forced[HostPage]++ == 0) {
             Memory.BeginChange();
             Memory.SetHostBits(HostPage, GuestMemory::HostForced, 0);
-            Memory.Apply(HostPage);
+            Memory.Apply(HostPage, false);
             Memory.EndChange();
             Memory.MappingAtProtection[HostPage] = GuestMemory::MappingIdentity(HostPage);
           }
@@ -571,7 +575,7 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
         } else if (Memory.CodeProtected(HostPage)) {
           Memory.BeginChange();
           Memory.SetHostBits(HostPage, GuestMemory::HostCodeWriteAllowed, 0);
-          Memory.Apply(HostPage);
+          Memory.Apply(HostPage, false);
           Memory.SetCodeProtected(HostPage, false);
           Memory.EndChange();
         }
@@ -591,7 +595,7 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
           // so it needs no write protection now).
           Memory.BeginChange();
           Memory.SetHostBits(HostPage, 0, GuestMemory::HostForced | GuestMemory::HostCodeProtected);
-          Memory.Apply(HostPage);
+          Memory.Apply(HostPage, false);
           Memory.EndChange();
         }
       }
@@ -800,7 +804,7 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
     // embedder's limit: a write the limit refuses goes to the embedder first).
     Memory.BeginChange();
     Memory.SetHostBits(HostPage, GuestMemory::HostCodeWriteAllowed, 0);
-    Memory.Apply(HostPage);
+    Memory.Apply(HostPage, false);
     Memory.SetCodeProtected(HostPage, false);
     Memory.EndChange();
     Memory.CodeWriteFaults.fetch_add(1, std::memory_order_relaxed);
@@ -1059,15 +1063,23 @@ fexmac_result SetLimit(fexmac_context* Context, uint64_t Address, uint64_t Size,
   }
   fexmac_result Result = FEXMAC_OK;
   bool Readability = (Set & GuestMemory::HostLimitNoRead) != 0;
+  // Asynchronous signals blocked once for the whole range (Apply's page lock needs it).
+  sigset_t Block, Old;
+  sigfillset(&Block);
+  for (int Signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS}) {
+    sigdelset(&Block, Signal);
+  }
+  pthread_sigmask(SIG_BLOCK, &Block, &Old);
   Memory.BeginChange();
   for (uint64_t Page = Address; Page < Address + Size; Page += GuestMemory::HostPage) {
     Readability |= (Memory.HostBits(Page) & GuestMemory::HostLimitNoRead) != 0;
     Memory.SetHostBits(Page, Set, Clear);
-    if (Memory.Apply(Page) != 0) {
+    if (Memory.Apply(Page, false) != 0) {
       Result = FEXMAC_ERROR_UNSUPPORTED;
     }
   }
   Memory.EndChange();
+  pthread_sigmask(SIG_SETMASK, &Old, nullptr);
   if (Readability) {
     // Whether guest code there may be read changed: translated code from memory that may
     // not be read must not run without a fetch, and the blocks that raise the fetch fault
