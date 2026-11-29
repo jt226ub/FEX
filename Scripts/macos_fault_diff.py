@@ -216,6 +216,43 @@ RMW_CASES += [
     ("rvw-fbstp-cross-ro", "fldpi\nFAULT: fbstp tbyte ptr [r15-4]\nhlt", 1),
     ("rvw-fstp-tbyte-mis16-ok", "fldpi\nlea rax, [r15-0x1000+7]\nfstp tbyte ptr [rax]\nFAULT: mov rbx, [r15]\nhlt", 0),
 ]
+# Stack instructions with rsp misaligned (round 4, task A1): with TSOENABLED push, pop,
+# call, ret, enter and leave are release stores and acquire loads, so an access across 16
+# bytes takes the alignment fault and is back-patched (a misaligned stack is legal x86).
+# Across 16 bytes inside one page, across the 16K host page and a 4K guest page between
+# two accessible pages (B+0x1C000 = r15+0x8000, B+0x19000 = r15+0x5000), and into the
+# inaccessible or read-only test page (the guard page: the fault is at the instruction,
+# rsp as before it).
+CASES += [
+    ("stk-push-mis16-ok", "lea rsp, [r15-0x1000+4]\npush rax\npush rbx\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-push-mis3-ok", "lea rsp, [r15-0x1000+3]\npush rax\npush rbx\npush 7\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-pop-mis16-ok", "lea rsp, [r15-0x1000-4]\npop rax\npop rbx\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-pushpop-mis1-ok", "lea rsp, [r15-0x1000+1]\npush rax\npush rbx\npop rcx\npop rdx\npush 5\npop r8\nFAULT: mov r9, [r15]\nhlt", 0),
+    ("stk-call-mis16-ok", "lea rsp, [r15-0x1000+4]\ncall 1f\n1: nop\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-ret-mis16-ok", "lea rax, [rip+1f]\nlea rsp, [r15-0x1000+4]\npush rax\nret\n1: nop\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-callret-mis12-ok", "lea rsp, [r15-0x1000+12]\ncall 2f\njmp 3f\n2: ret\n3: nop\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-enterleave-mis-ok", "lea rsp, [r15-0x1000+4]\nenter 8, 0\nleave\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-pushf-mis-ok", "lea rsp, [r15-0x1000+4]\nstc\npushfq\npopfq\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-push-page16k-ok", "lea rsp, [r15+0x8000+4]\npush rax\ncall 1f\n1: pop rcx\npop rdx\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("stk-push-page4k-ok", "lea rsp, [r15+0x5000+4]\npush rax\ncall 1f\n1: pop rcx\npop rdx\nFAULT: mov rbx, [r15]\nhlt", 0),
+    ("stk-vec-mis-ok", "lea rsp, [r15-0x1000+8]\nmovdqu [rsp], xmm1\nmovdqu xmm2, [rsp]\nmovsd [rsp+12], xmm3\nmovsd xmm4, [rsp+12]\nFAULT: mov rcx, [r15]\nhlt", 0),
+    ("stk-push-guard-none", "lea rsp, [r15+0x100]\nFAULT: push rax\nhlt", 0),
+    ("stk-push-cross-none", "lea rsp, [r15+4]\nFAULT: push rax\nhlt", 0),
+    ("stk-call-cross-none", "lea rsp, [r15+4]\nFAULT: call 1f\n1: hlt", 0),
+    ("stk-pop-cross-none", "lea rsp, [r15-4]\nFAULT: pop rax\nhlt", 0),
+    ("stk-pop-guard-none", "lea rsp, [r15+8]\nFAULT: pop rax\nhlt", 0),
+    ("stk-ret-cross-none", "lea rsp, [r15-4]\nFAULT: ret\nhlt", 0, False),
+    ("stk-leave-cross-none", "lea rbp, [r15-4]\nFAULT: leave\nhlt", 0),
+    ("stk-enter-cross-ro", "lea rsp, [r15+4]\nFAULT: enter 16, 0\nhlt", 1),
+    ("stk-pushf-cross-ro", "lea rsp, [r15+4]\nstc\nFAULT: pushfq\nhlt", 1),
+    ("stk-push-mis-cross-ro", "lea rsp, [r15+3]\nFAULT: push rax\nhlt", 1),
+    ("stk-vstore-rsp-cross-ro", "lea rsp, [r15-8]\nFAULT: movdqu [rsp], xmm1\nhlt", 1),
+    ("stk-vload-rsp-cross-none", "lea rsp, [r15-8]\nFAULT: movdqu xmm0, [rsp]\nhlt", 0),
+    ("stk-load-rsp-cross-none", "lea rsp, [r15-4]\nFAULT: mov rax, [rsp]\nhlt", 0),
+    ("stk-store-rsp-cross-ro", "lea rsp, [r15-4]\nFAULT: mov [rsp], rax\nhlt", 1),
+    ("stk-movntdqa-none", "FAULT: movntdqa xmm0, [r15]\nhlt", 0),
+]
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the

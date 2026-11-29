@@ -88,6 +88,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -355,6 +356,84 @@ struct Asm {
   void Hlt() {
     U8(0xF4);
   }
+  // Stack instructions (round 4, task A1: the stack-relative ordering tests).
+  void PushReg(int R) {
+    if (R >= 8) {
+      U8(0x41);
+    }
+    U8(0x50 + (R & 7));
+  }
+  void PopReg(int R) {
+    if (R >= 8) {
+      U8(0x41);
+    }
+    U8(0x58 + (R & 7));
+  }
+  // call rel32 / jmp rel32 to a label bound later with Bind (the rel32 ends the instruction).
+  size_t CallFwd() {
+    U8(0xE8);
+    const size_t At = Here();
+    U32(0);
+    return At;
+  }
+  size_t JmpFwd() {
+    U8(0xE9);
+    const size_t At = Here();
+    U32(0);
+    return At;
+  }
+  void Ret() {
+    U8(0xC3);
+  }
+  void Enter(uint16_t Size, uint8_t Level) {
+    U8(0xC8);
+    U8(Size & 0xFF);
+    U8(Size >> 8);
+    U8(Level);
+  }
+  void Leave() {
+    U8(0xC9);
+  }
+  // lea r64, [base + disp32]
+  void Lea(int Dst, int Base, int32_t Disp) {
+    Rex(true, Dst, Base);
+    U8(0x8D);
+    Mem(Dst, Base, Disp);
+  }
+  // lea r64, [rip + rel32] to a label bound later with Bind.
+  size_t LeaRipFwd(int Dst) {
+    Rex(true, Dst, 0);
+    U8(0x8D);
+    U8(0x05 | ((Dst & 7) << 3));
+    const size_t At = Here();
+    U32(0);
+    return At;
+  }
+  // mov r64, [base + index*1 + disp32] (a SIB byte with an index register).
+  void LoadIndexed(int Dst, int Base, int Index, int32_t Disp) {
+    U8(0x48 | (((Dst >> 3) & 1) << 2) | (((Index >> 3) & 1) << 1) | ((Base >> 3) & 1));
+    U8(0x8B);
+    U8(0x84 | ((Dst & 7) << 3));
+    U8(((Index & 7) << 3) | (Base & 7));
+    U32(Disp);
+  }
+  // movntdqa xmm, m128 (66 0F 38 2A /r) and vmovntdqa ymm, m256 (VEX.256.66.0F38 2A /r):
+  // non-temporal loads, which x86 orders like any load on write-back memory.
+  void MovntdqaLoad(int X, int Base, int32_t Disp) {
+    U8(0x66);
+    Rex(false, X, Base);
+    U8(0x0F);
+    U8(0x38);
+    U8(0x2A);
+    Mem(X, Base, Disp);
+  }
+  void VmovntdqaLoad(int Y, int Base, int32_t Disp) {
+    U8(0xC4);
+    U8(((~Y >> 3) & 1) << 7 | 1 << 6 | ((~Base >> 3) & 1) << 5 | 0x02);
+    U8(0xF << 3 | 1 << 2 | 0x1);
+    U8(0x2A);
+    Mem(Y, Base, Disp);
+  }
 
   void LockCmpxchg(int Base, int32_t Disp, int Src) {
     U8(0xF0);
@@ -432,8 +511,8 @@ struct Asm {
 //   r10 the group's barrier counter, r9 this thread's delay table, r8 the run's shared
 //   area (constants, and the counters every thread of every group updates), rbp barrier
 //   target (counts up). Per iteration: rbx slot, r12 this iteration's result entry. rax,
-//   rcx, rdx, rsi, rdi and xmm0 to xmm2 are scratch. rsp is never used as a base: the
-//   core treats stack accesses as thread-local and does not order them.
+//   rcx, rdx, rsi, rdi and xmm0 to xmm2 are scratch. rsp is not set by the host; the stack
+//   tests (MP-rsp-*, MP-push, ...) point it at the slot and restore it.
 constexpr uint64_t FULL = 0x0101'0101'0101'0101ULL;
 constexpr uint64_t COPY_BYTE = 0x22;
 constexpr uint64_t STOS_VALUE = 0x3333'3333'3333'3333ULL;
@@ -491,8 +570,9 @@ struct LitmusTest {
   Expect Scalar = Expect::Hold;
   // With emulation on (--expect tso): Hold for every test whose forbidden outcome x86
   // forbids; Either for the tests that only report something x86 allows (torn unaligned or
-  // 32-byte accesses, stores inside one rep seen out of order), and for the known gaps of the
-  // design (GAP-*: RSP-based accesses are not ordered; counted apart in the summary).
+  // 32-byte accesses, stores inside one rep seen out of order), and for known gaps of the
+  // design (GAP-*, counted apart in the summary; none since round 4, when the stack-relative
+  // accesses of round 3's GAP-MP-rsp-* tests were ordered).
   Expect On = Expect::Hold;
   std::function<int(const uint64_t* R0, const uint64_t* R1)> Classify;
   // Counting tests: checks the shared area after a run in which every thread did
@@ -638,6 +718,78 @@ std::vector<LitmusTest> MakeTests() {
   };
   Dekker("SB+mfence", "store buffering with mfence between store and load", false);
   Dekker("SB+lock", "store buffering with a locked instruction between store and load", true);
+
+  // Round 4, task A9: a FAILING lock cmpxchg (and cmpxchg8b/16b) is still a locked
+  // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG: "the processor
+  // never produces a locked read without also producing a locked write"); a failing
+  // casal/caspal performs no write and is architecturally only an acquire load. Also the
+  // x86 fence idioms whose locked write changes nothing (lock or/add of 0). Store, locked
+  // instruction on a word of this thread's own (in another line, or the store's own line),
+  // load: both loads seeing 0 is forbidden in every mode. With --tso on a scalar store is a
+  // release and orders itself before the acquire read, so the vector-store shapes are the
+  // ones where only the locked instruction keeps the order; with --tso off nothing else
+  // does. This M6 has shown 0 either way in native probes: these tests can only show the
+  // fence missing on a chip that uses the freedom the architecture gives.
+  struct FenceForm {
+    const char* Name;
+    const char* Desc;
+    int32_t Own; // offset of this thread's own word from its store's slot
+    int Kind;    // 0 cmpxchg fails, 1 cmpxchg8b fails, 2 cmpxchg16b fails, 3 lock or 0, 4 lock add 0
+    bool Vector; // the store is a movdqu
+  };
+  const FenceForm FenceForms[] = {
+    {"SB+cmpxchg-fail", "store buffering, a failing lock cmpxchg (another line) between store and load", 128, 0, false},
+    {"SB+cmpxchg-fail-line", "store buffering, a failing lock cmpxchg in the store's own line", 64, 0, false},
+    {"SB+cmpxchg8b-fail", "store buffering, a failing lock cmpxchg8b between store and load", 128, 1, false},
+    {"SB+cmpxchg16b-fail", "store buffering, a failing lock cmpxchg16b between store and load", 128, 2, false},
+    {"SB+lock-or0", "store buffering, lock or [m], 0 between store and load", 128, 3, false},
+    {"SB+lock-add0", "store buffering, lock add [m], 0 between store and load", 128, 4, false},
+    {"SB-sse+cmpxchg-fail", "store buffering, movdqu store, failing lock cmpxchg, load", 128, 0, true},
+    {"SB-sse+cmpxchg16b-fail", "store buffering, movdqu store, failing lock cmpxchg16b, load", 128, 2, true},
+    {"SB-sse+lock-or0", "store buffering, movdqu store, lock or [m], 0, load", 128, 3, true},
+  };
+  for (const auto& F : FenceForms) {
+    LitmusTest t {F.Name, F.Desc, D};
+    t.Reset = {D.X, D.X + 8, D.Y, D.Y + 8, D.X + F.Own, D.X + F.Own + 8, D.Y + F.Own, D.Y + F.Own + 8};
+    t.Body = [F](Asm& A, int Role) {
+      const int32_t Mine = Role == 0 ? D.X : D.Y;
+      if (F.Vector) {
+        A.MovdquLoad(0, R8, ConstFull);
+        A.MovdquStore(RBX, Mine, 0);
+      } else {
+        A.StoreImm(RBX, Mine, 1);
+      }
+      const int32_t Own = Mine + F.Own; // zero (reset), so a compare with -1 fails
+      switch (F.Kind) {
+      case 0:
+        A.MovImm(RAX, ~0ULL);
+        A.MovImm(RCX, 5);
+        A.LockCmpxchg(RBX, Own, RCX);
+        break;
+      case 1:
+      case 2:
+        A.MovImm(RAX, ~0ULL);
+        A.MovImm(RDX, ~0ULL);
+        A.Op({0xF0}, F.Kind == 2, {0x0F, 0xC7}, 1, RBX, Own);
+        break;
+      case 3:
+      case 4:
+        A.Op({0xF0}, true, {0x83}, F.Kind == 3 ? 1 : 0, RBX, Own);
+        A.U8(0);
+        break;
+      }
+      A.Load(RAX, RBX, Role == 0 ? D.Y : D.X);
+      A.Store(R12, 0, RAX);
+    };
+    t.Labels = TwoBitLabels;
+    t.Forbidden = {0};
+    t.Interleaved = {3};
+    t.Off = t.Scalar = Expect::Hold;
+    t.Classify = [](const uint64_t* R0, const uint64_t* R1) {
+      return (R0[0] ? 2 : 0) + (R1[0] ? 1 : 0);
+    };
+    T.push_back(std::move(t));
+  }
 
   {
     auto t = MP("MP", "message passing, scalar qwords");
@@ -1030,63 +1182,292 @@ std::vector<LitmusTest> MakeTests() {
     T.push_back(std::move(t));
   }
 
-  // KNOWN GAP of 1.0 (round 3 review of task A), report only in every mode with ordering
-  // on: accesses with RSP as base or index are translated as plain accesses even with all
-  // ordering on (OpcodeDispatcher.h IsNonTSOReg, the same rule as upstream FEX; and the
-  // JIT's Push/Pop, which push, pop, call and ret use). Guest code that shares an object on
-  // one thread's stack with another thread and accesses it RSP-relative is not ordered.
-  // Measured on the M6 by the review (3.2 million tries, --tso on): 19,388 and 1,017
-  // forbidden outcomes. See docs/macOS-port-status.md, "Known limits".
-  {
-    auto t = MP("GAP-MP-rsp-ld", "KNOWN GAP (report only): message passing, reader loads the flag through rsp");
-    t.Reset = {D.X, D.Y};
+  // Stack-relative accesses (round 4, task A1). Until round 4 they were plain even with
+  // every ordering setting on (IsNonTSOReg, upstream's rule, and the JIT's Push/Pop, which
+  // push, pop, call, ret, enter and leave use); round 3 had GAP-MP-rsp-ld and
+  // GAP-MP-rsp-st as report-only tests of it. Now scalar ones follow TSOENABLED and vector
+  // ones VECTORTSOENABLED, so these are hard tests: they hold with --tso on and break with
+  // --tso off; the vector shapes also break with --tso scalar. RSP cannot be an index
+  // register in x86-64 (SIB index 100 without REX.X means "no index"), so "RSP as index"
+  // has no encoding; MP-rsp-sib-ld uses RSP as a SIB base with an index register.
+  // Every test points rsp at the shared slot, saves it in rdi (and rbp in rsi) and puts
+  // it back before storing results through r12.
+  auto Stack = [](const char* Name, const char* Desc, std::function<void(Asm&, int)> Body, bool Vector = false) {
+    auto t = MP(Name, Desc);
+    t.Reset = {D.X, D.X + 8, D.X + 16, D.X + 24, D.Y, D.Y + 8, D.Y + 16, D.Y + 24};
     t.Pre = [](Asm& A, int Role) {
       WarmData(A, Role, D.X);
     };
-    t.Body = [](Asm& A, int Role) {
-      if (Role == 0) {
-        A.StoreImm(RBX, D.X, 1);
-        A.StoreImm(RBX, D.Y, 1);
-      } else {
-        A.Mov(RDI, RSP);
-        A.Mov(RSP, RBX);
-        A.Load(RAX, RSP, D.Y);
-        A.Load(RDX, RBX, D.X);
-        A.Mov(RSP, RDI);
-        A.Store(R12, 0, RAX);
-        A.Store(R12, 8, RDX);
-      }
-    };
+    t.Body = std::move(Body);
     t.Classify = [](const uint64_t*, const uint64_t* R1) {
       return State(R1[0], 1) * 3 + State(R1[1], 1);
     };
-    t.On = t.Scalar = Expect::Either;
+    if (Vector) {
+      t.Scalar = Expect::Break;
+    }
+    return t;
+  };
+  auto ScalarWriter = [](Asm& A) {
+    A.StoreImm(RBX, D.X, 1);
+    A.StoreImm(RBX, D.Y, 1);
+  };
+  auto ScalarReader = [](Asm& A) {
+    A.Load(RAX, RBX, D.Y);
+    A.Load(RDX, RBX, D.X);
+    A.Store(R12, 0, RAX);
+    A.Store(R12, 8, RDX);
+  };
+  T.push_back(Stack("MP-rsp-ld", "message passing, reader loads the flag through rsp (round 3's GAP-MP-rsp-ld)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Mov(RSP, RBX);
+      A.Load(RAX, RSP, D.Y);
+      A.Load(RDX, RBX, D.X);
+      A.Mov(RSP, RDI);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
+  T.push_back(Stack("MP-rsp-st", "message passing, writer stores data and flag through rsp (round 3's GAP-MP-rsp-st)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      A.Mov(RDI, RSP);
+      A.Mov(RSP, RBX);
+      A.StoreImm(RSP, D.X, 1);
+      A.StoreImm(RSP, D.Y, 1);
+      A.Mov(RSP, RDI);
+    } else {
+      ScalarReader(A);
+    }
+  }));
+  T.push_back(Stack("MP-rsp-sib-ld", "message passing, reader loads flag and data through [rsp + rcx] (rsp a SIB base, rcx 0)",
+                    [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Mov(RSP, RBX);
+      A.MovImm(RCX, 0);
+      A.LoadIndexed(RAX, RSP, RCX, D.Y);
+      A.LoadIndexed(RDX, RSP, RCX, D.X);
+      A.Mov(RSP, RDI);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
+  {
+    auto t = Stack("MP-rsp-sse-ld", "message passing, scalar stores, reader's movdqu loads of flag and data through rsp",
+                   [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.X + 8, RAX);
+        A.Store(RBX, D.Y, RAX);
+        A.Store(RBX, D.Y + 8, RAX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Mov(RSP, RBX);
+        A.MovdquLoad(1, RSP, D.Y);
+        A.MovdquLoad(2, RSP, D.X);
+        A.Mov(RSP, RDI);
+        A.MovdquStore(R12, 0, 1);
+        A.MovdquStore(R12, 16, 2);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
+    };
     T.push_back(std::move(t));
   }
   {
-    auto t = MP("GAP-MP-rsp-st", "KNOWN GAP (report only): message passing, writer stores data and flag through rsp");
-    t.Reset = {D.X, D.Y};
-    t.Pre = [](Asm& A, int Role) {
-      WarmData(A, Role, D.X);
-    };
-    t.Body = [](Asm& A, int Role) {
+    auto t = Stack("MP-rsp-sse-st", "message passing, writer's movdqu stores of data and flag through rsp, scalar loads",
+                   [=](Asm& A, int Role) {
       if (Role == 0) {
+        A.MovdquLoad(0, R8, ConstFull);
         A.Mov(RDI, RSP);
         A.Mov(RSP, RBX);
-        A.StoreImm(RSP, D.X, 1);
-        A.StoreImm(RSP, D.Y, 1);
+        A.MovdquStore(RSP, D.X, 0);
+        A.MovdquStore(RSP, D.Y, 0);
         A.Mov(RSP, RDI);
       } else {
         A.Load(RAX, RBX, D.Y);
+        A.Load(RDX, RBX, D.X + 8);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    T.push_back(std::move(t));
+  }
+  T.push_back(Stack("MP-push", "message passing, writer pushes data and flag (push)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      A.Mov(RDI, RSP);
+      A.MovImm(RAX, 1);
+      A.Lea(RSP, RBX, D.X + 8);
+      A.PushReg(RAX);
+      A.Lea(RSP, RBX, D.Y + 8);
+      A.PushReg(RAX);
+      A.Mov(RSP, RDI);
+    } else {
+      ScalarReader(A);
+    }
+  }));
+  T.push_back(Stack("MP-pop", "message passing, reader pops flag and data (pop)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Lea(RSP, RBX, D.Y);
+      A.PopReg(RAX);
+      A.Lea(RSP, RBX, D.X);
+      A.PopReg(RDX);
+      A.Mov(RSP, RDI);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
+  {
+    // The data and the flag are return addresses, pushed by two calls.
+    auto t = Stack("MP-call", "message passing, writer's two calls push data and flag (return addresses)", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.X + 8);
+        const size_t C1 = A.CallFwd();
+        A.Hlt(); // skipped: the call returns nowhere
+        A.Bind(C1);
+        A.Lea(RSP, RBX, D.Y + 8);
+        const size_t C2 = A.CallFwd();
+        A.Hlt();
+        A.Bind(C2);
+        A.Mov(RSP, RDI);
+      } else {
+        ScalarReader(A);
+      }
+    });
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return (R1[0] ? 2 : 0) * 3 + (R1[1] ? 2 : 0);
+    };
+    T.push_back(std::move(t));
+  }
+  {
+    // The flag is a return address: the reader returns through its slot. Before the
+    // barrier the reader puts the address of its "old" label there and the address of its
+    // "new" label at Z; the writer stores the data, then the "new" address over the flag.
+    // Where the ret lands says which it read.
+    constexpr int32_t Z = D.Y + 128;
+    // Pre and Body are emitted into one buffer, Pre first: Pre leaves the two rip-relative
+    // displacements open and Body binds them at its labels.
+    auto Fix = std::make_shared<std::pair<size_t, size_t>>();
+    auto t = Stack("MP-ret", "message passing, reader returns through the flag (ret), then loads the data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Load(RCX, RBX, Z);
+        A.StoreImm(RBX, D.X, 1);
+        A.Store(RBX, D.Y, RCX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.Y);
+        A.Ret();
+        A.Bind(Fix->first); // "old": the flag was not seen
+        A.MovImm(RAX, 0);
+        const size_t J = A.JmpFwd();
+        A.Bind(Fix->second); // "new": the flag was seen
+        A.MovImm(RAX, 1);
+        A.Bind(J);
+        A.Mov(RSP, RDI);
         A.Load(RDX, RBX, D.X);
         A.Store(R12, 0, RAX);
         A.Store(R12, 8, RDX);
       }
+    });
+    t.Reset.push_back(Z);
+    t.Pre = [=](Asm& A, int Role) {
+      if (Role == 1) {
+        WarmData(A, Role, D.X);
+        Fix->first = A.LeaRipFwd(RAX);
+        A.Store(RBX, D.Y, RAX);
+        Fix->second = A.LeaRipFwd(RAX);
+        A.Store(RBX, Z, RAX);
+      }
     };
+    T.push_back(std::move(t));
+  }
+  T.push_back(Stack("MP-enter", "message passing, writer's two enters push data and flag (rbp)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      A.Mov(RDI, RSP);
+      A.Mov(RSI, RBP);
+      A.MovImm(RBP, 1);
+      A.Lea(RSP, RBX, D.X + 8);
+      A.Enter(0, 0);
+      A.MovImm(RBP, 1);
+      A.Lea(RSP, RBX, D.Y + 8);
+      A.Enter(0, 0);
+      A.Mov(RBP, RSI);
+      A.Mov(RSP, RDI);
+    } else {
+      ScalarReader(A);
+    }
+  }));
+  T.push_back(Stack("MP-leave", "message passing, reader's two leaves load flag and data (into rbp)", [=](Asm& A, int Role) {
+    if (Role == 0) {
+      ScalarWriter(A);
+    } else {
+      A.Mov(RDI, RSP);
+      A.Mov(RSI, RBP);
+      A.Lea(RBP, RBX, D.Y);
+      A.Leave();
+      A.Mov(RAX, RBP);
+      A.Lea(RBP, RBX, D.X);
+      A.Leave();
+      A.Mov(RDX, RBP);
+      A.Mov(RBP, RSI);
+      A.Mov(RSP, RDI);
+      A.Store(R12, 0, RAX);
+      A.Store(R12, 8, RDX);
+    }
+  }));
+  {
+    auto t = Stack("MP-movntdqa", "message passing, scalar stores, reader's movntdqa loads of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X, RAX);
+        A.Store(RBX, D.X + 8, RAX);
+        A.Store(RBX, D.Y, RAX);
+        A.Store(RBX, D.Y + 8, RAX);
+      } else {
+        A.MovntdqaLoad(1, RBX, D.Y);
+        A.MovntdqaLoad(2, RBX, D.X);
+        A.MovdquStore(R12, 0, 1);
+        A.MovdquStore(R12, 16, 2);
+      }
+    }, true);
     t.Classify = [](const uint64_t*, const uint64_t* R1) {
-      return State(R1[0], 1) * 3 + State(R1[1], 1);
+      return StateAll({R1[0], R1[1]}, FULL) * 3 + StateAll({R1[2], R1[3]}, FULL);
     };
-    t.On = t.Scalar = Expect::Either;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = Stack("MP-vmovntdqa", "message passing, scalar stores, reader's 32-byte vmovntdqa loads of flag and data", [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        for (int i = 0; i < 4; ++i) {
+          A.Store(RBX, D.X + 8 * i, RAX);
+        }
+        for (int i = 0; i < 4; ++i) {
+          A.Store(RBX, D.Y + 8 * i, RAX);
+        }
+      } else {
+        A.VmovntdqaLoad(1, RBX, D.Y);
+        A.VmovntdqaLoad(2, RBX, D.X);
+        A.VmovdquStore(R12, 0, 1);
+        A.VmovdquStore(R12, 32, 2);
+      }
+    }, true);
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return StateAll({R1[0], R1[1], R1[2], R1[3]}, FULL) * 3 + StateAll({R1[4], R1[5], R1[6], R1[7]}, FULL);
+    };
     T.push_back(std::move(t));
   }
   {
@@ -2164,6 +2545,143 @@ std::vector<LitmusTest> MakeTests() {
     return t;
   };
   T.push_back(Unaligned("MP-split16", "message passing, data and flag cross a 16-byte boundary", D, D.X + 12, D.Y + 28));
+  // The same with the stack instructions (round 4, task A1): a push, pop, call or ret
+  // whose 8 bytes cross 16 takes the alignment fault and is back-patched like any scalar
+  // access (rsp misaligned is legal x86), concurrently on several threads.
+  {
+    auto t = MP("MP-push-split16", "message passing, data and flag pushed across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.MovImm(RAX, FULL);
+        A.Lea(RSP, RBX, D.X + 12 + 8);
+        A.PushReg(RAX);
+        A.Lea(RSP, RBX, D.Y + 28 + 8);
+        A.PushReg(RAX);
+        A.Mov(RSP, RDI);
+      } else {
+        A.Load(RAX, RBX, D.Y + 28);
+        A.Load(RDX, RBX, D.X + 12);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = MP("MP-pop-split16", "message passing, flag and data popped across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.MovImm(RAX, FULL);
+        A.Store(RBX, D.X + 12, RAX);
+        A.Store(RBX, D.Y + 28, RAX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.Y + 28);
+        A.PopReg(RAX);
+        A.Lea(RSP, RBX, D.X + 12);
+        A.PopReg(RDX);
+        A.Mov(RSP, RDI);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], FULL) * 3 + State(R1[1], FULL);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    auto t = MP("MP-call-split16", "message passing, two calls push data and flag across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X + 8, D.X + 16, D.Y + 24, D.Y + 32};
+    t.Pre = [](Asm& A, int Role) {
+      WarmData(A, Role, D.X + 8);
+      WarmData(A, Role, D.X + 16);
+    };
+    t.Body = [](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, D.X + 12 + 8);
+        const size_t C1 = A.CallFwd();
+        A.Hlt();
+        A.Bind(C1);
+        A.Lea(RSP, RBX, D.Y + 28 + 8);
+        const size_t C2 = A.CallFwd();
+        A.Hlt();
+        A.Bind(C2);
+        A.Mov(RSP, RDI);
+      } else {
+        A.Load(RAX, RBX, D.Y + 28);
+        A.Load(RDX, RBX, D.X + 12);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return (R1[0] ? 2 : 0) * 3 + (R1[1] ? 2 : 0);
+    };
+    t.PatchedPerRun = 4;
+    T.push_back(std::move(t));
+  }
+  {
+    // As MP-ret, with the flag (the return address) across 16 bytes.
+    constexpr int32_t F = D.Y + 28;
+    constexpr int32_t Z = D.Y + 128;
+    auto Fix = std::make_shared<std::pair<size_t, size_t>>();
+    auto t = MP("MP-ret-split16", "message passing, reader returns through a flag across a 16-byte boundary (rsp misaligned)");
+    t.Reset = {D.X, F & ~7, (F & ~7) + 8, Z};
+    t.Pre = [=](Asm& A, int Role) {
+      if (Role == 1) {
+        WarmData(A, Role, D.X);
+        Fix->first = A.LeaRipFwd(RAX);
+        A.Store(RBX, F, RAX);
+        Fix->second = A.LeaRipFwd(RAX);
+        A.Store(RBX, Z, RAX);
+      }
+    };
+    t.Body = [=](Asm& A, int Role) {
+      if (Role == 0) {
+        A.Load(RCX, RBX, Z);
+        A.StoreImm(RBX, D.X, 1);
+        A.Store(RBX, F, RCX);
+      } else {
+        A.Mov(RDI, RSP);
+        A.Lea(RSP, RBX, F);
+        A.Ret();
+        A.Bind(Fix->first);
+        A.MovImm(RAX, 0);
+        const size_t J = A.JmpFwd();
+        A.Bind(Fix->second);
+        A.MovImm(RAX, 1);
+        A.Bind(J);
+        A.Mov(RSP, RDI);
+        A.Load(RDX, RBX, D.X);
+        A.Store(R12, 0, RAX);
+        A.Store(R12, 8, RDX);
+      }
+    };
+    t.Classify = [](const uint64_t*, const uint64_t* R1) {
+      return State(R1[0], 1) * 3 + State(R1[1], 1);
+    };
+    t.Off = Expect::Either; // like MP-ret, rare even with emulation off
+    t.PatchedPerRun = 2;    // the ret and the writer's flag store (and the reader's two stores before the barrier)
+    T.push_back(std::move(t));
+  }
   T.push_back(Unaligned("MP-splitline", "message passing, data and flag cross a 128-byte cache line", D, D.X + 124, D.Y + 124));
   {
     // Slots of 32K: the data straddles a 16K host page boundary, the flag a 4K guest one.

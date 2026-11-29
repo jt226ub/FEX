@@ -368,6 +368,14 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
   if (Op->Dest.IsGPR()) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
     RefPair Src {};
+#ifdef __APPLE__
+    // macOS port (round 4, task A1): ordinary vector loads, ordered under
+    // VECTORTSOENABLED, as for movntdqa (Vector.cpp, MOVVectorNTOp).
+    Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+    if (Is128Bit) {
+      Src.High = LoadZeroVector(OpSize::i128Bit);
+    }
+#else
     Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
     Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 0);
 
@@ -376,6 +384,7 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
     } else {
       Src.High = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 16);
     }
+#endif
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
   } else {
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit, MemoryAccessType::STREAM);

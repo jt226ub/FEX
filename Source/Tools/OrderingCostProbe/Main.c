@@ -287,6 +287,75 @@ REP_ELEMENT_LOOP(RepMovsbPlainElem, 4096, "ldrb w9, [x11]\n", "strb w9, [x12]\n"
 REP_CHUNK_RUN(RepMovsbChunk, "", "")
 REP_CHUNK_RUN(RepMovsbChunkBracket, BAR, BAR)
 
+// Round 4, task A1: a guest call and return as the JIT emits them with the call/return
+// stack optimisation (BranchOps.cpp: the guest return address pushed onto the guest
+// stack, the pair (guest address, host return) pushed onto the call/return stack, bl;
+// at the return the guest address popped, the pair popped and compared, ret to the
+// host address), with the guest stack accesses plain (str pre-indexed / ldr
+// post-indexed, macos/v1) or ordered (nop; stlur; sub / ldapur; nop; add, round 4), and
+// the mixed forms. x11 is the guest stack pointer, x12 the call/return stack pointer,
+// x9 the guest return address (a constant). Each iteration is one call and one return.
+#define KERNEL_CALL(Name, Init, Body)                                                                            \
+  __attribute__((noinline)) static void Name(uint64_t N, uint8_t* A, uint8_t* B, uint8_t* C) {                  \
+    __asm__ volatile(Init ".p2align 6\n"                                                                         \
+                          "1:\n" Body "subs %[n], %[n], #1\n"                                                  \
+                          "b.ne 1b\n"                                                                            \
+                     : [n] "+r"(N)                                                                               \
+                     : [a] "r"(A), [b] "r"(B), [c] "r"(C)                                                        \
+                     : CLOBBERS, "x16", "x17", "x30");                                                           \
+  }
+#define CR_INIT "add x11, %[a], #4096\nadd x12, %[b], #4096\nmov x9, #0x1234\n"
+#define PUSH_PLAIN "str x9, [x11, #-8]!\n"
+#define PUSH_ORD "nop\nstlur x9, [x11, #-8]\nsub x11, x11, #8\n"
+#define PUSH_STLR "sub x11, x11, #8\nnop\nstlr x9, [x11]\n"
+#define POP_PLAIN "ldr x10, [x11], #8\n"
+#define POP_ORD "ldapur x10, [x11]\nnop\nadd x11, x11, #8\n"
+#define POP_LDAPR "ldapr x10, [x11]\nnop\nadd x11, x11, #8\n"
+#define POP_PATCHED "ldur x10, [x11]\ndmb ishld\nadd x11, x11, #8\n"
+#define PUSH_PATCHED "dmb ish\nstur x9, [x11, #-8]\nsub x11, x11, #8\n"
+#define CALLRET(Push, Pop)                                                                                         \
+  Push "adr x16, 3f\nstp x9, x16, [x12, #-16]!\nbl cr_%=\nb 3f\n"                                                 \
+       "cr_%=:\n" Pop "ldp x16, x17, [x12], #16\nsub x16, x16, x10\ncbnz x16, 4f\ncbz x17, 4f\nret x17\n"            \
+       "4:\nbrk #1\n3:\n"
+KERNEL_CALL(CallRetPlain, CR_INIT, CALLRET(PUSH_PLAIN, POP_PLAIN))
+KERNEL_CALL(CallRetOrdered, CR_INIT, CALLRET(PUSH_ORD, POP_ORD))
+KERNEL_CALL(CallRetStlurPlainLdr, CR_INIT, CALLRET(PUSH_ORD, POP_PLAIN))
+KERNEL_CALL(CallRetPlainStrLdapur, CR_INIT, CALLRET(PUSH_PLAIN, POP_ORD))
+KERNEL_CALL(CallRetStlrLdapr, CR_INIT, CALLRET(PUSH_STLR, POP_LDAPR))
+KERNEL_CALL(CallRetPatched, CR_INIT, CALLRET(PUSH_PATCHED, POP_PATCHED))
+#define POP_DMB "ldr x10, [x11], #8\ndmb ishld\n"
+KERNEL_CALL(CallRetStlurLdrDmb, CR_INIT, CALLRET(PUSH_ORD, POP_DMB))
+// Eight nested calls, then eight returns (the return-address loads read stores made
+// eight calls earlier, as in deep recursion).
+#if 0
+#define CALL8(Push, Pop)                                                                                            \
+  Push "adr x16, 3f\nstp x9, x16, [x12, #-16]!\nbl 5f\nb 3f\n"                                                       \
+       "5:\n" Push "adr x16, 6f\nstp x9, x16, [x12, #-16]!\nbl 5f\n"                                                \
+       "6:\n" Pop "ldp x16, x17, [x12], #16\nsub x16, x16, x10\ncbnz x16, 4f\nret x17\n"                            \
+       "4:\nbrk #1\n3:\n"
+#endif
+#define DEEP(Push, Pop)                                                                                               \
+  "mov x13, #8\n" Push "adr x16, 3f\nstp x9, x16, [x12, #-16]!\nbl deep_%=\nb 3f\n"                                 \
+  "deep_%=:\nsubs x13, x13, #1\nb.eq 7f\n" Push "adr x16, 6f\nstp x9, x16, [x12, #-16]!\nbl deep_%=\n"              \
+  "6:\n"                                                                                                              \
+  "7:\n" Pop "ldp x16, x17, [x12], #16\nsub x16, x16, x10\ncbnz x16, 4f\nret x17\n"                                  \
+  "4:\nbrk #1\n3:\n"
+KERNEL_CALL(Deep8Plain, CR_INIT, DEEP(PUSH_PLAIN, POP_PLAIN))
+KERNEL_CALL(Deep8Ordered, CR_INIT, DEEP(PUSH_ORD, POP_ORD))
+KERNEL_CALL(Deep8StlurPlainLdr, CR_INIT, DEEP(PUSH_ORD, POP_PLAIN))
+KERNEL_CALL(Deep8PlainStrLdapur, CR_INIT, DEEP(PUSH_PLAIN, POP_ORD))
+// Store-to-load forwarding latency: a value stored to the stack and loaded back at once,
+// in a dependency chain (push then pop of the same slot).
+#define FWD(St, Ld) St Ld "add x9, x10, #1\n"
+KERNEL(FwdPlain, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("str x9, [x11, #-8]\n", "ldr x10, [x11, #-8]\n")))
+KERNEL(FwdOrdered, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("stlur x9, [x11, #-8]\n", "ldapur x10, [x11, #-8]\n")))
+KERNEL(FwdStlurLdr, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("stlur x9, [x11, #-8]\n", "ldr x10, [x11, #-8]\n")))
+KERNEL(FwdStrLdapur, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("str x9, [x11, #-8]\n", "ldapur x10, [x11, #-8]\n")))
+KERNEL(FwdStlrLdapr, "add x11, %[a], #4096\nsub x11, x11, #8\nmov x9, #1\n" REP4(FWD("stlr x9, [x11]\n", "ldapr x10, [x11]\n")))
+KERNEL(FwdStlrLdar, "add x11, %[a], #4096\nsub x11, x11, #8\nmov x9, #1\n" REP4(FWD("stlr x9, [x11]\n", "ldar x10, [x11]\n")))
+KERNEL(FwdStlurLdrDmb, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("stlur x9, [x11, #-8]\n", "ldr x10, [x11, #-8]\ndmb ishld\n")))
+KERNEL(FwdPatched, "add x11, %[a], #4096\nmov x9, #1\n" REP4(FWD("dmb ish\nstur x9, [x11, #-8]\n", "ldur x10, [x11, #-8]\ndmb ishld\n")))
+
 // ---------------------------------------------------------------------------------------
 
 typedef struct {
@@ -302,6 +371,25 @@ typedef struct {
 
 #define K(G, N, F, O, B, BN, Note) {G, N, F, O, B, -1, BN, Note}
 static Kernel Kernels[] = {
+  K("callret", "call/ret, plain push and pop (v1)", CallRetPlain, 1, 0, NULL, "JIT's call/ret, macos/v1"),
+  K("callret", "call/ret, stlur push, ldapur pop (round 4)", CallRetOrdered, 1, 0, "call/ret, plain push and pop (v1)", "round 4"),
+  K("callret", "call/ret, stlur push, plain pop", CallRetStlurPlainLdr, 1, 0, "call/ret, plain push and pop (v1)", "store ordered only"),
+  K("callret", "call/ret, plain push, ldapur pop", CallRetPlainStrLdapur, 1, 0, "call/ret, plain push and pop (v1)", "load ordered only"),
+  K("callret", "call/ret, stlr push, ldapr pop", CallRetStlrLdapr, 1, 0, "call/ret, plain push and pop (v1)", "no offsets"),
+  K("callret", "call/ret, dmb ish+stur, ldur+dmb ishld", CallRetPatched, 1, 0, "call/ret, plain push and pop (v1)", "back-patched forms"),
+  K("callret", "call/ret, stlur push, ldr+dmb ishld pop", CallRetStlurLdrDmb, 1, 0, "call/ret, plain push and pop (v1)", "acquire by barrier"),
+  K("callret", "8 nested calls+rets, plain (v1)", Deep8Plain, 8, 0, NULL, "per call+ret"),
+  K("callret", "8 nested calls+rets, ordered (round 4)", Deep8Ordered, 8, 0, "8 nested calls+rets, plain (v1)", "per call+ret"),
+  K("callret", "8 nested calls+rets, stlur, plain pop", Deep8StlurPlainLdr, 8, 0, "8 nested calls+rets, plain (v1)", "per call+ret"),
+  K("callret", "8 nested calls+rets, plain push, ldapur", Deep8PlainStrLdapur, 8, 0, "8 nested calls+rets, plain (v1)", "per call+ret"),
+  K("callret", "forward str -> ldr", FwdPlain, 4, 0, NULL, "store, load back, add: latency chain"),
+  K("callret", "forward stlur -> ldapur", FwdOrdered, 4, 0, "forward str -> ldr", "round 4 push then pop"),
+  K("callret", "forward stlur -> ldr", FwdStlurLdr, 4, 0, "forward str -> ldr", NULL),
+  K("callret", "forward str -> ldapur", FwdStrLdapur, 4, 0, "forward str -> ldr", NULL),
+  K("callret", "forward stlr -> ldapr", FwdStlrLdapr, 4, 0, "forward str -> ldr", NULL),
+  K("callret", "forward stlr -> ldar", FwdStlrLdar, 4, 0, "forward str -> ldr", "RCsc: must wait"),
+  K("callret", "forward stlur -> ldr + dmb ishld", FwdStlurLdrDmb, 4, 0, "forward str -> ldr", "acquire by barrier"),
+  K("callret", "forward dmb ish+stur -> ldur+dmb ishld", FwdPatched, 4, 0, "forward str -> ldr", "back-patched forms"),
   K("load16", "ldr q", LdrQ, 8, 128, NULL, "plain 16-byte load"),
   K("load16", "ldr q + dmb ishld", LdrQDmb, 8, 128, "ldr q", "today's vector TSO load"),
   K("load16", "2 ldapur x + 2 ins", Ldapur2Ins2, 8, 128, "ldr q", "E2.1 as written in the handoff"),

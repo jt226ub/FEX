@@ -44,8 +44,16 @@ namespace {
   //    With vector ordering, a barrier before fxsave/xsave/fnsave/fnstenv's stores and
   //    after fxrstor/xrstor/frstor/fldenv's loads.
   // 8: round 4, A2: rdtscp's TSC_AUX and rdpid load the guest thread's logical CPU number
-  //    (CpuStateFrame::VirtualCPU) instead of the constant 0.
-  constexpr uint32_t PortCacheRevision = 8;
+  //    (CpuStateFrame::VirtualCPU) instead of the constant 0 (macos/wp-r4-library).
+  // 8: round 4 task A1: with scalar ordering, stack accesses (RSP as base; push, pop,
+  //    call, ret, enter, leave) are acquire loads and release stores; with vector ordering,
+  //    vector accesses through RSP and movntdqa/vmovntdqa loads are ordered too
+  //    (macos/wp-r4-ordering, which took 8 independently).
+  // 9: round 4 task A9: a DMB ISH on the failure path of lock cmpxchg/cmpxchg8b/cmpxchg16b
+  //    (macos/wp-r4-ordering).
+  // 10: the round 4 integration of both branches: a cache made by either branch at 8 or 9
+  //    holds code without the other's change, so neither may be used.
+  constexpr uint32_t PortCacheRevision = 10;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

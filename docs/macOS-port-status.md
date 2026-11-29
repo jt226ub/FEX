@@ -49,9 +49,10 @@ Per-test results are in "Tests" below. Defects found after 1.0, not fixed on `ma
   tests see no forbidden outcome in 100 million tries each, and see them by the million
   with it off; vector and string-instruction ordering are each shown to depend on their
   own setting (physical Mac). Not x87 stores: in 1.0 they bypass the emulation (found in
-  round 2, 28 November 2026; "Known defects found after 1.0 (round 2)"). Not accesses with
-  RSP as base or index, `push`/`pop`/`call`/`ret`, or `movntdqa`: they are never ordered
-  (upstream FEX's rule too; found in round 3; "Known limits", "RSP-based accesses").
+  round 2, 28 November 2026; "Known defects found after 1.0 (round 2)"). Nor, until round
+  4, accesses with RSP as base, `push`/`pop`/`call`/`ret`/`enter`/`leave` or `movntdqa`
+  (upstream FEX's rule; found in round 3, ordered since round 4: "Stack-relative accesses
+  and `movntdqa` (round 4)" in the ordering section).
 - **Runs a real guest program to the right answer** (criterion 7): a freestanding x86-64
   benchmark run through `fexmac` by `FEXCoreBench`. Its literal mode (16 kernels, no
   system call but exit) reports every checksum right; its timed mode (18 kernels, with a
@@ -362,11 +363,13 @@ loop's own back-edge check is the cost (+18 to 31%) and is what makes the loop s
 
 ## x86 memory ordering between threads
 
-**Not every access is ordered, even with every ordering setting on** (found in round 3;
-"Known limits", "RSP-based accesses"): accesses with RSP as base or index, the stack
-accesses of `push`, `pop`, `call`, `ret`, `enter` and `leave`, `movntdqa` loads and
-non-temporal stores are emitted as plain accesses. The litmus results below hold for the
-accesses the tests make; `GAP-MP-rsp-ld` and `GAP-MP-rsp-st` report the gap.
+**Stack-relative accesses are ordered since round 4.** In 1.0 and round 3, accesses with
+RSP as base, the stack accesses of `push`, `pop`, `call`, `ret`, `enter` and `leave`, and
+`movntdqa` loads were emitted as plain accesses even with every ordering setting on
+(upstream FEX's rule; found in round 3, when `GAP-MP-rsp-ld` and `GAP-MP-rsp-st` reported
+it). Round 4 orders them under the existing settings ("Stack-relative accesses and
+`movntdqa` (round 4)" below). Non-temporal stores stay plain, as x86 orders them only
+weakly ("Known limits").
 
 `FEXCoreOrderingTest` runs litmus tests: two guest threads (hand-assembled x86-64) make a
 few accesses to shared memory, many times over, meeting at a barrier in guest code before
@@ -634,6 +637,94 @@ emits it):
   `pft-*`, configurations `tso_on_pfown`, `tso_on_r2_pfown`, `tso_on_pf256` and
   `tso_on_r2_pf256` in `Scripts/macos_bench.py`, and `--copy-bytes N` there to run
   `copy_loop` at another working-set size.
+
+**Stack-relative accesses and `movntdqa` (round 4, task A1; measured on the M6).** Until
+round 4 these were emitted plain whatever the settings said (upstream FEX's rule,
+`IsNonTSOReg`, and the JIT's `Push`/`Pop`). Now, macOS only (`__APPLE__`):
+
+- With `TSOENABLED` (the effective state: not before the `TSODEFERRED` switch, and with
+  force-TSO metadata where it applies), every memory operand with RSP as base is ordered like
+  any other (`IsNonTSOReg` in `OpcodeDispatcher.h` returns false), and the stack accesses of
+  `push`, `pop`, `call`, `ret`, `enter`, `leave`, `pushf`, `popf`, `pop [m]` and the segment
+  and `iret`/`retf` forms are acquire loads and release stores (`PushOrdered`/`PopOrdered`
+  in `OpcodeDispatcher.h`): a pop is `ldapur` and its `nop` slot, then the stack-pointer
+  update; a push is the `nop` slot and `stlur` at the old stack pointer minus the size, then
+  the update. These are the ordinary `LoadMemTSO`/`StoreMemTSO` forms, so the
+  misaligned-access handler back-patches them like any scalar access (a misaligned stack is
+  legal x86), and a fault leaves rsp as before the instruction. The register allocator's
+  `stp`/`ldp` fusion of neighbouring pushes and pops no longer applies to them (a pair is
+  not ordered within itself).
+- With `VECTORTSOENABLED`, vector and x87 accesses through RSP follow the vector forms (and
+  `VECTORTSOSPLIT`, `TSOBARRIERMERGE`, `VECTORTSOPREFETCH` apply to them as to any vector
+  access), and `movntdqa`/`vmovntdqa` loads are ordinary ordered vector loads instead of
+  `ldnp`.
+- Non-temporal stores stay plain ("Known limits"). RSP cannot be an index register in
+  x86-64 (SIB index 100 without REX.X means none), so only the base case exists.
+- Why these forms: a store needs every earlier load and store visible before it (release),
+  a load must come before every later access (acquire); that is all TSO asks of either, and
+  `stlur`/`ldapur` is the cheapest pair that gives it (a release store followed by an RCpc
+  acquire load of another address may pass, which is TSO's one relaxation). A `ret` reads
+  its return address with the same acquire load: the architecture does not order loads
+  after a branch on a loaded value, although on this chip `MP-ret` never broke with that
+  load plain and the data load an acquire (0 in 100 million) and broke only 49 times in
+  100 million with both plain. Measured natively (`OrderingCostProbe --only callret`, Super
+  cores): a call/return pair as the JIT emits it costs the same with the ordered forms
+  (about 23 to 25 cycles either way; return prediction is the host's `bl`/`ret`, unaffected),
+  but a value pushed and popped back at once costs 1.75 cycles instead of 0.65 (the plain
+  pair is forwarded at almost no latency; `stlur`→`ldr` 1.0, `str`→`ldapur` 1.5); the
+  barrier forms (`ldr; dmb ishld` 6.3, back-patched forms 7.6) are far worse, so there is no
+  cheaper sound form.
+- Tests (`FEXCoreOrderingTest`, all hard): `MP-rsp-ld`, `MP-rsp-st` (round 3's
+  `GAP-MP-rsp-*`), `MP-rsp-sib-ld`, `MP-rsp-sse-ld`, `MP-rsp-sse-st`, `MP-push`, `MP-pop`,
+  `MP-call` (return addresses as data), `MP-ret` (the flag is the return address),
+  `MP-enter`, `MP-leave`, `MP-movntdqa`, `MP-vmovntdqa`, and `MP-push-split16`,
+  `MP-pop-split16`, `MP-call-split16`, `MP-ret-split16` (rsp misaligned: the back-patch,
+  concurrently). On `macos/v1` with `--tso on`, in 3.2 million tries each, all but `MP-ret`
+  failed (552 to 24,177 forbidden outcomes); after the change all show 0 and all break with
+  `--tso off` (`MP-ret` and `MP-ret-split16` rarely: 2 to 5 per 3.2 million; `MP-ret-split16`
+  only reports there); the vector and `movntdqa` shapes also break with `--tso scalar`.
+  Instruction tests `Test_macOS/stack_misaligned` (push, pop, call, ret, enter, leave across
+  16 bytes, a 4K page and the 16K page, twice) and `stack_guard_{push,call,pop,ret}` (a page
+  fault at the instruction, `Known_Failures_macOS`), and fault-differential cases `stk-*`.
+  Code-cache port revision 8.
+- Cost (M6, shared machine, load average 7 to 10 on the fast cores and 20 to 29 on the
+  Efficiency cores; the umbrella's round 4 report, task A1, has the tables and commands):
+  on the 15-kernel headline about +1% with scalar ordering, +1.4% with everything on, +0.5%
+  with the round 2 set plus `VECTORTSOPREFETCH=1` (fast cores, 12 interleaved launches per
+  build). The kernels whose hot code changed: `calls` +4 to +5%, `deep_recursion` +3 to +4%,
+  `interp` +3 to +4% (fast cores; on Efficiency cores +1 to +11%, noisy). `threads_lock`'s
+  loop has no stack access, so its translation is unchanged; its spread between launches of
+  one build is larger than any difference measured (a copy of the same binary read -2% to
+  -6% against itself).
+
+**A failing `lock cmpxchg` is a full fence (round 4, task A9; found by the review of round
+4's task D0).** On x86 a `lock cmpxchg`, `cmpxchg8b` or `cmpxchg16b` whose comparison fails
+still makes a locked read and write ("the destination operand is written back if the
+comparison fails"; "the processor never produces a locked read without also producing a
+locked write", Intel SDM vol. 2A, CMPXCHG) and so orders every earlier access before every
+later one. The JIT emitted a lone `casal`/`caspal` (`JIT/AtomicOps.cpp`), which writes nothing
+when the comparison fails: what remains is an acquire load, which orders later accesses
+after it but not earlier stores before it, so an earlier store that is not itself a release
+(any store with ordering off, vector stores, string stores without string ordering, and
+until round 4 stack stores) could be passed by a later load (the Arm text on a failing CAS
+was not re-read this round: the official pages need a browser; the reasoning follows the
+formal model, where release ordering belongs to the write event, which a failing CAS does not
+have). This rested on the chip: the D0 review's native probe saw no store pass a failing
+`casal` in about 500 million tries on this M6, and the new litmus tests (`SB+cmpxchg-fail`,
+`SB+cmpxchg-fail-line`, `SB+cmpxchg8b-fail`, `SB+cmpxchg16b-fail`, `SB+lock-or0`,
+`SB+lock-add0`, `SB-sse+cmpxchg-fail`, `SB-sse+cmpxchg16b-fail`, `SB-sse+lock-or0`) hold with
+and without a fence in every mode, so they show nothing about the fence on this machine. Now,
+macOS only, the JIT compares the old value with the expected one in scratch registers
+(the flags are untouched) and executes `dmb ish` when they differ; `fexmac_hook_test
+cas-fail-fence-code` checks the translation for it (0 of 3 on `macos/v1`, 3 of 3 now).
+Code-cache port revision 9. The other locked forms (`xadd`, `xchg`, `lock
+add/adc/sub/sbb/or/and/xor/inc/dec/not`, `lock bts/btr/btc`, and the fence idioms `lock or
+[m], 0` and `lock add [m], 0`) are LSE atomic memory operations (`ldaddal`, `swpal`,
+`ldsetal`, `ldclral`, `ldeoral`), which always write, also when the value does not change, so
+they carry both acquire and release and need nothing; `lock neg` is a `casal` loop that ends
+only on success. The misaligned and split-lock paths emulate in the fault handler and return
+to the instruction after the `casal`, so the new barrier follows them too. The cost is in the
+umbrella's round 4 report (task A9).
 
 **x87 stores were not ordered (found in round 2, fixed).** `fst`/`fstp` to memory (32,
 64 and 80 bits) went through the x87 stack pass (`x87StackOptimizationPass.cpp`:
@@ -939,6 +1030,19 @@ the four misaligned message-passing tests went from 0.3 seconds each to 55 to 63
 (12.8 million faults per test, tens of microseconds per access under contention), which
 would make every misaligned access that crosses 16 bytes hundreds of times slower in real
 programs. Neither is done; the gap is upstream's design and is kept.
+
+Round 4 (task A8, M6, measured for the owner's decision; neither remedy is in the code):
+emulating every time costs nothing where no access is misaligned and is unusable where one
+is: with every ordering setting on, the benchmark's `rep_movs` makes 241 million misaligned
+acquire/release accesses per run and went from 150 ms to 22.9 s (the headline +32% from that
+kernel alone). The stub remedy's steady-state code (a `nop` before every scalar acquire load,
+12 bytes of stub per access) showed no slowdown within this machine's noise (about ±4%); its
+misaligned path was not built. A native reproduction that rewrites a `nop; stlur` or
+`ldapur; nop` pair hundreds of millions of times while other threads execute it saw no
+barrier-less reordering (0 in 200 million tries over 450 million rewrites), while the same
+harness with the barrier-less form fixed in place saw 32 to 28,624 per 50 million: this chip
+has not shown the gap, which the architecture permits. Details: the umbrella's round 4
+report (tasks A1 and A8).
 
 ## Guest program and benchmark (criteria 7 and 8)
 
@@ -1462,7 +1566,7 @@ are all off by default.
   message-passing tests show thousands of forbidden outcomes with `--tso on` on the 1.0
   code (for example 4,342 in 3.2 million for two `fstp qword`) and none after the fix
   (`e57afd2a0`). Criterion 5's "0 forbidden outcomes with everything on" did not cover
-  these stores, nor RSP-based accesses (round 3; "Known limits").
+  these stores, nor stack-relative accesses (found in round 3, ordered in round 4).
 - **`rep stos{w,d,q}` with string ordering on could lose its count-zero test.** The loop
   had no placeholder before its release store, so the misaligned-access handler, patching
   an element across 16 bytes, could overwrite the loop's count-zero test; a later `rep
@@ -1501,15 +1605,18 @@ Found by the independent review of the integrated round 2 branch, fixed on
   `Scripts/macos_asm_tests.py` now runs nasm in the map's directory and fails if no map
   is written.
 
-## Known defects found in round 3 (not yet fixed)
+## Known defects found in round 3 (all fixed in round 4)
 
-Added 28 November 2026, from round 3 on a Mac mini `Mac18,5` (Apple M6, macOS 27.2.1).
-None of these is fixed; fixing them is round 4's first work. Details and evidence: the
+Added 28 November 2026, from round 3 on a Mac mini `Mac18,5` (Apple M6, macOS 27.2.1);
+each was fixed in round 4, with a test that failed before. Details and evidence: the
 umbrella repository's `docs/testing/round-3-report.md` ("Things noticed") and the files it
 names.
 
-- **Stack-relative accesses are not ordered, even with every ordering setting on.** See
-  "Known limits" below and the report-only `GAP-MP-rsp-*` tests in `FEXCoreOrderingTest`.
+- **Fixed in round 4 (`macos/wp-r4-ordering`): stack-relative accesses were not ordered,
+  even with every ordering setting on.** Now ordered under the existing settings: "Stack-relative
+  accesses and `movntdqa` (round 4)" in the ordering section; round 3's report-only
+  `GAP-MP-rsp-*` tests are hard tests (`MP-rsp-ld`, `MP-rsp-st` and eleven more shapes, all
+  but `MP-ret` failing before).
 - **Fixed in round 4 (`macos/wp-r4-library`): a guest is told it has one CPU core.** The
   core count came from a Linux `/sys` path that does not exist on macOS
   (`Source/Common/CPUInfo.cpp`), so CPUID reported one logical processor (leaf 1 EBX
@@ -1540,12 +1647,14 @@ names.
   in the key. Test: `fexmac_library_test cache-identity-*` (compiled 0 across binaries
   with one identity, everything without one or with another library build; failed
   before).
-- **Found and fixed in round 4: code on a host page with mixed protections could run
+## Found in round 4 (all fixed in round 4)
+
+- **Fixed: code on a host page with mixed protections could run
   stale** after a guest store to a guest page the guest may not write (the store
   succeeds there: the enforcement limit below), whether the old translation was compiled
   in the run or loaded from the cache. Blocks from such pages now check their bytes before
   every instruction. Test: `fexmac_library_test mixed-page-*` (failed before).
-- **Found and fixed in round 4:** a code cache write that ran out of space left a torn
+- **Fixed:** a code cache write that ran out of space left a torn
   tail that wasted the generation (entries lost to early rotations), now cut back
   (`Scripts/macos_cache_nospace_tests.py`); the shared current code buffer pointer was
   read at thread creation without a lock (a data race ThreadSanitizer reports), now
@@ -1557,6 +1666,10 @@ names.
   100 signals (macOS's context for it has a stale page-fault syndrome and address 0), now
   told apart by the instruction at `pc` (`fexmac_library_test
   sent-segv-during-guest-code`).
+- **Fixed: a failing `lock cmpxchg`, `cmpxchg8b` or `cmpxchg16b` was not a full fence**
+  (since 1.0, upstream's code): it rested on this chip never letting a store pass a failing
+  `casal`; now fenced ("A failing `lock cmpxchg` is a full fence (round 4, task A9)";
+  `fexmac_hook_test cas-fail-fence-code`, which failed before).
 
 ## Known limits
 
@@ -1596,34 +1709,25 @@ Of the platform (macOS on Apple silicon):
 
 Of memory ordering (criterion 5):
 
-- **RSP-based accesses are not ordered, even with every ordering setting on** (found by
-  the round 3 review of task A; the same rule as upstream FEX, `IsNonTSOReg`, extracted
-  upstream in `025a06033`). With `TSOENABLED`, `VECTORTSOENABLED` and
-  `MEMCPYSETTSOENABLED` all on, these guest accesses are emitted as plain loads and stores
-  (no acquire, release or barrier):
-  - every memory operand whose base or index register is RSP
-    (`OpcodeDispatcher.cpp` `DecodeAddress`, `IsNonTSOReg` in `OpcodeDispatcher.h`), scalar
-    and vector;
-  - the stack accesses of `push`, `pop`, `call`, `ret`, `enter` and `leave` (the IR's `Push`
-    and `Pop`, JIT `MemoryOps.cpp`: pre- and post-indexed `str`/`ldr`);
-  - non-temporal accesses (`MemoryAccessType::STREAM`, `VLoadNonTemporal`,
-    `VStoreNonTemporal`): `movntdqa`/`vmovntdqa` loads (on ordinary write-back memory x86
-    orders them like any load), and non-temporal stores (`movnti`, `movntdq`, `movntps`,
-    `movntpd`, `movntq`, `movntss`, `movntsd`), which x86 itself orders only weakly;
-  - inside a range that has force-TSO metadata, every instruction not listed in it
-    (only the testing hook `fexmac_testing_force_tso` adds such ranges on macOS).
-
-  Affected guest code: an object on one thread's stack that another thread reads or
-  writes while its owner accesses it RSP-relative (as compilers address locals:
-  completion flags, latches, results handed back to a waiting thread), and the stack
-  slots of `push`/`pop`. Accesses to the same object through another register are
-  ordered. Measured on the M6 by the review (`--tso on`, as built, user-interactive QoS,
-  3.2 million tries each): `GAP-MP-rsp-ld` (reader loads the flag through rsp) 19,388
-  and `GAP-MP-rsp-st` (writer stores data and flag through rsp) 1,017 forbidden outcomes;
-  the `MP` control 0. The two tests are in `FEXCoreOrderingTest` as report-only known
-  gaps (counted in its summary line, never failing the run with ordering on). Not changed
-  in round 3; ordering these accesses is a decision for the owner, with its cost in the
-  umbrella's round 3 report (task A).
+- **Non-temporal stores are not ordered** (`movnti`, `movntdq`, `movntps`, `movntpd`,
+  `movntq`, `movntss`, `movntsd`, `vmovntdq`, `vmovntps`, `vmovntpd`; `MemoryAccessType::STREAM`,
+  `VStoreNonTemporal`): they stay plain stores with every ordering setting on, because x86
+  orders them only weakly. Intel's write ordering ("Writes to memory are not reordered with
+  other writes") lists as an exception the "streaming stores (writes) executed with the
+  non-temporal move instructions (MOVNTI, MOVNTQ, MOVNTDQ, MOVNTPS, and MOVNTPD)" (SDM vol.
+  3A, 253668-093US, 11.2.2), and AMD excepts non-temporal stores from its store order (APM
+  vol. 2, 24593 rev. 3.38, 7.1.2 and 7.2); `sfence`, `mfence` and locked instructions
+  order them. What x86 does keep, and the plain store keeps here too: a non-temporal store
+  is not performed before an earlier load ("Writes are not reordered with older reads",
+  without that exception), and every load is an acquire (or a load followed by `dmb ishld`)
+  with ordering on, which orders every later access after it; `sfence` is `dmb st`, `mfence`
+  `dmb sy`, and a locked instruction is a release, each of which orders the plain store
+  before later stores. (Round 4 found no litmus test that tells this from x86, which allows
+  the reorderings the plain store permits.) `movntdqa`/`vmovntdqa` loads, which x86 orders
+  like any load on ordinary memory, are ordered since round 4.
+- Inside a range that has force-TSO metadata, every instruction not listed in it is
+  translated without ordering (only the testing hook `fexmac_testing_force_tso` adds such
+  ranges on macOS).
 
 Of fault handling (criterion 4, met with documented limits):
 

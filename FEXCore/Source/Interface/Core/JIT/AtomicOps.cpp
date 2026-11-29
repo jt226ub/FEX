@@ -46,6 +46,27 @@ DEF_OP(CASPair) {
     mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
     mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
     caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
+#ifdef __APPLE__
+    // macOS port (round 4, task A9): a failing cmpxchg8b/cmpxchg16b is still a locked
+    // read-modify-write on x86, a full fence; a failing caspal writes nothing, so it is
+    // only an acquire load and an earlier store that is not a release could pass it. A
+    // full barrier on the failure path (the comparison neither sets the flags nor needs
+    // a register beyond the scratch ones; Expected0/1 are still intact here).
+    {
+      ARMEmitter::ForwardLabel Matched;
+      eor(ARMEmitter::Size::i64Bit, TMP1, CaspalDst0, Expected0);
+      eor(ARMEmitter::Size::i64Bit, TMP2, CaspalDst1, Expected1);
+      if (EmitSize == ARMEmitter::Size::i32Bit) {
+        orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+        (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Matched);
+      } else {
+        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Matched);
+      }
+      dmb(ARMEmitter::BarrierScope::ISH);
+      (void)Bind(&Matched);
+    }
+#endif
 
     if (CaspalDst0 != Dst0) {
       mov(ARMEmitter::Size::i64Bit, Dst0, CaspalDst0);
@@ -103,6 +124,29 @@ DEF_OP(CAS) {
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
+#ifdef __APPLE__
+    // macOS port (round 4, task A9): a failing lock cmpxchg is still a locked
+    // read-modify-write on x86 and a full fence (Intel SDM vol. 2A, CMPXCHG); a failing
+    // casal writes nothing and is architecturally only an acquire load, so an earlier store
+    // that is not a release (vector, string or unordered stores) could be passed by a later
+    // load. A full barrier on the failure path. The comparison uses scratch registers and
+    // leaves the flags alone (the IR computes them after); TMP1 holds the old value
+    // shifted so that only the operand's bits are compared.
+    {
+      const int Bits = IR::OpSizeAsBits(IROp->Size);
+      mov(ARMEmitter::Size::i64Bit, TMP2, Expected);
+      casal(SubEmitSize, TMP2, Desired, MemSrc);
+      ARMEmitter::ForwardLabel Matched;
+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP2, Expected);
+      if (Bits < 64) {
+        lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 - Bits);
+      }
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Matched);
+      dmb(ARMEmitter::BarrierScope::ISH);
+      (void)Bind(&Matched);
+      mov(EmitSize, Dst, TMP2.R());
+    }
+#else
     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
       casal(SubEmitSize, Dst, Desired, MemSrc);
     } else {
@@ -110,6 +154,7 @@ DEF_OP(CAS) {
       casal(SubEmitSize, TMP2, Desired, MemSrc);
       mov(EmitSize, Dst, TMP2.R());
     }
+#endif
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     ARMEmitter::ForwardLabel LoopNotExpected;
