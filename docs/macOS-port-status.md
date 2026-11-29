@@ -410,15 +410,63 @@ before the limit check, and at translation a guarded call per guest-code read an
 lookup per block, no kernel query (round 5's first version made three region queries per
 translation; with one block per translation that cost 2 to 4 times the translation time,
 review of 1b, D2). With one translation per block (the review's `TrBench.c`,
-`TR_INDIRECT=1`, alternated, three rounds, load 7 to 13,
-`r5-logs/1b/trbench-review-tool-epoch.log`): one thread, ratio to `macos/v1` 1.007 on
-registered and 1.024 on unregistered memory; eight threads 0.999 unregistered and 1.03 on
-registered RWX code (byte-checked with several threads). Self-modifying workload
-(`r5-logs/1b/smc-bench-final.log`): one thread 1.5 to 6% slower, two threads 2.4 times
-faster than `macos/v1` (and right); the instruction tests' SMC cases under `mtrack` 0.99 to
-1.03 (`asm-smc-mtrack-cost.log`). Headline at scalar ordering against `macos/v1`
-(`r5-logs/1b/headline-final`, 3 x 5 launches, load 9 to 10, not quiet): 1.014 +- 0.048
-(95%), median 0.985.
+`TR_INDIRECT=1`, alternated, load 7 to 13): one thread, ratio to `macos/v1` 1.007 on
+registered and 1.024 on unregistered memory (`trbench-review-tool-epoch.log`); after the
+second review's redesign, RWX code, four rounds: one thread 1.08 wall and 1.05 CPU (one
+noisy round of four), eight threads 0.99 wall and 1.01 CPU (`trbench-rwx-redesign.log`;
+before the redesign 1.35 to 1.40 CPU there). Self-modifying workload (a function
+rewritten and called 20,000 times, `smc-bench-redesign.log`): one thread 35.2/32.0/36.9 us
+per iteration on `macos/v1` against 34.9/35.2/38.1; two threads 34.0/34.8/38.2 (and wrong)
+against 15.4/20.2/21.9 (and right). The instruction tests' SMC cases under `mtrack` 0.99
+to 1.03 (`asm-smc-mtrack-cost.log`).
+
+**Headline figures and the self-modifying-code default.** Every headline figure in this
+document before round 5's second review of 1b was taken with `SMCCHECKS none`:
+`FEXCoreBench` states it unless told otherwise, because the benchmark never writes its
+code. Embedders get the library's default, `mtrack` (write protection of translated code
+with registered memory). `Scripts/macos_bench.py` now has `tso_scalar_mtrack` (the
+default, code registered as the benchmark registers it: read-execute, its 4K segments
+sharing 16K host pages with data), `tso_scalar_mtrack_rwx` (code registered RWX,
+`--code-rwx`) and `tso_scalar_mtrack_rwx2` (RWX and a second guest thread handle that
+never runs, `--extra-thread`). Headline (15 kernels, scalar ordering), this branch against
+`macos/v1`, 6 rounds x 3 launches, order alternated per round, load 6.5 to 10.5, geometric
+mean of per-launch ratios with 95% intervals (`r5-logs/1b/headline-default2/
+comparison.txt`):
+
+| configuration | this branch / `macos/v1` |
+|---|---|
+| `SMCCHECKS none` (what the gate measured so far) | 1.016 +- 0.017 |
+| library default `mtrack`, code R+X (the benchmark's layout) | 1.028 +- 0.045 |
+| `mtrack`, code RWX | 1.028 +- 0.034 |
+| `mtrack`, code RWX, idle second thread | 1.332 +- 0.041 |
+
+| within one build | this branch | `macos/v1` |
+|---|---|---|
+| `mtrack` R+X against `none` | 1.542 +- 0.052 | 1.529 +- 0.041 |
+| `mtrack` RWX against `mtrack` R+X | 0.762 +- 0.013 | 0.760 +- 0.014 |
+| `mtrack` RWX, idle second thread, against RWX one thread | 1.296 +- 0.020 | 1.000 +- 0.012 |
+
+What the figures mean for an embedder:
+- At the library default the benchmark runs 1.54 times its `SMCCHECKS none` time on both
+  builds (interp 2.7, fft 8.1, calls 3.9): its R+X code shares 16K host pages with its
+  data, and code on such MIXED pages checks its bytes before every instruction (round 4,
+  A6: a guest store to data there would change the code unseen otherwise). Registered RWX
+  the same code is write-protected instead, 0.76 of that (a data store to such a page is a
+  code write: a fault and a re-translation; the benchmark makes 184 in a run).
+- With a second guest thread, RWX code on a host page that the guest WRITES (here: data
+  sharing the hot code's 16K page) moves to byte checks at that page's first write
+  (one write in the benchmark), and costs 1.30 against one thread. `macos/v1` shows 1.00
+  there because it keeps the write-protection window with several threads, which runs
+  stale code when a thread writes its own code (the defect this round fixed); write
+  protection with several threads cannot tell a data store from a code store on the same
+  host page (protection is per 16K page and per process), and completing the store needs
+  the page writable for every thread. Pages no thread writes keep full speed with any
+  number of threads (`mc-hook-smc-only-written-pages`; translation of RWX code on eight
+  threads 0.99 of `macos/v1`).
+- So: put code on 16K host pages of its own (16K-aligned segments, or at least no data on
+  a code segment's host pages). Then R+X code is neither write-protected nor checked, and
+  RWX code is write-protected and never moved unless the guest really writes its code.
+  (Not measured with the benchmark, whose segments are 4K-aligned.)
 
 ## x86 memory ordering between threads
 
@@ -1818,6 +1866,19 @@ signals after its access check (D9). Also found while fixing: converting code pa
 byte checks made them writable before discarding their translations (a stale window for
 a thread running translated code), and translating a byte-checked block was quadratic in
 its length (0.6 s for 6,000 instructions).
+
+## Found by the second review of round 5, item 1b (fixed in round 5)
+
+E1: memory unregistered and reused for a foreign mapping was made inaccessible by an
+announcement (released pages are now left alone); E2: the stale-fault classification
+livelocked under unrelated changes (page-local now, through a safe point); E3: every
+multi-threaded guest's writable code was byte-checked (now only pages written while
+several threads exist); E4: a fetch from byte-checked code made inaccessible was a data
+read (now a fetch fault, never the embedder's); E5: the full rule for suspended threads is
+in `fexmac.h`; E6: `fexmac_fault_access` for `clflush` fixed, its other limits stated and
+pinned by tests; E7/E8: test fixes and coverage. The `ExitFunctionLink` fix also closes a
+`macos/v1` defect without any self-modifying code (after `fexmac_invalidate` a thread ran
+the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test linkrace`).
 
 ## Known limits
 

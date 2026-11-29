@@ -1069,12 +1069,26 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * pages for a range) and, unless it interrupted this thread's own fault handling, until
  * misaligned-atomic emulations in progress on other threads end (one emulated access
  * each). Every holder runs with asynchronous signals blocked, so a signal handler never
- * waits for its own thread. But a thread SUSPENDED (thread_suspend: a profiler, a
- * garbage collector stopping the world, a debugger) inside one of those sections stops
- * the others for as long as it stays suspended: a limit call on that page, and guest
- * faults on memory being changed, wait for it. An embedder that suspends guest threads
- * must not call fexmac_memory_limit until it resumes them (or must suspend them only in
- * its own code). In a fork child, fexmac_after_fork(context, 1) clears whatever a thread
+ * waits for its own thread.
+ *
+ * SUSPENDING GUEST THREADS (thread_suspend: a profiler, a garbage collector stopping the
+ * world, a debugger). The library waits for other threads in three places, so while any
+ * guest thread's host thread is suspended:
+ *  (1) suspended at an arbitrary point (it may be inside a protection change or a
+ *      misaligned-atomic emulation): no fexmac_memory_limit from any thread or signal
+ *      handler (it may wait for the suspended thread's page lock or emulation), and guest
+ *      faults on memory whose protection is being changed wait for the change;
+ *  (2) suspended in translated code or in the embedder's own fault handler: no
+ *      fexmac_memory_changed_wait (it waits for that thread's next safe point), and no
+ *      other guest thread may store to a code page for the first time since the context
+ *      has several guest threads (that store moves the page to byte checks and waits for
+ *      every thread running translated code to pass a safe point; a store to data, or to a
+ *      page already moved, never waits);
+ *  (3) suspended only inside the embedder's own code, outside every fexmac_* call and
+ *      every signal handler the library is part of: no restriction.
+ * The safe way to hold a guest thread still is fexmac_thread_request_stop and waiting for
+ * its run to return FEXMAC_STOP_REQUESTED: the thread is then outside translated code and
+ * holds nothing of the library's. In a fork child, fexmac_after_fork(context, 1) clears whatever a thread
  * the child does not have was holding. Each call needs the context to exist: called
  * during or after fexmac_context_destroy they return FEXMAC_ERROR_INVALID_HANDLE (the
  * destroy waits for calls in progress).
@@ -1158,7 +1172,8 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * push, a vector store). If it returns without lifting the limit, the instruction faults
  * again (as with any handler that returns without fixing the cause). It may instead
  * leave with siglongjmp, as from any fault. Whether the access reads or writes:
- * fexmac_fault_access (the hardware's syndrome says "read" for some writes). An access
+ * fexmac_fault_access (the hardware's syndrome says "read" for some writes; see there for
+ * what it can and cannot tell). An access
  * that crosses from one limited page into another may fault on the HIGHER page first
  * (the translator stores a 32-byte vector as two 16-byte halves, high half first; x86
  * leaves the order of a crossing store's pieces unspecified too). Faults on limited pages
@@ -1167,7 +1182,13 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * the library reading a stopped instruction's bytes): the embedder's handler sees them
  * like any fault in its process (fexmac_fault_access returns 0 for them) and lifts the
  * limit as for the guest's own. The translator's reads of guest code never reach it:
- * fexmac_handle_fault claims them (see below). A guest access the
+ * fexmac_handle_fault claims them (see below); nor does the check that code moved to byte
+ * checks (self-modifying code with several threads) makes of its own bytes before each
+ * instruction: on a page the limit makes unreadable that is an instruction fetch, and the
+ * thread stops with a fetch fault as described next. (So an embedder that materialised
+ * guest CODE lazily on a no-access page, from its own handler's fault, now gets a fetch
+ * fault stop instead: it should make the code present, announce it with
+ * fexmac_memory_changed, and run the thread again.) A guest access the
  * guest's own protection does not allow is the guest's fault first (FEXMAC_STOP_GUEST_
  * FAULT, as x86 orders it), whatever the limit. An instruction fetch from a host page
  * whose limit forbids reading cannot fault in the host (the translator reads code, it
@@ -1342,13 +1363,20 @@ FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontex
 
 /* For a SIGBUS or SIGSEGV that fexmac_handle_fault left to the embedder (an access its
  * limit refuses, 2.4): whether the guest instruction that faulted reads or writes,
- * FEXMAC_ACCESS_READ or FEXMAC_ACCESS_WRITE, as x86 counts it (a read-modify-write, a
- * failing compare-and-exchange included, writes); 0 if the fault is not in translated
- * code (a fault in host code inside a fexmac_* call: fexmac_thread_call's stack writes,
- * say, which are writes). The hardware's own syndrome is not enough: Apple silicon reports
- * an alignment fault of a misaligned atomic that writes as a read, and an atomic on an
- * inaccessible page as a read. Async-signal-safe; reads the instruction at the context's
- * pc. Since 2.4. */
+ * FEXMAC_ACCESS_READ or FEXMAC_ACCESS_WRITE, from the host instruction that faulted
+ * (stores, atomics including a failing compare-and-exchange, and vector and string stores
+ * are writes; clflush is a read, as x86 checks it); 0 if the fault is not in translated
+ * code. What it cannot tell: (a) a guest read-modify-write (add [m], r; inc [m]) that does
+ * not use an atomic is a load and a store on the host, and on a page the limit makes
+ * inaccessible the LOAD faults first: READ, although x86 counts the instruction as a
+ * write (on a read-only limit the store faults: WRITE); (b) an access that crosses from
+ * an unlimited page into a limited one, when the core runs it as a misaligned access it
+ * emulates (scalar ordering's default, also a plain 8-byte load), faults inside the
+ * library's emulation: 0; (c) faults in host code inside a fexmac_* call
+ * (fexmac_thread_call's stack writes, which are writes): 0. The hardware's own syndrome is
+ * not enough either: Apple silicon reports an alignment fault of a misaligned atomic that
+ * writes as a read, and an atomic on an inaccessible page as a read. Async-signal-safe;
+ * reads the instruction at the context's pc. Since 2.4. */
 FEXMAC_EXPORT int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext);
 
 #ifdef __cplusplus

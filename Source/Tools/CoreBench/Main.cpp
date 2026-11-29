@@ -621,6 +621,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "FEXCoreBench: FAIL: the guest did not finish as the benchmark ABI requires\n");
     _exit(ExitContractBroken);
   }
+  // What self-modifying-code detection did (the benchmark never writes its code: these are
+  // stores to data on host pages shared with code).
+  fprintf(stderr, "FEXCoreBench: code writes handled %llu\n", static_cast<unsigned long long>(fexmac_memory_code_write_count(Context)));
   fexmac_thread_destroy(MainThread);
   if (IdleThread) {
     fexmac_thread_destroy(IdleThread);
