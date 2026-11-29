@@ -6,7 +6,7 @@
  *
  *   fexmac_startup_bench --image guest.bin --mb M [--threads N] [--code distinct|same]
  *                        [--copies K] [--processes P] [--core fast|efficiency|default]
- *                        [--cache DIR] [--option NAME=VALUE]...
+ *                        [--cache DIR] [--option NAME=VALUE]... [--no-host-call]
  *
  * The guest is a chain of functions (guest.bin, with offsets.txt beside it); running
  * the first n of them runs about M MiB of guest code once. Each guest thread runs the
@@ -22,7 +22,8 @@
  * unless the code buffer was full and started again) as the time running alone; the
  * blocks compiled and loaded from the code cache; and the CPUs each thread was seen on
  * (at a host-call point every 256th function; E = CPUs 0-5, S = 6-7, P = 8-11 on the
- * M6). Every checksum is compared with the arm64 build of the same C (guest-native
+ * M6; with --no-host-call no host-call point is registered, the guest's call there runs a
+ * `ret`, and only the CPUs seen at the start and end are recorded). Every checksum is compared with the arm64 build of the same C (guest-native
  * beside the image), so a run that did not really execute the code fails.
  *
  * --core fast: user-interactive QoS for every guest thread (Super and Performance cores
@@ -43,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -67,6 +69,7 @@ static unsigned Threads = 1, Copies = 1, Processes = 0, CopyIndex = 0;
 static int SameCode;
 static const char* Core = "default";
 static const char* CacheDir;
+static int NoHostCall;
 static const char* Options[32][2];
 static size_t OptionCount;
 static uint64_t Functions;
@@ -262,9 +265,12 @@ static void CreateContext(void) {
   if (fexmac_context_create(&Config, &Context) != FEXMAC_OK) {
     Die("fexmac_context_create");
   }
-  void* P = mmap((void*)HostCallPage, 16384, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+  void* P = mmap((void*)HostCallPage, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+  if (P == (void*)HostCallPage) {
+    *(volatile uint8_t*)P = 0xC3; /* ret: with --no-host-call, the guest's calls there return at once */
+  }
   if (P != (void*)HostCallPage || fexmac_memory_map(Context, HostCallPage, 16384, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC) != FEXMAC_OK ||
-      fexmac_host_call_add(Context, HostCallPage, HostCall, NULL) != FEXMAC_OK) {
+      (!NoHostCall && fexmac_host_call_add(Context, HostCallPage, HostCall, NULL) != FEXMAC_OK)) {
     Die("cannot set up the host-call point");
   }
 }
@@ -353,6 +359,8 @@ static int RunThreads(const char* ImagePath, int Child) {
   } else {
     usleep(50000);
   }
+  struct rusage R0, R1;
+  getrusage(RUSAGE_SELF, &R0);
   const double Start = Now();
   atomic_store(&Go, 1);
   /* Poll, never join: a joining creator lends the workers its priority. */
@@ -360,6 +368,7 @@ static int RunThreads(const char* ImagePath, int Child) {
     usleep(500);
   }
   const double FirstEnd = Now();
+  getrusage(RUSAGE_SELF, &R1);
   fexmac_translation_counters After1;
   fexmac_translation_counters_init(&After1);
   fexmac_context_get_counters(Context, &After1);
@@ -397,10 +406,12 @@ static int RunThreads(const char* ImagePath, int Child) {
   char Cpus[512];
   PrintCpus(AllCpus, Cpus, sizeof Cpus);
   printf("%s: first run %.3f s [threads %.3f-%.3f], second run %.3f s [%.3f-%.3f], compiled %llu then %llu, loaded %llu, "
-         "cache %d, CPUs %s%s\n",
+         "cache %d, first run: %ld page faults, %ld voluntary and %ld involuntary context switches, %.3f s user %.3f s system, CPUs %s%s\n",
          Child ? "child" : "result", FirstEnd - Start, MinT, MaxT, SecondEnd - FirstEnd, MinS, MaxS,
          (unsigned long long)After1.blocks_compiled, (unsigned long long)(After2.blocks_compiled - After1.blocks_compiled),
-         (unsigned long long)After1.blocks_loaded, (int)After1.cache_state, Cpus, Failed ? " CHECKSUM OR STOP FAILED" : "");
+         (unsigned long long)After1.blocks_loaded, (int)After1.cache_state, R1.ru_minflt - R0.ru_minflt, R1.ru_nvcsw - R0.ru_nvcsw, R1.ru_nivcsw - R0.ru_nivcsw,
+         (R1.ru_utime.tv_sec - R0.ru_utime.tv_sec) + (R1.ru_utime.tv_usec - R0.ru_utime.tv_usec) * 1e-6,
+         (R1.ru_stime.tv_sec - R0.ru_stime.tv_sec) + (R1.ru_stime.tv_usec - R0.ru_stime.tv_usec) * 1e-6, Cpus, Failed ? " CHECKSUM OR STOP FAILED" : "");
   fflush(stdout);
   return Failed ? 1 : 0;
 }
@@ -509,6 +520,10 @@ int main(int argc, char** argv) {
     const char* V = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(A, "--child")) {
       Child = 1;
+      continue;
+    }
+    if (!strcmp(A, "--no-host-call")) {
+      NoHostCall = 1;
       continue;
     }
     if (!V) {

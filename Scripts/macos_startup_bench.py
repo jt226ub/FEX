@@ -26,6 +26,10 @@ data), so the bench program can map copies of it at other addresses: copy t is t
 t's "distinct" code. The same C is compiled for arm64 natively (guest-native), whose
 results the bench program's checksums must equal: proof the translated code ran.
 
+Host-call points. By default the bench program registers one (fexmac_host_call_add), as an
+embedder that uses host calls does; --bench-args --no-host-call registers none (the guest's
+call there runs a `ret`). The two differ a great deal with several threads (round 5, 1c).
+
 Sizes are megabytes of guest code from f_0 to f_n. The bench program's first run of the
 chain on each thread is the figure (translation plus running); a second run of the same
 chain on the same threads, with everything translated, is the running time alone.
@@ -245,6 +249,11 @@ def main():
     ap.add_argument("--sizes", default="1,10,50")
     ap.add_argument("--cores", default="fast,efficiency")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--shapes", default="t1,t1x8,t8,t8same,p8",
+                    help="t1: one thread; t1x8: one thread, 8 copies in turn (the same total work as t8); t8: 8 threads, "
+                         "distinct code; t8same: 8 threads, the same code; p8: 8 processes, one thread each")
+    ap.add_argument("--bench-args", default="", help="more arguments for every run, e.g. --no-host-call")
+    ap.add_argument("--caches", default="none,cold,warm", help="none: cache off; cold: an empty cache; warm: the cold run's cache")
     a = ap.parse_args()
     meta = build_guest(a.out, a.functions, a.per_file, a.seed, a.jobs)
     if a.build_only:
@@ -253,29 +262,40 @@ def main():
         sys.exit("--bench is needed to run")
     image = os.path.join(a.out, "guest", "guest.bin")
     log = open(os.path.join(a.out, "runs.txt"), "a")
+    shapes = {"t1": ["--threads", "1"], "t1x8": ["--threads", "1", "--copies", "8"],
+              "t8": ["--threads", "8", "--code", "distinct"], "t8same": ["--threads", "8", "--code", "same"],
+              "p8": ["--processes", "8"]}
+    caches = a.caches.split(",")
     for core in a.cores.split(","):
         for mb in a.sizes.split(","):
-            for shape in (["--threads", "1"], ["--threads", "8", "--code", "distinct"], ["--threads", "8", "--code", "same"],
-                          ["--processes", "8"]):
-                for cache in ("none", "cold", "warm"):
-                    for rep in range(a.reps):
-                        cmd = [a.bench, "--image", image, "--mb", mb, "--core", core, *shape]
-                        cdir = os.path.join(a.out, "cache-%s-%s-%s" % (core, mb, "-".join(shape).replace("--", "")))
+            # The machine's load for this group, measured the way the benchmark's gate does.
+            m = subprocess.run([sys.executable, os.path.join(ROOT, "Scripts", "macos_bench.py"), "--measure-load", "10"],
+                               capture_output=True, text=True)
+            line = "== core %s, %s MiB: other processes' load before the group: %s" % (core, mb, m.stdout.strip().replace("\n", " / "))
+            print(line, flush=True)
+            log.write(line + "\n")
+            for rep in range(a.reps):
+                for cache in caches:
+                    for name in a.shapes.split(","):
+                        shape = shapes[name]
+                        cmd = [a.bench, "--image", image, "--mb", mb, "--core", core, *shape, *a.bench_args.split()]
+                        cdir = os.path.join(a.out, "cache-%s-%s-%s%s" % (core, mb, name, a.bench_args.replace(" ", "").replace("-", "")))
                         if cache == "cold":
                             shutil.rmtree(cdir, ignore_errors=True)
                         if cache != "none":
                             cmd += ["--cache", cdir]
                         load = os.getloadavg()[0]
-                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-                        line = "load %.1f | %s | exit %d | %s" % (load, " ".join(cmd[1:]), r.returncode,
-                                                                  (r.stdout.strip().splitlines() or [""])[-1])
+                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+                        line = "load %.1f | %s %s rep %d | %s | exit %d | %s" % (load, name, cache, rep, " ".join(cmd[1:]), r.returncode,
+                                                                            (r.stdout.strip().splitlines() or [""])[-1])
                         print(line, flush=True)
                         log.write(line + "\n" + r.stdout + r.stderr + "\n")
                         log.flush()
                         if r.returncode != 0:
                             print(r.stdout[-2000:], r.stderr[-2000:])
-                    if cache == "warm":
-                        shutil.rmtree(cdir, ignore_errors=True)
+            for name in shapes:
+                shutil.rmtree(os.path.join(a.out, "cache-%s-%s-%s%s" % (core, mb, name, a.bench_args.replace(" ", "").replace("-", ""))),
+                              ignore_errors=True)
     return 0
 
 
