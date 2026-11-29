@@ -44,6 +44,15 @@ public:
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+#ifdef __APPLE__
+  // A value that changes whenever an answer of QueryGuestExecutableRange may have changed
+  // without an invalidation of the range (the macOS embedding library: a context's second
+  // guest thread makes guest-writable code byte-checked). The frontend keeps the answer
+  // across blocks while it stays the same. 0: never changes.
+  virtual uint64_t ExecutableRangeEpoch() {
+    return 0;
+  }
+#endif
   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
 
   virtual void PreCompile() {}

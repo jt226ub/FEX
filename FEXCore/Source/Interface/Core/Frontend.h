@@ -201,6 +201,8 @@ private:
   // ExecutableRangeInfo::CheckCode of the current range, and whether a range with it was
   // entered while decoding the current instruction.
   bool ExecutableRangeCheckCode {};
+  // SyscallHandler::ExecutableRangeEpoch when the cached range was last valid.
+  uint64_t ExecutableRangeEpochSeen {~0ULL};
   bool InstructionInCheckedRange {};
 #endif
   bool HitNonExecutableRange {};

@@ -48,6 +48,7 @@ public:
   // non-executable address instead of reading it. Package F (cached-code keying) uses
   // the same answer. Memory.cpp.
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override;
+  uint64_t ExecutableRangeEpoch() override;
   // The core reports each guest page it starts translating code from. With SMCCHECKS
   // mtrack and registered memory, the library write-protects the page. Memory.cpp.
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
@@ -218,7 +219,13 @@ public:
   std::map<uint64_t, uint32_t> Forced;
   void StartTracking() {
     TrackingFlag.store(true, std::memory_order_release);
+    RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   }
+  // Raised whenever an answer of QueryGuestExecutableRange may change (guest pages, the
+  // bits it reads, the number of guest threads, tracking): the frontend keeps its cached
+  // range across blocks only while this stays the same (SyscallHandler::
+  // ExecutableRangeEpoch).
+  std::atomic<uint64_t> RangeEpoch {};
 
   // Emulations of misaligned atomics in progress in fault handlers, and protection
   // changes being applied. Apply raises ProtectionChanges and waits for Emulations to be

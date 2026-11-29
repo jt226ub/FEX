@@ -1373,7 +1373,9 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
   }
   // The second guest thread: guest-writable code is checked by its bytes from now on
   // (Memory.cpp, GuestMemory::HostSMCChecked).
-  if (context->Memory.GuestThreads.fetch_add(1, std::memory_order_acq_rel) == 1) {
+  const bool Second = context->Memory.GuestThreads.fetch_add(1, std::memory_order_acq_rel) == 1;
+  context->Memory.RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
+  if (Second) {
     EnterMultiThreadedSMC(context);
   }
   *out_thread = Thread;
@@ -1419,6 +1421,7 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
     Context->DeadThreads.push_back(thread);
   }
   Context->Memory.GuestThreads.fetch_sub(1, std::memory_order_acq_rel);
+  Context->Memory.RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   thread->Levels.clear();
   thread->Levels.shrink_to_fit();
   thread->CallDepth.store(0, std::memory_order_relaxed);

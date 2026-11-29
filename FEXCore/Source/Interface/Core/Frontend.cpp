@@ -1922,9 +1922,13 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 #ifdef __APPLE__
   // The embedding library's answer (executable, and whether blocks check their bytes)
   // can change between blocks without an invalidation (a context's second guest thread
-  // makes guest-writable code byte-checked): it is remembered only for the block being
-  // decoded. Readability is not part of it: the decoder's reads are guarded (PeekByte).
-  ResetExecutableRangeCache();
+  // makes guest-writable code byte-checked): it is kept only while the library's epoch
+  // stays the same. Readability is not part of it: the decoder's reads are guarded
+  // (PeekByte).
+  if (const uint64_t Epoch = CTX->SyscallHandler->ExecutableRangeEpoch(); Epoch != ExecutableRangeEpochSeen) {
+    ResetExecutableRangeCache();
+    ExecutableRangeEpochSeen = Epoch;
+  }
 #endif
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();

@@ -162,6 +162,10 @@ bool GuestMemory::SetHostBits(uint64_t HostPageAddress, uint8_t Set, uint8_t Cle
   uint8_t Old = __atomic_load_n(Byte, __ATOMIC_SEQ_CST);
   while (!__atomic_compare_exchange_n(Byte, &Old, static_cast<uint8_t>((Old & ~Clear) | Set), true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
   }
+  // The bits QueryGuestExecutableRange reads: translators look their range up again.
+  if ((Old ^ ((Old & ~Clear) | Set)) & (HostSMCChecked | HostLimitNoRead)) {
+    RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
+  }
   return true;
 }
 
@@ -309,6 +313,7 @@ bool GuestMemory::SetPages(uint64_t Address, uint64_t Size, uint8_t Value) {
     }
     __atomic_store_n(&Chunk[(Page & ((1ULL << ChunkShift) - 1)) / GuestPage], Value, __ATOMIC_RELEASE);
   }
+  RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   return true;
 }
 
@@ -691,6 +696,10 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
     // from them during the write may have read bytes the write then changed.
   });
   return Result;
+}
+
+uint64_t SyscallHandler::ExecutableRangeEpoch() {
+  return Context->Memory.RangeEpoch.load(std::memory_order_seq_cst);
 }
 
 FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) {
