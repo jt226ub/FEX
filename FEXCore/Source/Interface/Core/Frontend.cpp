@@ -1868,6 +1868,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+#ifdef __APPLE__
+  // The embedding library answers "is this guest code executable and readable now" from
+  // the host's own map too (fexmac 2.4: an embedder may make guest code inaccessible
+  // without telling it). The answer is remembered only for the block being decoded, so
+  // the decoder never reads a page that became inaccessible since an earlier block.
+  ResetExecutableRangeCache();
+#endif
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();
   VisitedBlocks.clear();
