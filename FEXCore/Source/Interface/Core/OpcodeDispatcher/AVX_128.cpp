@@ -1672,11 +1672,18 @@ void OpDispatchBuilder::AVX128_MASKMOV(OpcodeArgs) {
   // RDI source (DS prefix by default)
   auto MemDest = MakeSegmentAddress(X86State::REG_RDI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
 
+#ifdef __APPLE__
+  // macOS port (final review of round 4): only the selected bytes are stored, as on x86.
+  // A load of all the bytes, a blend and a store of all of them faulted on masked-off bytes
+  // and rewrote them with values another thread may have changed in between.
+  _VStoreVectorMasked(Size, OpSize::i8Bit, MaskSrc.Low, VectorSrc.Low, MemDest, Invalid(), MemOffsetType::SXTX, 1);
+#else
   Ref XMMReg = _LoadMemFPR(Size, MemDest, OpSize::i8Bit);
 
   // If the Mask element high bit is set then overwrite the element with the source, else keep the memory variant
   XMMReg = _VBSL(Size, MaskSrc.Low, VectorSrc.Low, XMMReg);
   _StoreMemFPR(Size, MemDest, XMMReg, OpSize::i8Bit);
+#endif
 }
 
 void OpDispatchBuilder::AVX128_VectorVariableBlend(OpcodeArgs, IR::OpSize ElementSize) {
