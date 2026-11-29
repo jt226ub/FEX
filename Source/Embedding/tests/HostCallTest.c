@@ -1777,7 +1777,9 @@ static fexmac_host_call_action AdoptingHost(fexmac_thread* Thread, fexmac_host_c
  * after the longjmp; its caller then makes a host call from a shallower frame. */
 struct Deeper {
   uint64_t Data, Jumper, Side;
-  int Entries, Unwound, MaxDepth, SideCalls, SideDepth, Problems;
+  int Entries, Unwound, MaxDepth, SideCalls, SideDepth, Problems, TooDeep, OtherStops;
+  int OtherStop;
+  uint64_t OtherFault;
 };
 static struct Deeper DP;
 static fexmac_host_call_action DeeperQsort(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
@@ -1801,8 +1803,15 @@ static fexmac_host_call_action DeeperQsort(fexmac_thread* Thread, fexmac_host_ca
     SetState(Thread, &U);
     return FEXMAC_HOST_CALL_JUMP;
   }
-  if (R != FEXMAC_OK) {
+  if (R == FEXMAC_ERROR_TOO_DEEP) {
+    ++DP.TooDeep;
+  } else if (R != FEXMAC_OK) {
     ++DP.Problems;
+  } else if (Stop.reason != FEXMAC_STOP_RETURNED) {
+    /* Any other stop of the nested call (for the record: a guest fault, ...). */
+    ++DP.OtherStops;
+    DP.OtherStop = Stop.reason;
+    DP.OtherFault = Stop.fault_address;
   }
   Call->rax = (uint64_t)-1;
   return FEXMAC_HOST_CALL_RETURN;
@@ -1872,7 +1881,12 @@ static void LongjmpCase(int Variant) {
         Push(&A, RAX);
       }
     } else if (Variant == 2) {
-      Bytes(&A, "48 81 ec 00 10 00 00"); /* sub rsp, 0x1000 */
+      /* sub rsp, 0x400: below the slot, nothing written. Small enough that 64 rounds
+       * (0x410 bytes each) stay inside the 256K test stack: with 0x1000 they needed
+       * 0x40400 bytes, so the deepest frames ran off the stack into whatever the kernel
+       * had mapped below it, and where that was unmapped the guest faulted one level
+       * early (max depth 63, 1 in 4 hardened runs). */
+      Bytes(&A, "48 81 ec 00 04 00 00");
     }
     MovImm(&A, RAX, Data);
     Bytes(&A, "48 ff 40 10");    /* inc qword [rax+16] */
@@ -1902,8 +1916,10 @@ static void LongjmpCase(int Variant) {
   fexmac_thread_create(Context, &Thread);
   const fexmac_stop Stop = RunFrom(Thread, (uint64_t)(uintptr_t)M.Code, M.StackTop);
   const uint64_t Longjmps = *(uint64_t*)(M.Data + 0x110);
-  printf("  variant %d: qsort entries %d, unwound %d, max depth %d, side calls %d (depth %d), longjmps %" PRIu64 ", stop %s, depth after %u\n", Variant,
-         DP.Entries, DP.Unwound, DP.MaxDepth, DP.SideCalls, DP.SideDepth, Longjmps, StopName(Stop.reason), fexmac_thread_call_depth(Thread));
+  printf("  variant %d: qsort entries %d, unwound %d, max depth %d, too deep %d, other nested stops %d (last %s at %#" PRIx64 "), side calls %d (depth %d),"
+         " longjmps %" PRIu64 ", stop %s, depth after %u\n",
+         Variant, DP.Entries, DP.Unwound, DP.MaxDepth, DP.TooDeep, DP.OtherStops, StopName((fexmac_stop_reason)DP.OtherStop), DP.OtherFault, DP.SideCalls,
+         DP.SideDepth, Longjmps, StopName(Stop.reason), fexmac_thread_call_depth(Thread));
   if (Variant <= 1) {
     Check(DP.Unwound == DP.Entries && DP.Entries == Rounds && DP.MaxDepth == 0 && DP.SideCalls == 1 && DP.SideDepth == 0 &&
             Stop.reason == FEXMAC_STOP_SYSCALL && fexmac_thread_call_depth(Thread) == 0 && DP.Problems == 0,
@@ -1924,8 +1940,14 @@ static void LongjmpCase(int Variant) {
   } else {
     /* The documented limit: neither sign is there, so the calls pile up to the depth
      * limit. Recorded, so a change shows up here. */
-    Check(DP.Unwound == 0 && DP.MaxDepth == FEXMAC_CALL_DEPTH_LIMIT, "LIMIT (rsp moved below the slot without writing it): not detected, as documented (unwound %d, max depth %d)",
-          DP.Unwound, DP.MaxDepth);
+    Check(DP.Unwound == 0 && DP.MaxDepth == FEXMAC_CALL_DEPTH_LIMIT && DP.TooDeep == 1 && DP.Problems == 0,
+          "LIMIT (rsp moved below the slot without writing it): not detected, as documented: the calls pile up to the limit and the next one is"
+          " TOO_DEEP (unwound %d, max depth %d, too deep %d)",
+          DP.Unwound, DP.MaxDepth, DP.TooDeep);
+    Check(DP.OtherStops == FEXMAC_CALL_DEPTH_LIMIT && DP.OtherStop == FEXMAC_STOP_SYSCALL && Stop.reason == FEXMAC_STOP_SYSCALL &&
+            fexmac_thread_call_depth(Thread) == 0,
+          "and the consequence is consistent: the guest's one exit system call stops each pending level in turn, then the top level; none left (%d, depth %u)",
+          DP.OtherStops, fexmac_thread_call_depth(Thread));
     while (fexmac_thread_call_depth(Thread)) {
       fexmac_thread_call_abandon(Thread);
     }
