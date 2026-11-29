@@ -697,6 +697,35 @@ round 4 these were emitted plain whatever the settings said (upstream FEX's rule
   one build is larger than any difference measured (a copy of the same binary read -2% to
   -6% against itself).
 
+**A failing `lock cmpxchg` is a full fence (round 4, task A9; found by the review of round
+4's task D0).** On x86 a `lock cmpxchg`, `cmpxchg8b` or `cmpxchg16b` whose comparison fails
+still makes a locked read and write ("the destination operand is written back if the
+comparison fails"; "the processor never produces a locked read without also producing a
+locked write", Intel SDM vol. 2A, CMPXCHG) and so orders every earlier access before every
+later one. The JIT emitted a lone `casal`/`caspal` (`JIT/AtomicOps.cpp`), which writes nothing
+when the comparison fails: what remains is an acquire load, which orders later accesses
+after it but not earlier stores before it, so an earlier store that is not itself a release
+(any store with ordering off, vector stores, string stores without string ordering, and
+until round 4 stack stores) could be passed by a later load (the Arm text on a failing CAS
+was not re-read this round: the official pages need a browser; the reasoning follows the
+formal model, where release ordering belongs to the write event, which a failing CAS does not
+have). This rested on the chip: the D0 review's native probe saw no store pass a failing
+`casal` in about 500 million tries on this M6, and the new litmus tests (`SB+cmpxchg-fail`,
+`SB+cmpxchg-fail-line`, `SB+cmpxchg8b-fail`, `SB+cmpxchg16b-fail`, `SB+lock-or0`,
+`SB+lock-add0`, `SB-sse+cmpxchg-fail`, `SB-sse+cmpxchg16b-fail`, `SB-sse+lock-or0`) hold with
+and without a fence in every mode, so they show nothing about the fence on this machine. Now,
+macOS only, the JIT compares the old value with the expected one in scratch registers
+(the flags are untouched) and executes `dmb ish` when they differ; `fexmac_hook_test
+cas-fail-fence-code` checks the translation for it (0 of 3 on `macos/v1`, 3 of 3 now).
+Code-cache port revision 9. The other locked forms (`xadd`, `xchg`, `lock
+add/adc/sub/sbb/or/and/xor/inc/dec/not`, `lock bts/btr/btc`, and the fence idioms `lock or
+[m], 0` and `lock add [m], 0`) are LSE atomic memory operations (`ldaddal`, `swpal`,
+`ldsetal`, `ldclral`, `ldeoral`), which always write, also when the value does not change, so
+they carry both acquire and release and need nothing; `lock neg` is a `casal` loop that ends
+only on success. The misaligned and split-lock paths emulate in the fault handler and return
+to the instruction after the `casal`, so the new barrier follows them too. The cost is in the
+umbrella's round 4 report (task A9).
+
 **x87 stores were not ordered (found in round 2, fixed).** `fst`/`fstp` to memory (32,
 64 and 80 bits) went through the x87 stack pass (`x87StackOptimizationPass.cpp`:
 `StoreStackMem` became a plain `_StoreMemFPR`, the 80-bit form a plain 8-byte `_StoreMemFPR`
@@ -1558,6 +1587,12 @@ Found by the independent review of the integrated round 2 branch, fixed on
   space) and two tests (`FEX_bugs/cmpxchg8b`, `cmpxchg16b`) failed in every mode;
   `Scripts/macos_asm_tests.py` now runs nasm in the map's directory and fails if no map
   is written.
+
+## Found in round 4
+
+- **A failing `lock cmpxchg`, `cmpxchg8b` or `cmpxchg16b` was not a full fence** (since
+  1.0, upstream's code): it rested on this chip never letting a store pass a failing
+  `casal`; now fenced ("A failing `lock cmpxchg` is a full fence (round 4, task A9)").
 
 ## Known defects found in round 3 (not yet fixed)
 
