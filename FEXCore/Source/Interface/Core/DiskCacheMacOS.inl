@@ -1273,6 +1273,13 @@ IndexedDB::StoreResult IndexedDB::StoreBatchMacOS(std::span<const PendingStore> 
   // torn index tail is repaired by the next writer (RepairIndexTail).
   if (!CacheFOZ.PWriteAll(CacheBatchBuffer.data(), CacheBatchBuffer.size(), CacheSize) ||
       !IndexFOZ.PWriteAll(IndexBatchBuffer.data(), IndexBatchBuffer.size(), IndexSize)) {
+    // Out of space (or another write error) part-way: cut both files back to where this
+    // batch began, under the locks. Left in place, the torn tail would only be skipped,
+    // never reused, and the generation would fill up with it (measured with
+    // Scripts/macos_cache_nospace_tests.py, "rotation": entries lost to early rotations).
+    // A failed truncation leaves the tail, which is harmless (nothing points into it).
+    CacheFOZ.Truncate(CacheSize);
+    IndexFOZ.Truncate(IndexSize);
     Count = 0;
     return Done(StoreResult::Failed);
   }
