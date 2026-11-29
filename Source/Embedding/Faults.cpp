@@ -699,10 +699,19 @@ namespace {
   // left as the host gave it.
   uint64_t RepStringFaultAddress(const FEXCore::Core::CPUState& State, uint64_t HostAddress, bool Write) {
     const auto* Bytes = reinterpret_cast<const uint8_t*>(State.rip);
+    // The guest's code bytes, read here in a signal handler: the host may have made them
+    // inaccessible since they were translated (2.4; a nested fault would end the
+    // process). Each 4K page they lie in is checked before it is read.
+    if (!HostMayRead(State.rip, 1)) {
+      return HostAddress;
+    }
     bool Rep = false;
     uint64_t SegmentBase = 0;
     size_t i = 0;
     for (; i < 15; ++i) {
+      if (i && ((State.rip + i) & 0xFFF) == 0 && !HostMayRead(State.rip + i, 1)) {
+        return HostAddress;
+      }
       const uint8_t B = Bytes[i];
       if (B == 0xF2 || B == 0xF3) {
         Rep = true;
@@ -715,7 +724,7 @@ namespace {
         break;
       }
     }
-    const uint8_t Opcode = i < 15 ? Bytes[i] : 0;
+    const uint8_t Opcode = i < 15 && (((State.rip + i) & 0xFFF) != 0 || HostMayRead(State.rip + i, 1)) ? Bytes[i] : 0;
     if (!Rep || (Opcode != 0xA4 && Opcode != 0xA5 && Opcode != 0xAA && Opcode != 0xAB) || (!Write && (Opcode & 0xFE) == 0xAA)) {
       return HostAddress;
     }
