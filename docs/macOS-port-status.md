@@ -1899,6 +1899,20 @@ byte checks made them writable before discarding their translations (a stale win
 a thread running translated code), and translating a byte-checked block was quadratic in
 its length (0.6 s for 6,000 instructions).
 
+## Found by the third review of round 5, item 1b (fixed in round 5)
+
+F1: with several threads a guest-writable page was write-protected only after its first
+translation had read it (a store in between unseen for good; also on `macos/v1`); F6: an
+allowed store under an embedder's write-watch reported as a guest fault (a store refused by
+code protection set during its classification); F2: a data read just after an instruction
+taken for a byte check; F7: the one-thread window decided and opened under two holds of the
+thread lock; F4: an embedder write window hid a guest thread's own code writes (one thread
+too); F3: a byte-check fetch fault mid-block was not exact; F5 documented. The invariant
+the mechanism keeps and every path checked against it: `docs/macOS-foreign-memory-design.md`.
+Each fix has a deterministic hook test that fails without it (`fexmac_memory_hook_test
+mc-hook-f*`, `mc-hook-*-waits-for-safe-points`), and every stress-type subtest ran 200
+consecutive times under induced load, built and hardened (`r5-logs/1b/stress-*`).
+
 ## Found by the second review of round 5, item 1b (fixed in round 5)
 
 E1: memory unregistered and reused for a foreign mapping was made inaccessible by an

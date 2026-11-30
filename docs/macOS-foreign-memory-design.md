@@ -186,3 +186,48 @@ The fix: with more than one guest thread, guest-writable code is byte-checked fr
 first translation and never write-protected (no window exists); the second thread's
 creation converts pages already protected; both core races are closed. See
 "Self-modifying code" in `docs/macOS-embedding-interface.md`.
+
+## Self-modifying code: the invariant, and every path checked against it
+
+(Round 5, after the third review of 1b. Three reviews each found a regression introduced by
+the previous fixes in this path; this section is the check that replaces patching
+reproducers.)
+
+**The invariant.** For every translated block that any thread can reach (in a lookup
+cache, a block link, a call/return stack, or being executed), and for every host page its
+bytes came from, either (a) that host page has been write-protected against every thread
+continuously since BEFORE the bytes were read, or (b) the block checks those bytes before
+each instruction. A page changes regime (loses its write protection, or becomes writable
+for everyone) only at a point where no thread can be executing, or creating, a block that
+relies on (a) for it: its blocks are discarded, every thread running translated code has
+passed a safe point since, and no translation from it is in progress (the core's
+invalidation lock, which translation holds shared, is held exclusively).
+
+The single exception is the one-thread code-write window: with exactly one guest thread,
+that thread is the only one that could store, and it is in the library's trampoline while
+the page is writable; anything translated from the page meanwhile checks its bytes or is
+discarded when the window closes.
+
+| path | where | how the invariant holds |
+|---|---|---|
+| translation starts reading a page | `Memory.cpp` `QueryGuestExecutableRange` (asked before the decoder reads any byte of a page, under the invalidation lock shared) | a guest-writable page not yet protected is write-protected here, under `Memory.Mutex` and through `Apply`, BEFORE the read (F1: before, after the block was decoded); if it cannot be (an open window, a failed `mprotect`, unreadable memory) the block checks its bytes; the range returned stops at the next writable host page not yet protected |
+| translation ends | `MarkGuestExecutableRange` (`Core.cpp` after `CompileCode`) | records the page as holding code; protects only what the query has not (no-op normally) |
+| a code-cache entry is loaded | `DiskCache.cpp` `Lookup` | its prefix is decoded through the decoder (so the query protects first); an entry must fit the queried range, which stops at unprotected writable pages; loaded blocks are marked as translated ones |
+| first code write, one thread | `ResolveCodeWrite` (window), `FinishCodeWrite` | the exception above; the decision and the window under ONE hold of the thread lock (F7); the page is in `Writers`, so translations from it meanwhile check their bytes, and those are discarded at the close |
+| first code write, several threads | `ReleaseSMCChecked` | the page is marked (`HostSMCChecked`: new translations check), its blocks discarded, every thread asked to resync, the target raised under the locks; then the writer waits for every thread running translated code to pass a safe point; only then is the page writable, for good (test `mc-hook-smc-move-waits-for-safe-points`) |
+| a thread is created | `EnterMultiThreadedSMC` | pages writable for everyone at that moment (open windows) are moved as above; write-protected pages stay (a) |
+| a thread is destroyed | `fexmac_thread_destroy` | moved pages stay moved; new pages get (a) again |
+| the embedder opens a write window | `WriteBegin` | translated guest-writable code pages of the range are moved to byte checks first and the window opens only after every thread passed a safe point (F4; one thread too); during the window translations check (`Writers`); the close discards (test `mc-hook-write-window-waits-for-safe-points`) |
+| the registration changes (map, protect, unmap) | `SetGuestMemory` | write-protected code pages of the range: blocks discarded, threads resynced, safe points waited for, THEN the protection changes (test `mc-hook-protect-waits-for-safe-points`) |
+| an embedder limit is set or lifted | `SetLimit`, `Apply` | the protection is computed from the state under the page lock; a limit only narrows; a lift gives back the code protection; a no-read limit makes the page non-executable for the translator |
+| a change is announced | `ProcessChanges` | the library's protection is forgotten only where the mapping or protection is no longer its own (the embedder changed it: outside the contract until announced), and then the range is invalidated in the same exclusive section |
+| unmap | `SetGuestMemory` (released pages) | nothing mapped, nothing translatable; the page is the embedder's |
+| `fexmac_invalidate` | `Invalidate` | discards; protection unchanged |
+| mixed host pages, `SMCCHECKS full` | `QueryGuestExecutableRange`, `Core.cpp` | (b) always; `none` detects nothing, by definition |
+
+Checked by deterministic hook tests (each fails with the property removed: mutants in
+`round1-work/r5-logs/1b/mutants/final9`): protection before the read
+(`mc-hook-f1-protect-before-read`), the safe-point wait of a move, of a registration change
+and of a write window (`mc-hook-*-waits-for-safe-points`), the one-hold window
+(`mc-hook-f7-window-and-thread-creation`), the lift racing a report
+(`mc-hook-f6-lift-during-report`).

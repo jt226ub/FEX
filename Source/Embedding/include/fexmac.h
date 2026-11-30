@@ -1008,7 +1008,14 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  * guest's call with EFAULT, as Linux would; fexmac_memory_write_begin_ex reports the
  * first such page). Otherwise, until the matching fexmac_memory_write_end, the host
  * pages of the range are writable and are not write-protected again for translated
- * code, and _end discards translations made from the range meanwhile. For the
+ * code, and _end discards translations made from the range meanwhile. Since such a page
+ * is writable for every thread, a host page of the range that holds translated
+ * guest-writable code first moves to byte checks (blocks translated from it check their
+ * guest bytes before every instruction, from then on), so that a guest thread's write to
+ * its own code there is still seen; for that, fexmac_memory_write_begin waits until every
+ * guest thread running translated code has passed a safe point (its own guest thread, if
+ * it is called from a system call callback, is not waited for). See "SUSPENDING GUEST
+ * THREADS" below. For the
  * embedder's own writes into memory the guest may not write (loading an image into
  * read-only or executable pages), fexmac_memory_write_begin_ex with FEXMAC_WRITE_FORCE
  * makes the host pages writable whatever the guest protection, until the matching
@@ -1085,11 +1092,12 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  *      handler (it may wait for the suspended thread's page lock or emulation), and guest
  *      faults on memory whose protection is being changed wait for the change;
  *  (2) suspended in translated code or in the embedder's own fault handler: no
- *      fexmac_memory_changed_wait (it waits for that thread's next safe point), and no
- *      other guest thread may store to a code page for the first time since the context
- *      has several guest threads (that store moves the page to byte checks and waits for
- *      every thread running translated code to pass a safe point; a store to data, or to a
- *      page already moved, never waits);
+ *      fexmac_memory_changed_wait (it waits for that thread's next safe point); no other
+ *      guest thread may store to a code page for the first time since the context has
+ *      several guest threads (that store moves the page to byte checks and waits for every
+ *      thread running translated code to pass a safe point; a store to data, or to a page
+ *      already moved, never waits); and no fexmac_memory_write_begin, fexmac_memory_map,
+ *      _protect or _unmap of a host page holding translated code (they wait the same way);
  *  (3) suspended only inside the embedder's own code, outside every fexmac_* call and
  *      every signal handler the library is part of: no restriction.
  * The safe way to hold a guest thread still is fexmac_thread_request_stop and waiting for

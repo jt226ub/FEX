@@ -757,6 +757,22 @@ count held by a thread it does not have; `fexmac_after_fork(context, 1)` clears 
 without the reset it waits for ever). Context destroy waits for calls in progress
 (`WaitForSignalSafeCalls`).
 
+**Self-modifying code with several threads, after the third review of 1b.** The
+invariant every path keeps, and the path-by-path check, are in
+`docs/macOS-foreign-memory-design.md` ("Self-modifying code: the invariant"). What changed:
+a guest-writable page is write-protected BEFORE the translator reads it (F1: after the
+decode, a store in between was never seen: `xrace` 876 stale of 1,000); an embedder write
+window, and a registration change, of a host page holding translated code wait for every
+thread's safe point first, and the window moves the page to byte checks (F4, with one
+thread too); the one-thread window is decided and opened under one hold of the thread lock
+(F7); a store refused by code protection that another thread's translation set while the
+store was being classified is a code write (F6, the interleaving measured with a debug
+build; before, a guest fault); a byte check's fault is recognised by the host instruction
+(F2); its state is exact (F3). A fault on an allowed access is not reported while other
+threads keep changing THAT page's protection (each change runs it again; stop requests are
+still answered): an embedder that churns the limit of a page the guest faults on delays
+the report for as long as it churns (F5).
+
 **Guest faults on allowed accesses** (round 5, reviews of 1b: D0, D3, E2). A guest access
 the registration allows that the host refused may be stale: a protection change was in
 progress (the library's, or the embedder's limit from another thread). The fault handler
