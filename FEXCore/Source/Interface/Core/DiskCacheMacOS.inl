@@ -62,7 +62,9 @@ namespace {
   //    store in x86's order; the 80-bit x87 store writes its upper 2 bytes first;
   //    maskmovq/maskmovdqu store only their selected bytes; maskmov* and emms/femms count as
   //    faulting or x87 for the register-cache flush; no undo record for enter N,0.
-  constexpr uint32_t PortCacheRevision = 12;
+  // 13: round 5: an undo record is cleared before the block exit of the instruction that
+  //    saved it (iretq, far call: the clear used to follow the exit and never ran).
+  constexpr uint32_t PortCacheRevision = 13;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

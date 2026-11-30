@@ -935,7 +935,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
 #ifdef __APPLE__
           if (UndoMask) {
-            Thread->OpDispatcher->ClearUndoRecord();
+            Thread->OpDispatcher->EndUndoRecord();
           }
 #endif
           if (Thread->OpDispatcher->HadDecodeFailure()) {
