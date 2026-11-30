@@ -2172,17 +2172,32 @@ namespace {
   // the store, as the two separate stubs' barriers do. The store's own slot and the STLR
   // stay as they are (still reached by any other path), and so does the store's own stub if
   // its slot was patched first. Returns the store if the load at PC is in that form.
-  std::optional<OrderedAccess> FusedStore(const uint32_t* PC, const OrderedAccess& Load) {
+  //
+  // It is a match on the code, not on where the code came from, so it also joins two
+  // separate guest instructions, a load into a register and then a store of it (mov rax,
+  // [rsi]; mov [rdi], rax: one of the commonest x86 pairs), and that is intended (second
+  // review of round 5, B1): falling through from the load always reaches the store's slot
+  // and then the store, so the stub does exactly what those instructions do, in order. A
+  // fault on the stub's store is reported at the store's site, which there is the second
+  // guest instruction, with the register already loaded, as x86 would
+  // (fexmac_review1b_test pair; fault differential rvw1b-pair*).
+  std::optional<OrderedAccess> FusedStore(FEXCore::Core::InternalThreadState* Thread, const uint32_t* PC, const OrderedAccess& Load) {
     if (Load.Store) {
-      return std::nullopt;
-    }
-    const uint32_t StoreSlot = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(PC[1])).load(std::memory_order_relaxed);
-    if (StoreSlot != NOP_INST && !BTarget(reinterpret_cast<uintptr_t>(&PC[1]), StoreSlot)) {
       return std::nullopt;
     }
     const auto Store = DecodeOrdered(PC[2]);
     if (!Store || !Store->Store || Store->Rt != Load.Rt || Store->Size != Load.Size) {
       return std::nullopt;
+    }
+    // The store's slot: its NOP, or the B to that store's own stub (second review, B5: not
+    // any B, which could be a jump over a store that the fused stub would then perform).
+    const uint32_t StoreSlot = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(PC[1])).load(std::memory_order_relaxed);
+    if (StoreSlot != NOP_INST) {
+      const auto StoreSite = reinterpret_cast<uintptr_t>(&PC[2]);
+      const auto Target = BTarget(reinterpret_cast<uintptr_t>(&PC[1]), StoreSlot);
+      if (!Target || (*Target & (StubSize - 1)) || !Thread->CTX->IsAddressInCodeBuffer(Thread, *Target) || !IsStubFor(*Target, StoreSite, *Store)) {
+        return std::nullopt;
+      }
     }
     return Store;
   }
@@ -2221,14 +2236,14 @@ namespace {
     const uint32_t Slot = std::atomic_ref<uint32_t>(SlotRef).load(std::memory_order_acquire);
     if (auto Target = BTarget(Site - 4, Slot)) {
       // Another thread made the stub after this one fetched the NOP: run the stub.
-      const auto Fused = FusedStore(PC, A);
+      const auto Fused = FusedStore(Thread, PC, A);
       if (Thread->CTX->IsAddressInCodeBuffer(Thread, *Target) &&
           (IsStubFor(*Target, Site, A) || (Fused && IsFusedStubFor(*Target, Site, A, *Fused)))) {
         StubsReused.fetch_add(1, std::memory_order_relaxed);
         return -4;
       }
     } else if (Slot == NOP_INST) {
-      const auto Fused = FusedStore(PC, A);
+      const auto Fused = FusedStore(Thread, PC, A);
       const size_t Size = Fused ? FusedStubSize : StubSize;
       auto* Stub = reinterpret_cast<uint32_t*>(Thread->CPUBackend->AllocateNearCode(Site, Size));
       const auto Stubp = reinterpret_cast<uintptr_t>(Stub);
@@ -2596,6 +2611,11 @@ void GetBackPatchCounts(uint64_t* Made, uint64_t* Reused, uint64_t* Emulated) {
   *Emulated = AccessesEmulated.load();
 }
 
+bool FusedStoreMatchesForTesting(FEXCore::Core::InternalThreadState* Thread, const uint32_t* PC) {
+  const auto Load = DecodeOrdered(PC[0]);
+  return Load && FusedStore(Thread, PC, *Load).has_value();
+}
+
 void SetBackPatchTraceForTesting(void (*Fn)(int Step, uintptr_t Address)) {
   BackPatchTrace.store(Fn);
 }
@@ -2625,7 +2645,7 @@ std::optional<uintptr_t> BackPatchStubSite(FEXCore::Core::InternalThreadState* T
     const auto* SiteWords = reinterpret_cast<const uint32_t*>(Site);
     const auto Load = DecodeOrdered(SiteWords[0]);
     const auto Into = BTarget(Site - 4, std::atomic_ref<uint32_t>(const_cast<uint32_t&>(SiteWords[-1])).load(std::memory_order_relaxed));
-    const auto Store = Load ? FusedStore(SiteWords, *Load) : std::nullopt;
+    const auto Store = Load ? FusedStore(Thread, SiteWords, *Load) : std::nullopt;
     if (!Load || !Store || !Into || *Into != Fused || !IsFusedStubFor(Fused, Site, *Load, *Store)) {
       continue;
     }

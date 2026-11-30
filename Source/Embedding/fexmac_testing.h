@@ -138,6 +138,10 @@ FEXMAC_EXPORT void fexmac_testing_set_backpatch_trace(void (*trace)(int step, ui
  * space were exhausted (fexmac_thread_create must then return FEXMAC_ERROR_OUT_OF_MEMORY). */
 FEXMAC_EXPORT void fexmac_testing_fail_lookup_caches(int count);
 
+/* Whether the misaligned back-patch would give the ordered load at words[0] (words[1] the
+ * store's slot, words[2] the store) a fused copy stub. */
+FEXMAC_EXPORT int fexmac_testing_fused_store_matches(fexmac_thread* thread, const uint32_t* words);
+
 #ifdef __cplusplus
 }
 #endif

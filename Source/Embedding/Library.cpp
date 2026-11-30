@@ -1831,6 +1831,10 @@ void fexmac_testing_set_block_placement(int remainder) {
   FEXCore::ArchHelpers::Arm64::SetBlockPlacementForTesting(remainder);
 }
 
+int fexmac_testing_fused_store_matches(fexmac_thread* thread, const uint32_t* words) {
+  return FEXCore::ArchHelpers::Arm64::FusedStoreMatchesForTesting(thread->Thread, words) ? 1 : 0;
+}
+
 void fexmac_testing_fail_lookup_caches(int count) {
   FEXCore::Context::SetLookupCacheFailuresForTesting(count);
 }

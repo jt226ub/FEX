@@ -51,6 +51,9 @@ FEX_DEFAULT_VISIBILITY void GetBackPatchCounts(uint64_t* Made, uint64_t* Reused,
 // Tests: called from the fault handler at each step of making a stub (1 stub written,
 // 2 stub's instruction cache synchronised, 3 slot patched, 4 slot's cache synchronised).
 FEX_DEFAULT_VISIBILITY void SetBackPatchTraceForTesting(void (*Fn)(int Step, uintptr_t Address));
+// Tests: whether the ordered load at PC would get a fused copy stub (PC[0] the load, PC[1]
+// the store's slot, PC[2] the store).
+FEX_DEFAULT_VISIBILITY bool FusedStoreMatchesForTesting(FEXCore::Core::InternalThreadState* Thread, const uint32_t* PC);
 // If PC is the access instruction of a stub (and the stub is the one its site's slot
 // branches to), the site: the ordered access the stub stands for, with the same registers
 // and the same address. Faults in a stub are handled as faults at the site. PC must be
