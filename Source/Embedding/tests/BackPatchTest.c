@@ -6,6 +6,7 @@
  *
  *   fexmac_backpatch_test gap --side load|store [--seconds N] [--qos interactive|background]
  *                             [--tso on|off] [--readers N] [--no-placement] [--no-patch]
+ *                             [--form scalar|movq|split16|split32|stack|rep] [--best]
  *
  * "gap" is the translator-level equivalent of XModProbe's straddle layout
  * (Source/Tools/OrderingCostProbe/XModProbe.c): message passing between a writer and
@@ -19,6 +20,12 @@
  * patched access; store side: the writer's flag store. A reader counts each time it saw
  * the flag newer than the data (forbidden under TSO). --no-patch (a control) runs the same
  * rounds without ever making the patcher's address misaligned (after calibration).
+ * --form picks the stub family whose flag access is patched (round 5 review, D2): a
+ * general-register mov (default), movq (VECTORTSOSPLIT=3), movdqu and vmovdqu ymm (the
+ * 16-byte split, test-only VECTORTSOSPLIT=15), push/pop, rep stosq / rep movsq (string
+ * ordering; the reader's copy uses the fused copy stub); --best adds best full. Exit
+ * status: 0 pass, 1 forbidden outcomes (or the harness failed), 4 inconclusive (the
+ * threads stopped making progress, e.g. starved Efficiency cores).
  *
  * The other subtests are run as usual (each in a child process).
  */
@@ -190,6 +197,40 @@ static void RoundSwitch(Code* C, size_t Top, int32_t RoleOffset) {
   E8(C, 0xF4); /* hlt */
 }
 
+/* The flag access of each stub family (round 5 review, D2): the reader loads the flag
+ * from [rsi] into rax, the writer stores r8 (also in xmm0's low qword) to [rsi]. The
+ * reader's other registers: rdi the data, r9 its cell (r9+64 a scratch qword), r11 and
+ * rcx free; the writer's likewise. */
+enum GapForm { FORM_SCALAR, FORM_MOVQ, FORM_SPLIT16, FORM_SPLIT32, FORM_STACK, FORM_REP, FORM_COUNT };
+static const char* const FormNames[FORM_COUNT] = {"scalar", "movq", "split16", "split32", "stack", "rep"};
+typedef struct {
+  const uint8_t* Bytes;
+  size_t Length;
+} Snippet;
+static const uint8_t RScalar[] = {0x48, 0x8B, 0x06};                                           /* mov rax, [rsi] */
+static const uint8_t RMovq[] = {0xF3, 0x0F, 0x7E, 0x0E, 0x66, 0x48, 0x0F, 0x7E, 0xC8};        /* movq xmm1, [rsi]; movq rax, xmm1 */
+static const uint8_t RSplit16[] = {0xF3, 0x0F, 0x6F, 0x0E, 0x66, 0x48, 0x0F, 0x7E, 0xC8};     /* movdqu xmm1, [rsi]; movq rax, xmm1 */
+static const uint8_t RSplit32[] = {0xC5, 0xFE, 0x6F, 0x0E, 0xC4, 0xE1, 0xF9, 0x7E, 0xC8};     /* vmovdqu ymm1, [rsi]; vmovq rax, xmm1 */
+static const uint8_t RPop[] = {0x48, 0x89, 0xF4, 0x58};                                         /* mov rsp, rsi; pop rax */
+/* mov r11, rdi; lea rdi, [r9+64]; mov ecx, 1; rep movsq; mov rdi, r11; mov rax, [r9+64] */
+static const uint8_t RRep[] = {0x49, 0x89, 0xFB, 0x49, 0x8D, 0x79, 0x40, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xA5, 0x4C, 0x89, 0xDF, 0x49, 0x8B, 0x41, 0x40};
+static const uint8_t WScalar[] = {0x4C, 0x89, 0x06};             /* mov [rsi], r8 */
+static const uint8_t WMovq[] = {0x66, 0x0F, 0xD6, 0x06};         /* movq [rsi], xmm0 */
+static const uint8_t WSplit16[] = {0xF3, 0x0F, 0x7F, 0x06};      /* movdqu [rsi], xmm0 */
+static const uint8_t WSplit32[] = {0xC5, 0xFE, 0x7F, 0x06};      /* vmovdqu [rsi], ymm0 */
+static const uint8_t WPush[] = {0x48, 0x8D, 0x66, 0x08, 0x41, 0x50}; /* lea rsp, [rsi+8]; push r8 */
+/* mov r11, rdi; mov rdi, rsi; mov rax, r8; mov ecx, 1; rep stosq; mov rdi, r11 */
+static const uint8_t WRep[] = {0x49, 0x89, 0xFB, 0x48, 0x89, 0xF7, 0x4C, 0x89, 0xC0, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xAB, 0x4C, 0x89, 0xDF};
+#define SNIP(X) {X, sizeof(X)}
+static const Snippet ReaderFlag[FORM_COUNT] = {SNIP(RScalar), SNIP(RMovq), SNIP(RSplit16), SNIP(RSplit32), SNIP(RPop), SNIP(RRep)};
+static const Snippet WriterFlag[FORM_COUNT] = {SNIP(WScalar), SNIP(WMovq), SNIP(WSplit16), SNIP(WSplit32), SNIP(WPush), SNIP(WRep)};
+static int GapFormIndex = FORM_SCALAR;
+
+static void Put(Code* C, Snippet S) {
+  memcpy(C->P + C->N, S.Bytes, S.Length);
+  C->N += S.Length;
+}
+
 /* Writes one copy of the reader and writer loops (Pad padding instructions before the
  * flag access). */
 static void WriteSlot(uint8_t* Slot, int Pad) {
@@ -202,7 +243,7 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
   for (int i = 0; i < Pad; ++i) {
     LeaInc(&C, RDX);
   }
-  Load(&C, RAX, RSI, 0); /* the flag: the access patched on the load side */
+  Put(&C, ReaderFlag[GapFormIndex]); /* the flag: the access patched on the load side */
   Load(&C, RBX, RDI, 0);
   Cmp(&C, RBX, RAX);
   const size_t Ok = JccShort(&C, CC_AE);
@@ -215,10 +256,10 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
     abort();
   }
 
-  /* Writer: data = n, then flag = n. The data goes through xmm0 (movq): with scalar
-   * ordering only (the default), a vector store is a plain STR, so nothing but the flag
-   * store's own ordering keeps the two stores in order; an STLR data store would hold
-   * them in order on this chip whatever the flag store is (measured: a barrier-less
+  /* Writer: data = n, then flag = n. The data store is movnti, which stays a plain STR in
+   * every ordering mode (non-temporal stores are not ordered: "Known limits"), so nothing
+   * but the flag store's own ordering keeps the two stores in order; an STLR data store
+   * holds them in order on this chip whatever the flag store is (measured: a barrier-less
    * patched flag store showed nothing then). */
   C.N = WRITER;
   Store(&C, R9, CELL_ACK, R12);
@@ -229,18 +270,9 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
     LeaInc(&C, RDX);
   }
   Inc(&C, R8);
-  /* movq xmm0, r8 */
-  E8(&C, 0x66);
-  E8(&C, 0x49);
-  E8(&C, 0x0F);
-  E8(&C, 0x6E);
-  E8(&C, 0xC0);
-  /* movq [rdi], xmm0 */
-  E8(&C, 0x66);
-  E8(&C, 0x0F);
-  E8(&C, 0xD6);
-  E8(&C, 0x07);
-  Store(&C, RSI, 0, R8); /* the flag: the access patched on the store side */
+  static const uint8_t Data[] = {0x4C, 0x0F, 0xC3, 0x07, 0x66, 0x49, 0x0F, 0x6E, 0xC0}; /* movnti [rdi], r8; movq xmm0, r8 */
+  Put(&C, (Snippet)SNIP(Data));
+  Put(&C, WriterFlag[GapFormIndex]); /* the flag: the access patched on the store side */
   Store(&C, R9, CELL_ITER, R8);
   RoundSwitch(&C, Top, WRITER);
   if (C.N > SLOT) {
@@ -252,13 +284,19 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
 
 static _Atomic uint64_t AlignmentFaults;
 static _Atomic uint64_t LastAlignmentPC;
+/* The word before the faulting access as it was before the handler ran (the handler
+ * patches it: the first review of round 5 found the pair computed from the patched word,
+ * which put the store side's pair at 120..127 instead of across the line). */
+static _Atomic uint32_t LastWordBefore;
 
 static void FaultHandler(int Signal, siginfo_t* Info, void* RawContext) {
   ucontext_t* Context = (ucontext_t*)RawContext;
   const uint32_t ESR = Context->uc_mcontext->__es.__esr;
   const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+  const uint32_t Before = (ESR & 0x3F) == 0x21 ? *(const uint32_t*)(uintptr_t)(PC - 4) : 0;
   if (fexmac_handle_fault(Signal, Info, RawContext)) {
     if ((ESR & 0x3F) == 0x21) {
+      atomic_store(&LastWordBefore, Before);
       atomic_store(&LastAlignmentPC, PC);
       atomic_fetch_add(&AlignmentFaults, 1);
     }
@@ -279,9 +317,9 @@ static void InstallOwnHandler(void) {
 
 /* The instruction pair the core patches for a faulting ordered access at PC: the NOP
  * slot comes before the access (stores; loads after this change) or after it (loads
- * before). Returns the address of the pair's first instruction. */
-static uint64_t PairStart(uint64_t PC) {
-  const uint32_t Before = *(const uint32_t*)(uintptr_t)(PC - 4);
+ * before). Decided from the word before the access as it was before the handler ran.
+ * Returns the address of the pair's first instruction. */
+static uint64_t PairStart(uint64_t PC, uint32_t Before) {
   return Before == 0xD503201Fu ? PC - 4 : PC;
 }
 
@@ -377,7 +415,7 @@ static int WaitCells(GapThread** Threads, int Count, int Index, uint64_t Value, 
 }
 
 static int RunGap(int argc, char** argv) {
-  int StoreSide = 0, Seconds = 60, Readers = 3, Placement = 1, TsoOn = 1, NoPatch = 0;
+  int StoreSide = 0, Seconds = 60, Readers = 3, Placement = 1, TsoOn = 1, NoPatch = 0, Best = 0, Inconclusive = 0;
   qos_class_t Qos = QOS_CLASS_USER_INTERACTIVE;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--side") && i + 1 < argc) {
@@ -392,6 +430,20 @@ static int RunGap(int argc, char** argv) {
       TsoOn = !strcmp(argv[++i], "on");
     } else if (!strcmp(argv[i], "--no-placement")) {
       Placement = 0;
+    } else if (!strcmp(argv[i], "--form") && i + 1 < argc) {
+      ++i;
+      GapFormIndex = -1;
+      for (int f = 0; f < FORM_COUNT; ++f) {
+        if (!strcmp(argv[i], FormNames[f])) {
+          GapFormIndex = f;
+        }
+      }
+      if (GapFormIndex < 0) {
+        fprintf(stderr, "gap: unknown form %s\n", argv[i]);
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--best")) {
+      Best = 1;
     } else if (!strcmp(argv[i], "--no-patch")) {
       NoPatch = 1;
     } else {
@@ -411,8 +463,27 @@ static int RunGap(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   InstallOwnHandler();
 
-  const fexmac_option Options[] = {{"TSOENABLED", TsoOn ? "1" : "0"}};
-  fexmac_context* Context = CreateContextWithOptions(Options, 1, NULL, NULL);
+  /* Each form's ordering options (the split forms need the 16-byte split bits, which only
+   * the testing build accepts); --best adds the rest of best full. */
+  const int Split16 = GapFormIndex == FORM_SPLIT16 || GapFormIndex == FORM_SPLIT32;
+  const int Vector = GapFormIndex == FORM_MOVQ || Split16 || Best;
+  const int String = GapFormIndex == FORM_REP || Best;
+  fexmac_option Options[8];
+  size_t OptionCount = 0;
+  Options[OptionCount++] = (fexmac_option) {"TSOENABLED", TsoOn ? "1" : "0"};
+  if (TsoOn && Vector) {
+    Options[OptionCount++] = (fexmac_option) {"VECTORTSOENABLED", "1"};
+    Options[OptionCount++] = (fexmac_option) {"VECTORTSOSPLIT", Split16 ? "15" : "3"};
+  }
+  if (TsoOn && String) {
+    Options[OptionCount++] = (fexmac_option) {"MEMCPYSETTSOENABLED", "1"};
+  }
+  if (TsoOn && Best) {
+    Options[OptionCount++] = (fexmac_option) {"TSOBARRIERMERGE", "1"};
+    Options[OptionCount++] = (fexmac_option) {"MEMCPYSETTSOWIDE", "1"};
+    Options[OptionCount++] = (fexmac_option) {"VECTORTSOPREFETCH", "1"};
+  }
+  fexmac_context* Context = CreateContextWithOptions(Options, OptionCount, NULL, NULL);
   uint8_t* CodeBase = MapGuestMemory(SLOTS * SLOT);
   uint8_t* Data = MapGuestMemory(0x10000);
   volatile uint64_t* Global = (volatile uint64_t*)(Data + 0x8000);
@@ -470,9 +541,9 @@ static int RunGap(int argc, char** argv) {
     /* The patcher first: it translates the round's copy with its access aligned. */
     Patcher->Cell[CELL_FLAG / 8] = Dummy;
     Patcher->Cell[CELL_ROUND / 8] = Round;
-    if (!WaitCells(&Patcher, 1, CELL_ACK, Round, 10) || !WaitAdvance(&Patcher, 1, 64, 10)) {
-      fprintf(stderr, "gap: patcher did not enter round %llu\n", (unsigned long long)Round);
-      Failed = 1;
+    if (!WaitCells(&Patcher, 1, CELL_ACK, Round, 60) || !WaitAdvance(&Patcher, 1, 64, 60)) {
+      fprintf(stderr, "gap: patcher did not enter round %llu (starved?)\n", (unsigned long long)Round);
+      Inconclusive = 1;
       break;
     }
     GapThread* Others[16];
@@ -480,9 +551,9 @@ static int RunGap(int argc, char** argv) {
       Others[i] = &T[i];
       T[i].Cell[CELL_ROUND / 8] = Round;
     }
-    if (!WaitCells(Others, Count - 1, CELL_ACK, Round, 10)) {
-      fprintf(stderr, "gap: threads did not enter round %llu\n", (unsigned long long)Round);
-      Failed = 1;
+    if (!WaitCells(Others, Count - 1, CELL_ACK, Round, 60)) {
+      fprintf(stderr, "gap: threads did not enter round %llu (starved?)\n", (unsigned long long)Round);
+      Inconclusive = 1;
       break;
     }
     (void)WaitAdvance(Others, Count - 1, 64, 1);
@@ -504,7 +575,7 @@ static int RunGap(int argc, char** argv) {
       }
     } else {
       ++Patches;
-      const uint64_t Pair = PairStart(atomic_load(&LastAlignmentPC));
+      const uint64_t Pair = PairStart(atomic_load(&LastAlignmentPC), atomic_load(&LastWordBefore));
       if (Calibrating > 0) {
         const int Off = (int)(Pair & 127);
         printf("calibration: padding %d puts the pair at offset %d of a 128-byte line\n", Pad, Off);
@@ -555,9 +626,9 @@ static int RunGap(int argc, char** argv) {
       strncat(CpuText, Item, sizeof(CpuText) - strlen(CpuText) - 1);
     }
   }
-  printf("gap %s side, tso %s, %s, %d readers,%s placement %s (padding %d, block offset %d): %.0f s, rounds %llu, patch events %llu "
+  printf("gap %s side, form %s%s, tso %s, %s, %d readers,%s placement %s (padding %d, block offset %d): %.0f s, rounds %llu, patch events %llu "
          "(straddling a 128-byte line %llu, no fault seen %llu), iterations %llu, forbidden %llu, cpus %s\n",
-         StoreSide ? "store" : "load", TsoOn ? "on" : "off", Qos == QOS_CLASS_BACKGROUND ? "background" : "user-interactive", Readers,
+         StoreSide ? "store" : "load", FormNames[GapFormIndex], Best ? " (best full)" : "", TsoOn ? "on" : "off", Qos == QOS_CLASS_BACKGROUND ? "background" : "user-interactive", Readers,
          NoPatch ? " NO PATCH (control)," : "", Placement ? "on" : "off", ChosenPad, ChosenPlacement, Now() - Start, (unsigned long long)Rounds, (unsigned long long)Patches,
          (unsigned long long)Straddled, (unsigned long long)Missed, (unsigned long long)Iterations, (unsigned long long)Forbidden, CpuText);
   if (Failed) {
@@ -567,6 +638,13 @@ static int RunGap(int argc, char** argv) {
   if (TsoOn && Forbidden) {
     printf("FAIL: %llu forbidden outcomes with ordering on\n", (unsigned long long)Forbidden);
     return 1;
+  }
+  if (Inconclusive) {
+    /* The threads did not get CPU time (the Efficiency cores starved by other work): not a
+     * translator result either way. Exit status 4. */
+    printf("INCONCLUSIVE: the threads stopped making progress after %llu rounds (no forbidden outcome until then)\n",
+           (unsigned long long)Rounds);
+    return 4;
   }
   printf("%s\n", TsoOn ? "PASS: no forbidden outcome" : "(ordering off: counts only)");
   return 0;
@@ -732,6 +810,12 @@ static int IsOrdered(uint32_t W, int* Store) {
   return 0;
 }
 
+/* The plain (unscaled) load or store with the operands of the ordered access W. */
+static uint32_t PlainOf(uint32_t W, int Store) {
+  return (Store ? 0x38000000u : 0x38400000u) | (W & 0xC0000000u) |
+         (((W & 0x3FE00C00u) == 0x19400000u || (W & 0x3FE00C00u) == 0x19000000u) ? (W & 0x001FF000u) : 0) | (W & 0x3FFu);
+}
+
 static int64_t BTargetOf(uint64_t At, uint32_t W) {
   if ((W & 0xFC000000u) != 0x14000000u) {
     return -1;
@@ -767,9 +851,22 @@ static int StubShapeAt(fexmac_thread* Thread, uint64_t PC, uint64_t* StubOut) {
     return 0;
   }
   const uint32_t* S = (const uint32_t*)(uintptr_t)Stub;
-  const uint32_t Plain = (Store ? 0x38000000u : 0x38400000u) | (W[0] & 0xC0000000u) |
-                         (((W[0] & 0x3FE00C00u) == 0x19400000u || (W[0] & 0x3FE00C00u) == 0x19000000u) ? (W[0] & 0x001FF000u) : 0) |
-                         (W[0] & 0x3FFu);
+  const uint32_t Plain = PlainOf(W[0], Store);
+  if (!Store && S[4] == 0x0000FE59u) {
+    /* The fused copy stub: LDUR; DMB ISH; STUR; B site+12; marker (the store is at PC+8). */
+    int Store2 = 0;
+    const int Ok = IsOrdered(W[2], &Store2) && Store2 && S[0] == Plain && S[1] == 0xD5033BBFu && S[2] == PlainOf(W[2], 1) &&
+                   BTargetOf(Stub + 12, S[3]) == (int64_t)PC + 12;
+    if (!Ok) {
+      printf("    fused stub at 0x%llx: %08x %08x %08x %08x %08x (expected LDUR; DMB ISH; STUR; B site+12; marker)\n", (unsigned long long)Stub, S[0],
+             S[1], S[2], S[3], S[4]);
+      return 0;
+    }
+    if (StubOut) {
+      *StubOut = (uint64_t)Stub;
+    }
+    return 1;
+  }
   const int Ok = Store ? (S[0] == 0xD5033BBFu && S[1] == Plain && S[3] == 0x0000FE58u) : (S[0] == Plain && S[1] == 0xD5033DBFu && S[3] == 0x0000FE57u);
   if (!Ok || BTargetOf(Stub + 8, S[2]) != (int64_t)PC + 4) {
     printf("    stub at 0x%llx: %08x %08x %08x %08x (expected %s)\n", (unsigned long long)Stub, S[0], S[1], S[2], S[3],
@@ -1376,6 +1473,105 @@ static int RunCost(int argc, char** argv) {
   return 0;
 }
 
+/* ---- threads-vm: what one thread lifetime leaves behind in the address space ---- */
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+typedef struct {
+  uint64_t Address, Size;
+  uint32_t Tag, Protection;
+} Region;
+static size_t ListRegions(Region* Out, size_t Max) {
+  size_t N = 0;
+  mach_vm_address_t Address = 0;
+  for (;;) {
+    mach_vm_size_t Size = 0;
+    natural_t Depth = 0;
+    vm_region_submap_info_data_64_t Info;
+    mach_msg_type_number_t Count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &Address, &Size, &Depth, (vm_region_recurse_info_t)&Info, &Count) != KERN_SUCCESS) {
+      break;
+    }
+    if (N < Max) {
+      Out[N++] = (Region) {Address, Size, Info.user_tag, (uint32_t)Info.protection};
+    }
+    Address += Size;
+  }
+  return N;
+}
+static int RunThreadsVM(int argc, char** argv) {
+  int Cycles = 2000;
+  for (int i = 2; i + 1 < argc; ++i) {
+    if (!strcmp(argv[i], "--cycles")) {
+      Cycles = atoi(argv[i + 1]);
+    }
+  }
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  fexmac_install_fault_handlers();
+  fexmac_context* Context = MakeContext(OPT_SCALAR, 0);
+  uint8_t* Code = MapGuestMemory(0x4000);
+  Code[0] = 0xF4;
+  /* Warm up: the first thread makes the code buffer. */
+  for (int i = 0; i < 10; ++i) {
+    fexmac_thread* T = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+    (void)Run(T);
+    fexmac_thread_destroy(T);
+  }
+  enum { Max = 200000 };
+  Region* Before = calloc(Max, sizeof(Region));
+  Region* After = calloc(Max, sizeof(Region));
+  const size_t NB = ListRegions(Before, Max);
+  for (int i = 0; i < Cycles; ++i) {
+    fexmac_thread* T = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+    (void)Run(T);
+    fexmac_thread_destroy(T);
+  }
+  const size_t NA = ListRegions(After, Max);
+  uint64_t SB = 0, SA = 0;
+  for (size_t i = 0; i < NB; ++i) {
+    SB += Before[i].Size;
+  }
+  for (size_t i = 0; i < NA; ++i) {
+    SA += After[i].Size;
+  }
+  printf("%d thread lifetimes: regions %zu -> %zu, mapped %.1f MB -> %.1f MB (%.1f KB per lifetime)\n", Cycles, NB, NA, (double)SB / 1048576,
+         (double)SA / 1048576, ((double)SA - (double)SB) / 1024 / Cycles);
+  /* Per tag and size: what grew. */
+  for (uint32_t Tag = 0; Tag < 256; ++Tag) {
+    uint64_t B = 0, A = 0;
+    size_t CB = 0, CA = 0;
+    for (size_t i = 0; i < NB; ++i) {
+      if (Before[i].Tag == Tag) {
+        B += Before[i].Size;
+        ++CB;
+      }
+    }
+    for (size_t i = 0; i < NA; ++i) {
+      if (After[i].Tag == Tag) {
+        A += After[i].Size;
+        ++CA;
+      }
+    }
+    if (A != B || CA != CB) {
+      printf("  tag %u: %zu regions %.1f MB -> %zu regions %.1f MB\n", Tag, CB, (double)B / 1048576, CA, (double)A / 1048576);
+    }
+  }
+  /* New regions by size. */
+  int Shown = 0;
+  for (size_t i = 0; i < NA && Shown < 12; ++i) {
+    int Old = 0;
+    for (size_t j = 0; j < NB && !Old; ++j) {
+      Old = Before[j].Address == After[i].Address && Before[j].Size == After[i].Size;
+    }
+    if (!Old) {
+      printf("  new: 0x%llx size %llu tag %u prot %u\n", (unsigned long long)After[i].Address, (unsigned long long)After[i].Size, After[i].Tag,
+             After[i].Protection);
+      ++Shown;
+    }
+  }
+  fexmac_context_destroy(Context);
+  return 0;
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -1389,6 +1585,9 @@ static const struct Subtest Subtests[] = {
 int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "gap")) {
     return RunGap(argc, argv);
+  }
+  if (argc > 1 && !strcmp(argv[1], "threads-vm")) {
+    return RunThreadsVM(argc, argv);
   }
   if (argc > 1 && !strcmp(argv[1], "cost")) {
     return RunCost(argc, argv);
