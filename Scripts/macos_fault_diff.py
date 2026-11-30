@@ -556,6 +556,43 @@ def _stub_cases():
 
 CASES += _stub_cases()
 
+
+# Round 5 (1a), from the first review: more faults inside a stub, and rep string elements
+# through a stub (they need MEMCPYSETTSOENABLED=1 to be ordered: element 1 crosses 16 bytes
+# and takes the alignment fault, element 3 crosses into the page). A copy whose source and
+# destination are both misaligned runs through the fused copy stub, whose store is mapped to
+# the store's site (the dst cases) and whose load to the load's (the src cases).
+def _review_stub_cases():
+    cases = []
+    forms = [
+        ("call", "call 3f\n3:", "rsp", "r15-0x1000+20", "r15+4", 1),
+        ("lockxadd", "lock xadd qword ptr [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("lockcmpxchg", "lock cmpxchg qword ptr [rdx], rbx", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("lockadd-none", "lock add qword ptr [rdx], 1", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("xchg", "xchg [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("st16-imm", "mov word ptr [rdx], 0x1234", "rdx", "r15-0x1000+15", "r15-1", 1),
+        ("ld32-none-zx", "mov eax, dword ptr [rdx]", "rdx", "r15-0x1000+13", "r15-3", 0),
+        ("vst64-none", "movq qword ptr [rdx], xmm1", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("st32-cross1", "mov [rdx], eax", "rdx", "r15-0x1000+13", "r15-1", 1),
+    ]
+    for name, ins, reg, first, second, prot in forms:
+        head = "lea %s, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (reg, first)
+        tail = "\nlea %s, [%s]\nsub ecx, 1\njnc 1b\n" % (reg, second)
+        pad = "xchg ax, ax\n" if name == "call" else ""  # same layout as the reference's jrcxz (the pushed address)
+        cases.append(("rvw1a-stub-" + name, head + pad + "FAULT: " + ins + tail + "hlt", prot, True, head + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"))
+    cases.append(rep_case("rvw1a-rep-stosq-stub", "mov rax, -1\nlea rdi, [r15-20]", "rep stosq", 2, 3))
+    cases.append(rep_case("rvw1a-rep-stosd-stub", "mov rax, -1\nlea rdi, [r15-18]", "rep stosd", 4, 5))
+    cases.append(rep_case("rvw1a-rep-movsq-dst-stub", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2000]", "rep movsq", 2, 3))
+    cases.append(rep_case("rvw1a-rep-movsq-src-stub", "lea rsi, [r15-20]\nlea rdi, [rsi-0x2000]", "rep movsq", 2, 3, 0))
+    cases.append(rep_case("rvw1a-rep-movsw-src-stub", "lea rsi, [r15-17]\nlea rdi, [rsi-0x2000]", "rep movsw", 8, 9, 0))
+    # Only the destination misaligned (a plain store stub, no fused stub), and only the source.
+    cases.append(rep_case("stub-rep-movsq-dstonly", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2004]", "rep movsq", 2, 3))
+    cases.append(rep_case("stub-rep-movsd-both", "lea rdi, [r15-18]\nlea rsi, [rdi-0x2000]", "rep movsd", 4, 5))
+    return cases
+
+
+CASES += _review_stub_cases()
+
 def run(tool, path, mb, tso, prot, resume=False, env=None):
     e = dict(os.environ)
     e.update(env or {})
