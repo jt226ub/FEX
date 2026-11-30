@@ -2686,6 +2686,74 @@ static fexmac_host_call_action IndexCountHost(fexmac_thread* Thread, fexmac_host
   return FEXMAC_HOST_CALL_RETURN;
 }
 
+struct RunArgs {
+  fexmac_thread* Thread;
+  uint64_t Start, StackTop;
+  fexmac_stop Stop;
+};
+static void* RunArgsMain(void* Arg) {
+  struct RunArgs* R = Arg;
+  R->Stop = RunFrom(R->Thread, R->Start, R->StackTop);
+  return NULL;
+}
+
+/* hc-add-from-signal-handler: a signal handler that interrupts a host thread while it runs
+ * guest code (not in a host function or a system call callback) and calls
+ * fexmac_host_call_add or _remove gets FEXMAC_ERROR_BUSY, without taking any lock: the
+ * interrupted thread may hold the locks these calls take (the round 5 review, reviewer B's
+ * ctx-signal probe, hung), as fexmac_context_mark_memory_shared already refuses. */
+static fexmac_context* SigContext;
+static uint64_t SigPoint;
+static volatile fexmac_result SigAdd = (fexmac_result)-1, SigRemove = (fexmac_result)-1;
+static volatile int SigHandled;
+static void AddFromSignal(int Signal) {
+  (void)Signal;
+  uint32_t Dummy = 0;
+  (void)Dummy;
+  SigAdd = fexmac_host_call_add(SigContext, SigPoint, IndexCountHost, NULL);
+  SigRemove = fexmac_host_call_remove(SigContext, SigPoint);
+  __atomic_store_n(&SigHandled, 1, __ATOMIC_RELEASE);
+}
+static void TestAddFromSignalHandler(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  SigContext = CreateContext(NULL, NULL);
+  RegisterMem(SigContext, &M);
+  SigPoint = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  /* A loop that never ends by itself: inc rax; jmp back. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 ff c0");
+  JmpTo(&A, Start);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(SigContext, &R.Thread), FEXMAC_OK, "thread");
+  struct sigaction Act;
+  memset(&Act, 0, sizeof(Act));
+  Act.sa_handler = AddFromSignal;
+  sigaction(SIGUSR1, &Act, NULL);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  usleep(100000);
+  pthread_kill(T, SIGUSR1);
+  for (int i = 0; i < 1000 && !__atomic_load_n(&SigHandled, __ATOMIC_ACQUIRE); ++i) {
+    usleep(10000);
+  }
+  Check(SigHandled, "the handler returned (within 10 s)");
+  if (!SigHandled) {
+    fflush(stdout);
+    _exit(1);
+  }
+  Check(SigAdd == FEXMAC_ERROR_BUSY && SigRemove == FEXMAC_ERROR_BUSY, "from the signal handler: add %d, remove %d (FEXMAC_ERROR_BUSY = %d wanted)",
+        (int)SigAdd, (int)SigRemove, (int)FEXMAC_ERROR_BUSY);
+  fexmac_thread_request_stop(R.Thread);
+  pthread_join(T, NULL);
+  Check(R.Stop.reason == FEXMAC_STOP_REQUESTED, "the thread stopped on request: %s", StopName(R.Stop.reason));
+  signal(SIGUSR1, SIG_DFL);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(SigContext);
+}
+
 /* hc-registry-shared-page: two points on one guest page; removing the first must leave the
  * second a point for translations made afterwards (the registry's page filter counts the
  * registrations of each page, it does not forget a page while one is left). The second
@@ -2820,16 +2888,6 @@ static int WaitPaused(void) {
     usleep(1000);
   }
   return __atomic_load_n(&PauseReached, __ATOMIC_ACQUIRE);
-}
-struct RunArgs {
-  fexmac_thread* Thread;
-  uint64_t Start, StackTop;
-  fexmac_stop Stop;
-};
-static void* RunArgsMain(void* Arg) {
-  struct RunArgs* R = Arg;
-  R->Stop = RunFrom(R->Thread, R->Start, R->StackTop);
-  return NULL;
 }
 
 /* hc-registry-binding-kept: a thread in a host call has read its point's binding when
@@ -3359,6 +3417,7 @@ static const struct Subtest Subtests[] = {
   {"hc-loops-options", TestLoops, 0, NULL, NULL, 0},
   {"hc-register-translated", TestRegisterTranslated, 0, NULL, NULL, 0},
   {"hc-registry-shared-page", TestRegistrySharedPage, 0, NULL, NULL, 0},
+  {"hc-add-from-signal-handler", TestAddFromSignalHandler, 0, NULL, NULL, 0},
   {"hc-registry-sites-threads", TestRegistrySitesThreads, 0, NULL, NULL, 0},
   {"hc-multiblock-branch", TestMultiblockBranch, 0, NULL, NULL, 0},
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
