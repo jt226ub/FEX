@@ -140,6 +140,9 @@ FEXMAC_EXPORT void fexmac_testing_fail_registry_allocations(int count);
  * in a release build (they used to take the lock and keep it). */
 FEXMAC_EXPORT fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size);
 
+/* 1 if the library and core were built with assertions (-DENABLE_ASSERTIONS=ON). */
+FEXMAC_EXPORT int fexmac_testing_assertions_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

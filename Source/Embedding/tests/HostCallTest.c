@@ -3064,6 +3064,11 @@ static void TestRegistryAddOutOfMemory(void) {
  * release build must not touch the lock in a check: after an invalidation made without the
  * lock (fexmac_testing_invalidate_without_lock), a new translation must still run. */
 static void TestAssertionTakesNoLock(void) {
+  if (fexmac_testing_assertions_enabled()) {
+    /* There the check fires (and traps) by design: what is tested is the release build. */
+    printf("  skip: an assertions-enabled build (the check fires there, as it should)\n");
+    return;
+  }
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
   Writable(&M);

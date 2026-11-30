@@ -1875,6 +1875,14 @@ fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int suppo
   return FEXMAC_OK;
 }
 
+int fexmac_testing_assertions_enabled(void) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size) {
   ContextUse Use {context};
   if (!Use) {
