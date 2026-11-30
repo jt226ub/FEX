@@ -665,6 +665,15 @@ HostCallSite* HostCallRegistry::MakeSite(uint64_t Address, const Range& R, uint3
 
 // ---- The registry ----
 
+namespace {
+  // This host thread is running a guest thread and is neither in a host function nor in a
+  // system call callback: a call from here comes from a signal handler.
+  bool InterruptedGuestCode() {
+    auto* Current = GetCurrentThread();
+    return Current && Current->Running && !Current->InCallback && !Current->InHost.load(std::memory_order_relaxed);
+  }
+} // namespace
+
 bool HostCallRegistry::Lookup(uint64_t Address, const Range** Found, uint32_t* Index) const {
   auto It = Ranges.upper_bound(Address);
   if (It == Ranges.begin()) {
@@ -778,7 +787,7 @@ fexmac_result HostCallRegistry::Add(uint64_t First, uint64_t Stride, uint64_t Co
     return FEXMAC_ERROR_OUT_OF_MEMORY;
   }
   Range R {Stride, Count, Fn, UserData, nullptr};
-  fextl::vector<std::pair<HostCallSite*, HostCallBinding*>> Rebind;
+  std::vector<std::pair<HostCallSite*, HostCallBinding*>> Rebind; // throws std::bad_alloc (fextl's allocator would not)
   try {
     if (Count == 1) {
       R.Single = NewBinding(Fn, UserData, 0);
@@ -937,6 +946,13 @@ fexmac_result fexmac_host_call_add_range(fexmac_context* context, uint64_t first
   if (InLogCallback) {
     return FEXMAC_ERROR_BUSY;
   }
+  // A signal handler that interrupted guest code on this host thread (the only way here
+  // while it runs a guest thread outside a host function or system call callback): the
+  // thread may hold locks this call takes. Refused before any lock, as
+  // fexmac_context_mark_memory_shared does.
+  if (InterruptedGuestCode()) {
+    return FEXMAC_ERROR_BUSY;
+  }
   ContextUse Use {context};
   if (!Use) {
     return FEXMAC_ERROR_INVALID_HANDLE;
@@ -961,6 +977,13 @@ fexmac_result fexmac_host_call_add(fexmac_context* context, uint64_t address, fe
 
 fexmac_result fexmac_host_call_remove(fexmac_context* context, uint64_t address) {
   if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  // A signal handler that interrupted guest code on this host thread (the only way here
+  // while it runs a guest thread outside a host function or system call callback): the
+  // thread may hold locks this call takes. Refused before any lock, as
+  // fexmac_context_mark_memory_shared does.
+  if (InterruptedGuestCode()) {
     return FEXMAC_ERROR_BUSY;
   }
   ContextUse Use {context};
