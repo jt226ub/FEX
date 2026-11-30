@@ -276,8 +276,7 @@ benchmark's hot code is on that page. Registered RWX, the same page is write-pro
 instead, and the first data store to it is a code write that moves the page to byte
 checks for as long as the guest may write it, with one guest thread or many (round 5,
 fifth pass: write protection cannot tell a data store from a code store on one host page;
-before that pass a context with one guest thread took every such store as a code write,
-35 us each).
+before that pass a context with one guest thread took every such store as a code write).
 `--guest-align 16k` links the guest with 16K-aligned segments: no host page holds both
 code and writable data, no translation is byte-checked and no store is a code write
 (the script fails the run otherwise, from `FEXCoreBench`'s counters). The default stays
@@ -285,10 +284,10 @@ code and writable data, no translation is byte-checked and no store is a code wr
 "Headline figures and the self-modifying-code default". Advice to embedders: lay guest
 images out with 16K-aligned segments, register code read-execute where the guest does not
 write it, and expect code that the guest does write, or that shares a 16K host page with
-memory the guest writes, to run byte-checked (1.4 to 6 times slower; the figures below
-for byte-checked configurations were taken before round 5's fifth pass fixed a core
-defect that left loops entered through a split block without their checks, and are about
-8% too low on the headline: see the fifth-pass report).
+memory the guest writes, to run byte-checked. The figures below for byte-checked
+configurations were taken before the fifth pass of round five fixed a core defect that left
+loops entered through a split block without their checks; they are too low and must be
+measured again (the port status document and the fifth-pass report have a short set).
 
 ### Results
 
