@@ -875,7 +875,10 @@ static void TestLimitHonoured(void) {
         "a guest write to the watched page reaches the embedder once and completes (%d hits)", LimitHits);
   Check(HostProt(G.Code) == 3 || HostProt(G.Code) == 1, "lifted: the library's own protection only (%s)", ProtName(HostProt(G.Code)));
   RunAt(&G, Page);
-  Check(HostProt(G.Code) == 1, "translated again: write-protected again (%s)", ProtName(HostProt(G.Code)));
+  /* Round 5 (third review of 1b, F4): the embedder's write window above moved this page of
+   * translated guest-writable code to byte checks, so it is not write-protected again. */
+  Check(HostProt(G.Code) == 3, "translated again: byte-checked since the embedder's write window, not write-protected (%s)",
+        ProtName(HostProt(G.Code)));
   /* No access: translated code from the page must not run without a fetch. */
   CheckResult(fexmac_memory_limit(G.Context, Page, P16K, FEXMAC_PROT_NONE), FEXMAC_OK, "limit NONE");
   Check(HostProt(G.Code) == 0, "NONE (%s)", ProtName(HostProt(G.Code)));
@@ -1499,6 +1502,9 @@ static void SharedPageSMC(int Mode, const fexmac_option* Options, size_t OptionC
     uint64_t LastRax, LastRcx;
     memcpy(&LastRax, G[I].Data + 16, 8);
     memcpy(&LastRcx, G[I].Data + 24, 8);
+    if (G[I].Stop.reason != FEXMAC_STOP_HALT) {
+      PrintStop("  unexpected stop", &G[I].Stop);
+    }
     printf("  thread %d: stop %d, %" PRIu64 " of %d iterations ran stale code, sum %" PRIu64 " (x86 %" PRIu64 "); last stale: rcx %#" PRIx64 " got eax %#" PRIx64 "\n", I, G[I].Stop.reason, Bad,
            SMCIterations, Sum, Expected, LastRcx, LastRax);
     Right &= G[I].Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected;
