@@ -117,6 +117,20 @@ uint8_t GuestMemory::HostBits(uint64_t Address) const {
   return __atomic_load_n(&Chunk[GuestBytesPerChunk + Index], __ATOMIC_ACQUIRE);
 }
 
+bool GuestMemory::EverCode(uint64_t HostPageAddress) const {
+  const uint8_t* Chunk = ChunkIfAny(HostPageAddress);
+  return Chunk && __atomic_load_n(&Chunk[EverCodeOffset + (HostPageAddress & ((1ULL << ChunkShift) - 1)) / HostPage], __ATOMIC_ACQUIRE) != 0;
+}
+
+void GuestMemory::SetEverCode(uint64_t HostPageAddress) {
+  if (uint8_t* Chunk = this->Chunk(HostPageAddress, true)) {
+    uint8_t* Byte = &Chunk[EverCodeOffset + (HostPageAddress & ((1ULL << ChunkShift) - 1)) / HostPage];
+    if (!__atomic_load_n(Byte, __ATOMIC_RELAXED)) {
+      __atomic_store_n(Byte, 1, __ATOMIC_RELEASE);
+    }
+  }
+}
+
 bool GuestMemory::CodeProtected(uint64_t Address) const {
   return HostBits(Address) & HostCodeProtected;
 }
@@ -801,7 +815,7 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
         }
         const bool Protected = Bits & GuestMemory::HostCodeProtected;
         const bool MayHoldUnchecked = !(WritableBefore && ExecutableBefore) && !(Bits & GuestMemory::HostSMCChecked) &&
-                                      ((Bits & GuestMemory::HostHasCode) || Memory.EverCode.contains(HostPage)) && !Memory.Writers.contains(HostPage);
+                                      ((Bits & GuestMemory::HostHasCode) || Memory.EverCode(HostPage)) && !Memory.Writers.contains(HostPage);
         if (Protected || MayHoldUnchecked) {
           Keep.push_back(HostPage);
           if (!Protected) {
@@ -1125,7 +1139,7 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
   const uint64_t Last = (Start + Length - 1) & ~HostPageMask;
   for (uint64_t HostPage = First; HostPage <= Last; HostPage += GuestMemory::HostPage) {
     Memory.SetHasCode(HostPage, true);
-    Memory.EverCode.insert(HostPage);
+    Memory.SetEverCode(HostPage);
   }
   if (!Context->WriteProtectCode) {
     return;

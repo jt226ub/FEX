@@ -23,7 +23,6 @@
 #include <mutex>
 #include <optional>
 #include <pthread.h>
-#include <set>
 #include <shared_mutex>
 #include <utility>
 
@@ -300,11 +299,13 @@ public:
   // of a host page: host pages whose 4K guest pages do not all agree (relaxed).
   std::atomic<uint64_t> UnenforcedChanges {};
 
-  // Host pages translated code was ever read from (MarkGuestExecutableRange). Such a page
-  // may still have a thread inside a translation of it after its translations were
-  // discarded, so when a registration change makes it guest-writable it is write-protected
-  // for code until that is known not to be so (SetGuestMemory). Guarded by Mutex.
-  std::set<uint64_t> EverCode;
+  // Whether translated code was ever read from the host page (MarkGuestExecutableRange).
+  // Such a page may still have a thread inside a translation of it after its translations
+  // were discarded, so when a registration change makes it guest-writable and executable it
+  // is write-protected for code until that is known not to be so (SetGuestMemory). One byte
+  // per host page in the tables (no allocation on the translation path); never cleared.
+  bool EverCode(uint64_t HostPageAddress) const;
+  void SetEverCode(uint64_t HostPageAddress);
   // Whether the current hold of the invalidation lock has asked every thread for a safe
   // point already (Memory.cpp, WithCodeLocked). Guarded by that lock.
   bool SafePointsRequested {};
@@ -340,7 +341,9 @@ private:
   static constexpr size_t HostBytesPerChunk = (1ULL << ChunkShift) / HostPage;
   // Guest page bytes, host page bytes, then one 32-bit lock word per host page (Apply).
   static constexpr size_t PageLockOffset = GuestBytesPerChunk + HostBytesPerChunk;
-  static constexpr size_t ChunkBytes = PageLockOffset + HostBytesPerChunk * sizeof(uint32_t);
+  // Then one byte per host page: EverCode.
+  static constexpr size_t EverCodeOffset = PageLockOffset + HostBytesPerChunk * sizeof(uint32_t);
+  static constexpr size_t ChunkBytes = EverCodeOffset + HostBytesPerChunk;
   std::atomic<uint8_t*>* Chunks {};
   std::atomic<bool> TrackingFlag {};
 };
