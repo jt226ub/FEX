@@ -200,11 +200,14 @@ public:
   // review, E2: unrelated changes kept it waiting).
   uint32_t BeginChange() {
     Appliers.fetch_add(1, std::memory_order_seq_cst);
-    const uint64_t Ticket = StartedChanges.fetch_add(1, std::memory_order_seq_cst) + 1;
+    // The slot first (marked "ticket not known yet"), then the ticket: a waiter that has
+    // read StartedChanges after this change took its ticket finds the slot already held
+    // (it waits for a marked slot too), so no change that began before it looked escapes it.
     for (;;) {
       for (uint32_t Slot = 0; Slot < ChangeSlotCount; ++Slot) {
         uint64_t Free = 0;
-        if (ActiveChanges[Slot].compare_exchange_strong(Free, Ticket, std::memory_order_seq_cst)) {
+        if (ActiveChanges[Slot].compare_exchange_strong(Free, TicketPending, std::memory_order_seq_cst)) {
+          ActiveChanges[Slot].store(StartedChanges.fetch_add(1, std::memory_order_seq_cst) + 1, std::memory_order_seq_cst);
           return Slot;
         }
       }
@@ -220,7 +223,7 @@ public:
   void WaitForChangesBefore() const {
     const uint64_t Now = StartedChanges.load(std::memory_order_seq_cst);
     for (uint32_t Slot = 0; Slot < ChangeSlotCount; ++Slot) {
-      for (uint64_t Ticket = ActiveChanges[Slot].load(std::memory_order_seq_cst); Ticket != 0 && Ticket <= Now;
+      for (uint64_t Ticket = ActiveChanges[Slot].load(std::memory_order_seq_cst); Ticket != 0 && (Ticket == TicketPending || Ticket <= Now);
            Ticket = ActiveChanges[Slot].load(std::memory_order_seq_cst)) {
         sched_yield();
       }
@@ -231,6 +234,7 @@ public:
   // Async-signal-safe.
   uint32_t PageGeneration(uint64_t Address) const;
   static constexpr uint32_t ChangeSlotCount = 256;
+  static constexpr uint64_t TicketPending = ~0ULL;
   std::atomic<uint64_t> StartedChanges {};
   std::atomic<uint64_t> ActiveChanges[ChangeSlotCount] {};
   // Raised by every announced change (PostChange), which may stand for a remap anywhere.

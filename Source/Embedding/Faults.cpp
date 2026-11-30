@@ -95,6 +95,8 @@ extern "C" __attribute__((visibility("hidden"))) fexmac::ResumePoint FexmacCodeW
 namespace fexmac {
 std::atomic<void (*)(fexmac_thread*)> TestFinishCodeWriteHook {};
 std::atomic<void (*)(void*)> TestFaultHook {};
+std::atomic<void (*)(void*)> TestClassifyHook {};
+std::atomic<void (*)(void*)> TestNotCodeProtectedHook {};
 }
 #endif
 
@@ -480,6 +482,7 @@ namespace {
   std::atomic<void (*)()> TestMisalignedHook {};
 #endif
 
+  bool LeftToEmbedder(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context);
   bool HandleMisalignedAtomic(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context) {
     auto* Thread = Current->Thread;
     auto& State = Context->uc_mcontext->__ss;
@@ -528,8 +531,15 @@ namespace {
     Memory.Emulations.fetch_add(1, std::memory_order_seq_cst);
     struct EmulationGuard {
       GuestMemory& Memory;
+      bool Held = true;
+      void Release() {
+        if (Held) {
+          Memory.Emulations.fetch_sub(1, std::memory_order_seq_cst);
+          Held = false;
+        }
+      }
       ~EmulationGuard() {
-        Memory.Emulations.fetch_sub(1, std::memory_order_seq_cst);
+        Release();
       }
     } Guard {Memory};
     if (Memory.ProtectionChanges.load(std::memory_order_seq_cst) != 0) {
@@ -592,6 +602,23 @@ namespace {
           continue;
         }
         if (!HostAllows(Byte, 1, Write)) {
+          // An access the guest's registration allows is not reported while the refusal may
+          // be the embedder's limit (handed on) or a protection change in progress (round
+          // 5, third review of 1b, F6: a lift whose bits were cleared before its mprotect).
+          // The emulation count is dropped first: a change waits for emulations.
+          const uint8_t Info8 = Memory.Page(Byte);
+          const bool GuestAllowsByte =
+            !Memory.Tracking() || ((Info8 & GuestMemory::Mapped) && (Write ? (Info8 & FEXMAC_PROT_WRITE) : (Info8 & GuestMemory::ProtMask)));
+          if (GuestAllowsByte) {
+            Guard.Release();
+            if (LeftToEmbedder(Current, Kind, Info, Context)) {
+              return false;
+            }
+            Memory.WaitForChangesBefore();
+            if (HostAllows(Byte, 1, Write)) {
+              return true;
+            }
+          }
           SpillGuestState(Current, Context);
           fexmac_stop Stop {};
           Stop.instruction_address = Thread->CurrentFrame->State.rip;
@@ -783,6 +810,11 @@ namespace {
       return false;
     }
     if (!Embedding->Memory.CodeProtected(Address)) {
+#ifdef FEXMAC_TESTING
+      if (auto Hook = TestNotCodeProtectedHook.load()) {
+        Hook(Info->si_addr);
+      }
+#endif
       // Another thread gave the page its write access back after this store faulted:
       // run it again. If the host still refuses the write, or the same store faults again
       // with nothing changed since, it is not ours (RunAgainIfStale).
@@ -859,8 +891,23 @@ namespace {
     if (Write) {
       return false;
     }
+    // Recognised by the HOST instruction, never by the data address (round 5, third review
+    // of 1b, F2: a guest data read of the bytes after its instruction is the guest's): the
+    // check (JIT/BranchOps.cpp, ValidateCode) loads with post-index from TMP2 (x1) into
+    // TMP3 (x2) and folds the value into a CRC32 at once (crc32x/w/h/b ..., x2). Translated
+    // guest code does not emit that pair (a guest crc32 reads its operand through the
+    // ordinary load paths).
+    const auto* Code = reinterpret_cast<const uint32_t*>(PC);
+    const uint32_t Load = Code[0];
+    const uint32_t Next = Code[1];
+    const bool PostIndexLoad = (Load & 0x3FE00C00) == 0x38400400 && (Load & 31) == 2 && ((Load >> 5) & 31) == 1;
+    const bool Crc = (Next & 0x7FE0F000) == 0x1AC04000 && ((Next >> 16) & 31) == 2;
+    if (!PostIndexLoad || !Crc) {
+      return false;
+    }
     *Rip = Current->Thread->CTX->RestoreRIPFromHostPC(Current->Thread, PC);
-    return FaultAddress >= *Rip && FaultAddress < *Rip + 15;
+    (void)FaultAddress;
+    return true;
   }
 
   uint64_t AccessSize(uint32_t Inst);
@@ -887,6 +934,12 @@ namespace {
         })) {
       return RunAgain(Current, Context);
     }
+#ifdef FEXMAC_TESTING
+    // After the classification found the fault not stale, before the final checks.
+    if (auto Hook = TestClassifyHook.load()) {
+      Hook(Info->si_addr);
+    }
+#endif
     // A byte check's read of the guest instruction's own bytes: an instruction fetch fault
     // at the instruction, flagged as refused by the host (a no-read limit or the embedder's
     // own protection), with the guest state before it.
@@ -912,9 +965,27 @@ namespace {
     // A change that completed during this classification (an embedder's limit lifted
     // after the host was asked and before the limit was looked at) makes the answers
     // inconsistent: run the instruction again rather than report an allowed access.
-    if (GuestAllows && (Memory.PageGeneration(FaultAddress) | 1U) != (PageGen | 1U)) {
-      Current->StalePC = 0;
-      return RunAgain(Current, Context);
+    // Before an allowed access is reported, every protection change in progress NOW is
+    // waited for, and the instruction runs again if the page's protection changed since
+    // the handler began: another thread's lift of a limit (its bits cleared, its mprotect
+    // not yet done) is otherwise taken for a fault the host will keep refusing (round 5,
+    // third review of 1b, F6).
+    if (GuestAllows) {
+      Memory.WaitForChangesBefore();
+      if ((Memory.PageGeneration(FaultAddress) | 1U) != (PageGen | 1U)) {
+        Current->StalePC = 0;
+        return RunAgain(Current, Context);
+      }
+      // A store the code-write handling did not take because the page was not
+      // write-protected for code when it looked, which another thread's translation has
+      // write-protected since (the protection is computed from the bits under the page lock,
+      // so the bits say so): it is a code write now. Measured, round 5, third review of 1b,
+      // F6: the store had met the embedder's limit, the limit was lifted before the handler
+      // looked, the page was writable then, and the refusal it then found was the new code
+      // protection.
+      if (Write && Current->Context->WriteProtectCode && Memory.CodeProtected(FaultAddress) && HandleCodeWrite(Current, Kind, Info, Context)) {
+        return true;
+      }
     }
     SpillGuestState(Current, Context);
     fexmac_stop Stop {};
@@ -1544,6 +1615,14 @@ void fexmac_testing_log_from_fault_handler(int enable) {
 
 void fexmac_testing_log(const char* message) {
   LogMan::Msg::IFmt("{}", message);
+}
+
+void fexmac_testing_set_not_code_protected_hook(void (*hook)(void* fault_address)) {
+  fexmac::TestNotCodeProtectedHook.store(hook);
+}
+
+void fexmac_testing_set_classify_hook(void (*hook)(void* fault_address)) {
+  fexmac::TestClassifyHook.store(hook);
 }
 
 void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address)) {

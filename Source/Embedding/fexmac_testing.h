@@ -152,9 +152,25 @@ FEXMAC_EXPORT void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_conte
  * handler: async-signal-safe calls only). NULL removes it. */
 FEXMAC_EXPORT void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address));
 
+/* Called inside fexmac_handle_fault's guest-fault path after the classification found an
+ * allowed access's fault not stale, before the final checks (in the signal handler:
+ * async-signal-safe calls only). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_classify_hook(void (*hook)(void* fault_address));
+
+/* Called inside fexmac_handle_fault when a guest store on a guest-writable page faulted
+ * and the page was not write-protected for code when the library looked (in the signal
+ * handler). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_not_code_protected_hook(void (*hook)(void* fault_address));
+
 /* Whether code translated from address now would check its guest bytes before every
  * instruction (QueryGuestExecutableRange's answer): 1 yes, 0 no. */
 FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t address);
+
+/* The one-thread code-write window (Memory.cpp, ResolveCodeWrite): decided is called once
+ * the window was chosen, with the library's locks held (it may start other threads but not
+ * wait for them to enter the library); window after the window opened, with no lock held,
+ * on the writing thread, before its store runs. NULL removes them. */
+FEXMAC_EXPORT void fexmac_testing_set_code_write_hooks(void (*decided)(uint64_t host_page), void (*window)(uint64_t host_page));
 
 #ifdef __cplusplus
 }

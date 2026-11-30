@@ -175,9 +175,10 @@ bool GuestMemory::SetHostBits(uint64_t HostPageAddress, uint8_t Set, uint8_t Cle
   while (!__atomic_compare_exchange_n(Byte, &Old, static_cast<uint8_t>((Old & ~Clear) | Set), true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
   }
   // The bits QueryGuestExecutableRange reads: translators look their range up again (a
-  // page moves to byte checks only at a code write, rarely).
+  // page moves to byte checks only at a code write, rarely; its write protection changes
+  // at code writes and the first translation from it).
   const uint8_t Changed = Old ^ ((Old & ~Clear) | Set);
-  if (Changed & (HostLimitNoRead | HostSMCChecked)) {
+  if (Changed & (HostLimitNoRead | HostSMCChecked | HostCodeProtected)) {
     RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   }
   return true;
@@ -620,6 +621,36 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
     return FEXMAC_ERROR_BUSY;
   }
   fexmac_result Result = FEXMAC_OK;
+  // A host page the library write-protects for translated code loses that protection here
+  // (its translations are discarded below). A thread still running one of them until its
+  // next safe point could then store to its own code unseen (round 5, third review of 1b:
+  // the path table). So such pages' translations are discarded and every thread asked to
+  // look its code up again FIRST, with the protection kept, and the change is made once
+  // every thread running translated code has passed a safe point since.
+  if (Context->WriteProtectCode) {
+    uint64_t Target = 0;
+    bool Discarded = false;
+    WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
+      auto& Memory = Context->Memory;
+      uint64_t First = GuestMemory::AddressLimit, Last = 0;
+      for (uint64_t HostPage = Address & ~HostPageMask; HostPage < Address + Size; HostPage += GuestMemory::HostPage) {
+        if (Memory.CodeProtected(HostPage) && Memory.HasCode(HostPage)) {
+          First = std::min(First, HostPage);
+          Last = std::max(Last, HostPage + GuestMemory::HostPage);
+        }
+      }
+      if (First < Last) {
+        Start = First;
+        End = Last;
+        NotifyChanged(Context, First, Last - First);
+        Target = Context->ChangeRequests.load(std::memory_order_seq_cst);
+        Discarded = true;
+      }
+    });
+    if (Discarded) {
+      WaitForSafePoints(Context, GetCurrentThread(), Target, false);
+    }
+  }
   WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
     if (RequireMapped) {
@@ -708,6 +739,45 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
   }
   const bool Force = (Flags & FEXMAC_WRITE_FORCE) != 0;
   fexmac_result Result = FEXMAC_OK;
+  // An embedder's write window makes the page writable for every thread, so a guest
+  // thread's store to its own code there would not fault (round 5, third review of 1b, F4;
+  // with one thread too). Pages of the range holding translated guest-writable code move to
+  // byte checks first, as at a code write with several threads: marked, their translations
+  // discarded and every thread asked to look its code up again; the window opens only once
+  // every thread running translated code has passed a safe point since.
+  if (Begin && Context->WriteProtectCode) {
+    uint64_t Target = 0;
+    bool Moved = false;
+    WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
+      auto& Memory = Context->Memory;
+      uint64_t First = GuestMemory::AddressLimit, Last = 0;
+      for (uint64_t HostPage = Address & ~HostPageMask; HostPage < Address + Size; HostPage += GuestMemory::HostPage) {
+        bool Writable = false;
+        for (uint64_t Page = HostPage; Page < HostPage + GuestMemory::HostPage; Page += GuestMemory::GuestPage) {
+          const uint8_t Info = Memory.Page(Page);
+          Writable |= (Info & GuestMemory::Mapped) && (Info & FEXMAC_PROT_WRITE);
+        }
+        if (!Writable || !Memory.HasCode(HostPage) || (Memory.HostBits(HostPage) & GuestMemory::HostSMCChecked)) {
+          continue;
+        }
+        Memory.SetHostBits(HostPage, GuestMemory::HostSMCChecked, 0);
+        Memory.SMCCheckedPages.fetch_add(1, std::memory_order_relaxed);
+        First = std::min(First, HostPage);
+        Last = std::max(Last, HostPage + GuestMemory::HostPage);
+      }
+      if (First < Last) {
+        Start = First;
+        End = Last;
+        NotifyChanged(Context, First, Last - First);
+        RaiseSMCReleaseTarget(Context);
+        Target = Context->SMCReleaseTarget.load(std::memory_order_seq_cst);
+        Moved = true;
+      }
+    });
+    if (Moved) {
+      WaitForSafePoints(Context, GetCurrentThread(), Target, false);
+    }
+  }
   WithCodeLocked(Context, !Begin, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
     Start = Address & ~HostPageMask;
@@ -778,7 +848,7 @@ uint64_t SyscallHandler::ExecutableRangeEpoch() {
 }
 
 FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) {
-  const auto& Memory = Context->Memory;
+  auto& Memory = Context->Memory;
   if (!Memory.Tracking()) {
     // Nothing registered: any host memory the process can read is executable guest code,
     // as before. Memory it cannot read is not: the translator's reads are guarded
@@ -822,9 +892,44 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
     return Context->WriteProtectCode &&
            ((!(Memory.Page(Other) & FEXMAC_PROT_WRITE) && HostWritable(Other)) || (Memory.HostBits(Other) & GuestMemory::HostSMCChecked));
   };
-  const bool Check = CheckCode(Page);
+  bool Check = CheckCode(Page);
+  const uint64_t QueriedHostPage = Page & ~HostPageMask;
+  // PROTECT, THEN READ (round 5, third review of 1b, F1). Guest-writable code that will be
+  // translated without byte checks must be write-protected against every thread BEFORE the
+  // translator reads it: a store between the read and the protection would never fault, and
+  // the translation would run the old bytes for good. The translator asks this before it
+  // reads any byte of the page (the decoder, the code cache's lookup), holding the core's
+  // invalidation lock shared, so a code write's resolution (exclusive) cannot run between
+  // this protection and the end of the translation, and discards it after. If the page
+  // cannot be protected (an open write window, a failed mprotect, memory the host does not
+  // let anyone read), the translation checks its bytes instead.
+  if (Context->WriteProtectCode && Writable && !Check) {
+    std::lock_guard MemoryLock {Memory.Mutex};
+    if (!Memory.CodeProtected(QueriedHostPage)) {
+      if (Memory.Writers.contains(QueriedHostPage) || !HostMayRead(QueriedHostPage, 1)) {
+        Check = true;
+      } else {
+        const uint32_t ChangeSlot = Memory.BeginChange();
+        Memory.SetCodeProtected(QueriedHostPage, true);
+        if (Memory.Apply(QueriedHostPage) != 0) {
+          Memory.SetCodeProtected(QueriedHostPage, false);
+          Check = true;
+        } else {
+          Memory.MappingAtProtection[QueriedHostPage] = GuestMemory::MappingIdentity(QueriedHostPage);
+        }
+        Memory.EndChange(ChangeSlot);
+      }
+    }
+  }
+  // The range reaches other host pages only where translating needs no protection now:
+  // pages the guest may not write, or guest-writable pages already write-protected (or
+  // checked). A writable host page not yet protected is asked about (and protected) when
+  // the translator reaches it.
+  const auto Protected = [&](uint64_t Other) {
+    return !Writable || (Other & ~HostPageMask) == QueriedHostPage || !Context->WriteProtectCode || Memory.CodeProtected(Other);
+  };
   const auto Same = [&](uint64_t Other) {
-    return Executable(Other) && ((Memory.Page(Other) & FEXMAC_PROT_WRITE) != 0) == Writable && CheckCode(Other) == Check;
+    return Executable(Other) && ((Memory.Page(Other) & FEXMAC_PROT_WRITE) != 0) == Writable && CheckCode(Other) == Check && (Check || Protected(Other));
   };
   // The frontend caches the range for the block being decoded and asks again when it
   // leaves it; a few pages either way are enough for most blocks, and each costs a few
@@ -908,20 +1013,33 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
 // they translated meanwhile from the old bytes.
 static void ReleaseSMCChecked(fexmac_thread* Thread, uint64_t HostPage);
 
+#ifdef FEXMAC_TESTING
+// fexmac_testing_set_code_write_hooks: Decided, inside the locks, once the window was
+// chosen; Window, after it opened, with no lock held.
+std::atomic<void (*)(uint64_t)> TestCodeWriteDecidedHook {};
+std::atomic<void (*)(uint64_t)> TestCodeWriteWindowHook {};
+#endif
+
 void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
   FinishCodeWrite(Thread);
   auto* Context = Thread->Context;
   const uint64_t HostPage = Address & ~HostPageMask;
-  {
-    std::unique_lock ThreadsLock {Context->ThreadsMutex};
-    if (Context->Threads.size() > 1 || Context->Memory.MultiThreadedSMC() || (Context->Memory.HostBits(HostPage) & GuestMemory::HostSMCChecked)) {
-      ThreadsLock.unlock();
-      ReleaseSMCChecked(Thread, HostPage);
-      return;
-    }
-  }
+  // One hold of the thread lock (WithCodeLocked) for the decision and the window (round 5,
+  // third review of 1b, F7): a thread created between them would otherwise run with a
+  // window that thread creation did not see (EnterMultiThreadedSMC moves only pages with an
+  // open window, under the same lock).
+  bool Several = false;
   WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
+    if (Context->Threads.size() > 1 || Memory.MultiThreadedSMC() || (Memory.HostBits(HostPage) & GuestMemory::HostSMCChecked)) {
+      Several = true;
+      return;
+    }
+#ifdef FEXMAC_TESTING
+    if (auto Hook = TestCodeWriteDecidedHook.load()) {
+      Hook(HostPage);
+    }
+#endif
     ++Memory.Writers[HostPage];
     // Write access first, then the mark: a fault handler that finds the page not marked
     // (HandleMisalignedAtomic, HandleCodeWrite) must find it writable (within the
@@ -935,6 +1053,15 @@ void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
     Start = HostPage;
     End = HostPage + GuestMemory::HostPage;
   });
+  if (Several) {
+    ReleaseSMCChecked(Thread, HostPage);
+    return;
+  }
+#ifdef FEXMAC_TESTING
+  if (auto Hook = TestCodeWriteWindowHook.load()) {
+    Hook(HostPage);
+  }
+#endif
   Thread->PendingCodeWritePage = HostPage;
   Thread->PendingCodeWriteChecks = 2;
   ProtectInterruptPage(Thread, true);
@@ -1440,6 +1567,11 @@ extern "C" int fexmac_testing_code_checked(fexmac_context* context, uint64_t add
 
 extern "C" void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context* context)) {
   fexmac::TestPostChangeHook.store(hook);
+}
+
+extern "C" void fexmac_testing_set_code_write_hooks(void (*decided)(uint64_t host_page), void (*window)(uint64_t host_page)) {
+  fexmac::TestCodeWriteDecidedHook.store(decided);
+  fexmac::TestCodeWriteWindowHook.store(window);
 }
 
 extern "C" void fexmac_testing_set_smc_convert_hook(void (*hook)(void)) {
