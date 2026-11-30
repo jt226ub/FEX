@@ -1407,6 +1407,171 @@ static void TestHostCallUnmappedPage(void) {
   Teardown(&G);
 }
 
+/* ======================================================================================
+ * Round 5 integration: the undo record (macos/wp-r5-checks: cleared at every block exit,
+ * at run entry and by set_state) meets the embedder's limit faults (macos/wp-r5-memory:
+ * the fault goes to the embedder's handler with the thread at a safe point, its state
+ * written back at the faulting instruction, which runs again from its start). An
+ * instruction that saved a record (iretq, enter with a nesting level, a far call) and
+ * whose stack access hits a limit must run again from the state BEFORE it, and nothing of
+ * the record may survive into a later fault. Each case in the four instruction-test option
+ * sets (block boundaries differ).
+ * ====================================================================================== */
+
+static const fexmac_option UndoOpts[4][5] = {
+  {{"MAXINST", "1"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "1"}, {"VECTORTSOENABLED", "1"}, {"MEMCPYSETTSOENABLED", "1"}},
+};
+
+/* Kind 0: iretq whose frame lies on a no-access page; 1: enter 16,1 whose pushes hit a
+ * read-only (write-watched) stack page; 2: a 32-bit far call whose pushes hit it (its
+ * target, 0x1000, cannot be guest memory on macOS: a fetch fault there after the push);
+ * 3: enter 16,1 then, in the same block, a store to a watched page. After the first stop
+ * the thread runs code whose load faults on an unregistered hole: the state there must be
+ * the real one, not a record's. */
+static void UndoLimit(int Kind) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = LimitHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  uint8_t* Hole = mmap(NULL, P16K, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (int Pass = 0; Pass < 8; ++Pass) {
+    /* Split: the instruction's FIRST stack access succeeds and a LATER one hits the limit
+     * (the stack straddles a host page boundary), where registers may have been written. */
+    const int Mode = Pass % 4, Split = Pass / 4;
+    if (Split && Kind == 3) {
+      continue;
+    }
+    struct Guest G;
+    SetupGuest(&G, P16K, UndoOpts[Mode], 5);
+    LimitContext = G.Context;
+    uint8_t* StackPage = G.Stack + 0x10000 - P16K; /* the stack's top host page */
+    uint8_t* P = G.Code;
+    const uint64_t Start = A(P);
+    const uint64_t Rsp0 = A(StackPage) + (!Split ? 0x2000 : Kind == 1 ? 8 : Kind == 2 ? 4 : 0x2000);
+    uint64_t WantRip = 0, WantRsp = 0, WantRbp = 0;
+    int FetchFault = 0;
+    fexmac_thread_create(G.Context, &G.Thread);
+    fexmac_x86_state S = GetState(G.Thread);
+    S.gpr[RBP] = A(G.Data) + 0x300;
+    S.gpr[RAX] = 0x1122334455667788ull;
+    S.rflags = 0x202;
+    uint64_t Rsp = Rsp0;
+    if (Kind == 0) {
+      Put(&P, "48 cf"); /* iretq */
+      const uint64_t Frame = Split ? A(StackPage) - 32 : A(G.Data) + 0x100; /* split: only ss (the 5th pop, after rsp is written) on the limited page */
+      P = G.Code + 0x100;
+      WantRip = A(P);
+      Put(&P, "f4");
+      uint64_t* F = (uint64_t*)(uintptr_t)Frame;
+      F[0] = WantRip;
+      F[1] = S.cs;
+      F[2] = 0x247;
+      WantRsp = Split ? A(StackPage) - 0x200 : Rsp0 - 0x80;
+      F[3] = WantRsp;
+      F[4] = S.ss;
+      Rsp = Frame;
+      LimitPage = Split ? StackPage : G.Data;
+    } else if (Kind == 1 || Kind == 3) {
+      Put(&P, "c8 10 00 01"); /* enter 16, 1 */
+      if (Kind == 3) {
+        MovImm(&P, RCX, A(G.Data) + 0x40);
+        Put(&P, "48 89 01"); /* mov [rcx], rax: the watched data page */
+      }
+      WantRip = A(P);
+      Put(&P, "f4");
+      WantRsp = Rsp0 - 16 - 16;
+      WantRbp = Rsp0 - 8;
+      LimitPage = Kind == 3 ? G.Data : Split ? StackPage - P16K : StackPage; /* split: the second push faults */
+    } else {
+      Put(&P, "ff 1f"); /* call far [rdi]: m16:32 */
+      const uint32_t Off = 0x1000;
+      const uint16_t Sel = S.cs;
+      memcpy(G.Data + 0x200, &Off, 4);
+      memcpy(G.Data + 0x204, &Sel, 2);
+      S.gpr[RDI] = A(G.Data) + 0x200;
+      WantRip = 0x1000;
+      WantRsp = Rsp0 - 8;
+      FetchFault = 1;
+      LimitPage = Split ? StackPage - P16K : StackPage; /* split: the second push (eip) faults */
+    }
+    P = G.Code + 0x200;
+    const uint64_t Second = A(P);
+    Put(&P, "48 8b 03 f4"); /* mov rax, [rbx]; hlt */
+    RegisterGuest(&G);
+    CheckResult(fexmac_memory_limit(G.Context, A(LimitPage), P16K, Kind == 0 ? FEXMAC_PROT_NONE : FEXMAC_PROT_READ), FEXMAC_OK,
+                "limit the page");
+    S.rip = Start;
+    S.gpr[RSP] = Rsp;
+    SetState(G.Thread, &S);
+    LimitHits = 0;
+    fexmac_stop Stop = Run(G.Thread);
+    fexmac_x86_state After = GetState(G.Thread);
+    PrintStop("first stop", &Stop);
+    if (FetchFault) {
+      Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.access == FEXMAC_ACCESS_EXECUTE && After.rip == WantRip,
+            "mode %d split %d kind %d: the far call completed (a fetch fault at its target %#" PRIx64 ")", Mode, Split, Kind, After.rip);
+      uint32_t Pushed[2];
+      memcpy(Pushed, (void*)(uintptr_t)WantRsp, 8);
+      Check(Pushed[0] == (uint32_t)(Start + 2) && Pushed[1] == S.cs, "mode %d split %d kind %d: it pushed the return address and cs once (%#x %#x)", Mode, Split,
+            Kind, Pushed[0], Pushed[1]);
+    } else {
+      Check(Stop.reason == FEXMAC_STOP_HALT && After.rip == WantRip, "mode %d split %d kind %d: ran to its hlt (stop %s, rip %#" PRIx64 ")", Mode, Split, Kind,
+            Stop.reason == FEXMAC_STOP_HALT ? "halt" : "other", After.rip);
+    }
+    Check(LimitHits == 1, "mode %d split %d kind %d: the embedder saw exactly one fault and lifted (%d)", Mode, Split, Kind, LimitHits);
+    Check(After.gpr[RSP] == WantRsp, "mode %d split %d kind %d: rsp %#" PRIx64 " (%#" PRIx64 " wanted; %#" PRIx64 " before)", Mode, Split, Kind, After.gpr[RSP],
+          WantRsp, Rsp);
+    if (Kind == 0) {
+      Check((After.rflags & 0xC5) == 0x45, "mode %d split %d iretq: flags %#" PRIx64 " (CF PF ZF as iretq set them)", Mode, Split, After.rflags);
+    }
+    if (Kind == 1 || Kind == 3) {
+      uint64_t Frame[2];
+      memcpy(Frame, (void*)(uintptr_t)(Rsp0 - 16), 16);
+      Check(After.gpr[RBP] == WantRbp && Frame[1] == A(G.Data) + 0x300 && Frame[0] == WantRbp,
+            "mode %d split %d kind %d: rbp %#" PRIx64 " and the pushed frame (%#" PRIx64 ", %#" PRIx64 ") as one enter makes them", Mode, Split, Kind,
+            After.gpr[RBP], Frame[1], Frame[0]);
+    }
+    if (Kind == 3) {
+      uint64_t Stored;
+      memcpy(&Stored, G.Data + 0x40, 8);
+      Check(Stored == 0x1122334455667788ull, "mode %d split %d kind 3: the store completed", Mode, Split);
+    }
+    /* No record may reach a later fault: a load from the hole. */
+    fexmac_x86_state T = After;
+    T.rip = Second;
+    T.gpr[RSP] = Rsp0 - 0x400;
+    T.gpr[RBX] = A(Hole);
+    T.rflags = 0x2C3;
+    SetState(G.Thread, &T);
+    Stop = Run(G.Thread);
+    After = GetState(G.Thread);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == Second && After.gpr[RSP] == Rsp0 - 0x400 && (After.rflags & 0xC5) == 0xC1,
+          "mode %d split %d kind %d: the next fault reports its own state (rip %#" PRIx64 ", rsp %#" PRIx64 ", flags %#" PRIx64 ")", Mode, Split, Kind, After.rip,
+          After.gpr[RSP], After.rflags);
+    Teardown(&G);
+  }
+  munmap(Hole, P16K);
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+}
+static void TestUndoIretqLimit(void) {
+  UndoLimit(0);
+}
+static void TestUndoEnterLimit(void) {
+  UndoLimit(1);
+}
+static void TestUndoFarCallLimit(void) {
+  UndoLimit(2);
+}
+static void TestUndoEnterThenStoreLimit(void) {
+  UndoLimit(3);
+}
+
 /* Round 4's mixed host page: guest page P0 R+X code, P1..P3 R+W data on one 16K host
  * page (FEXMAC_PROT_ALLOW_UNENFORCED). */
 static void TestMixedPage(void) {
@@ -2193,6 +2358,10 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-host-call-byte-checked-page", TestHostCallByteCheckedPage, 0, NULL, NULL, 0},
   {"mc-host-call-limited-page", TestHostCallLimitedPage, 0, NULL, NULL, 0},
   {"mc-host-call-unmapped-page", TestHostCallUnmappedPage, 0, NULL, NULL, 0},
+  {"mc-undo-iretq-limit", TestUndoIretqLimit, 0, NULL, NULL, 0},
+  {"mc-undo-enter-limit", TestUndoEnterLimit, 0, NULL, NULL, 0},
+  {"mc-undo-far-call-limit", TestUndoFarCallLimit, 0, NULL, NULL, 0},
+  {"mc-undo-enter-then-store-limit", TestUndoEnterThenStoreLimit, 0, NULL, NULL, 0},
   {"mc-mixed-page", TestMixedPage, 0, NULL, NULL, 0},
   {"mc-stress", TestStress, 0, NULL, NULL, 0},
   {"mc-smc-shared-page", TestSMCSharedPage, 0, NULL, NULL, 0},
