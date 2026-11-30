@@ -747,10 +747,11 @@ machine (the round 2 report gives the command).
 ### Guest memory faults: what is exact
 
 Checked by `Scripts/macos_fault_diff.py` (the package D review's differential harness,
-kept as a permanent test; tool `fexmac_fault_diff`): 727 programs since round 5 (709 at
-the round 4 integration, 368 at 1.0; round 5 added 18 `stub-*` programs that fault inside
-a misaligned back-patch stub), each also run with three flag preludes inserted right
-before the marked instruction (CF PF AF SF OF set; ZF PF set; all clear), so 2,908 in all, each with
+kept as a permanent test; tool `fexmac_fault_diff`): 753 programs since round 5 (709 at
+the round 4 integration, 368 at 1.0; round 5 added 44 `stub-*`, `rvw1a-*` and `rvw1b-*`
+programs that fault inside a misaligned back-patch stub), each also run with three flag
+preludes inserted right before the marked instruction (CF PF AF SF OF set; ZF PF set; all
+clear), so 3,012 in all, each with
 one marked
 instruction that faults on a test page, in all four multiblock/TSO combinations, each
 translated with `SMCCHECKS` full and none, comparing the complete guest state (all GPRs,
