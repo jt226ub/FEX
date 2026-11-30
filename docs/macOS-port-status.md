@@ -2076,6 +2076,31 @@ and the `mc-hook-*` tests named in the design document.
   in all) and `thread-create-lookup-cache-fails` (both failed before). The other
   allocations a thread creation makes in the core were not audited for the same omission.
 
+## Found by the round 5 integration (fixed in the integration, `macos/wp-r5-integration`)
+
+- **A fault handed to the embedder lost its resume context once the back-patch was merged**
+  (a defect of the merge only, on no branch): the back-patch branch puts the pc back when no
+  handler claimed a fault (it had moved it from a stub to the stub's site); the memory
+  branch's `DeliverToEmbedder` also returns "not claimed" but has made the context return
+  into the library's resume trampoline. Merged as they were, every embedder limit fault
+  returned into the middle of its block and left the thread marked as in the embedder's
+  handler (`fexmac_memory_test mc-write-watch-installed` and others failed). The pc is put
+  back only if the context still holds the pc the handler set (`Faults.cpp`).
+- **The linkage check did not cover the memory and back-patch branches' programs**
+  (`Scripts/macos_check_linkage.sh`): added; a memory program re-stamped for macOS 27.0 fails it.
+- **`fexmac_memory_review4_hook_test window-race` was killed by its own 60 s limit** in an
+  assertions-enabled build (65 s; 42 to 45 s as built, the same on the memory branch): 300 s.
+- Interaction tests added (each listed with the program it is in, `docs/macOS-embedding-
+  interface.md`): host-call points on pages that move to byte checks, are limited, announced
+  or unregistered (`fexmac_memory_test mc-host-call-*`), the registry churned beside every
+  kind of guest memory change (`fexmac_registry_test rs-memory-churn`), undo-record
+  instructions whose stack access hits an embedder limit (`fexmac_memory_test mc-undo-*`),
+  back-patch stubs in byte-checked blocks, under the embedder's limits (both handler
+  arrangements) and after discards (`fexmac_backpatch_test ix-stub-*`), and thread
+  lifetimes beside limit, announcement and registry churners (`fexmac_review1b_test
+  lifetimes`, `R1B_CHURN=7`). The library's lock order, the host-call registry's included:
+  `docs/macOS-foreign-memory-design.md`, "What waits for what".
+
 ## Known limits
 
 - **What gives a guest full speed, and what self-modifying guests pay (round 5).** Full
@@ -2142,6 +2167,60 @@ Of the platform (macOS on Apple silicon):
 
 Of memory ordering (criterion 5):
 
+- **Misaligned ordered accesses run through a stub** (round 5, 1a; the cross-modification
+  gap of 1.0 is closed: an ordered access that crosses 16 bytes is patched only by turning
+  its NOP slot into a branch to a stub, which the architecture allows while other threads
+  run the code; "x86 memory ordering between threads", "The misaligned back-patch"). The
+  limit that remains: a thread that observes the
+  new branch and fetches the stub without a context synchronisation event of its own
+  relies on the stub's bytes having been made visible first (written, then
+  `sys_icache_invalidate`, then the branch); that is the same assumption the translator
+  makes for every block it publishes and links while other threads run, not one the Arm
+  ARM states for this case. When no stub can be made (the code buffer is full) the access
+  is emulated in the handler on each execution until the code is translated again. And
+  the cost: a patched access runs through two more taken branches than the old in-place
+  form; on the fast cores of the M6 that costs nothing measurable, on the Efficiency cores
+  about 1 ns per access, so a tight loop of misaligned accesses there can run up to 1.86
+  times as slowly as on `macos/v1` (1.36 times for a copy with both sides misaligned,
+  through one fused stub); see "The misaligned back-patch" for the table and the benchmark.
+- **`rep movs` through aliased mappings.** The copy paths judge overlap from the addresses;
+  a destination that reaches the source's memory through a second mapping 1 to 64 bytes
+  ahead of it in the copy's direction gives a result x86 does not: with string ordering
+  off (the 1.0 default: 32-byte chunks, the one-byte fill) at distances of 1 to 31 bytes,
+  with `MEMCPYSETTSOWIDE` at 1 to 8 bytes (measured: `fexmac_c_test rep-movs-alias`). Undetectable from
+  the addresses; the embedder declares aliased guest memory with `GUESTMEMORYALIASED=1`,
+  and every `rep movs` then copies element by element, exact (`fexmac_c_test
+  rep-movs-alias`; "Aliases and `rep movs`" in `docs/macOS-embedding-interface.md`).
+- `rep movs`/`rep stos` with string ordering on stay ordered element by element (also with
+  `MEMCPYSETTSOWIDE`, which only widens the ordered accesses): the Intel-only relaxation
+  of a fast string's stores is not used, since AMD documents none ("String instructions in
+  wider ordered units"). Misaligned elements (a `rep movsd` at an address not a multiple of
+  4, for one) keep one acquire load and release store per element, and an element across
+  16 bytes takes the alignment fault and is patched to branch to a stub (a barrier and a
+  plain access), after which every element of that loop runs through the stub: two taken
+  branches and a `dmb` per load and per store.
+- Split locked operations (operands across 16 bytes) have five stated limits, none seen
+  in the tests ("Remaining limits of split locked operations"), among them that the
+  split-lock lock is per process.
+- **16-byte atomicity rests on the M4, not on the architecture.** x86 with AVX guarantees
+  aligned 16-byte `movdqa`-class accesses to be atomic (Intel SDM vol. 3A 11.1.1, AMD APM
+  vol. 2 7.3.2). The port emits them as one `ldr q`/`str q`, which the Arm ARM (B2.2.1,
+  "Reads to SIMD and floating-point registers of a 128-bit value that is 64-bit aligned in
+  memory are treated as a pair of single-copy atomic 64-bit reads"; FEAT_LSE2 extends
+  16-byte atomicity only to `LDP`/`STP` of two 64-bit registers) does not promise to be
+  atomic. The M4 has not torn one (`TEAR-sse`). A host that did would tear them; `LDP`/`STP`
+  of two general registers would be architecturally atomic when aligned (not done).
+  `VECTORTSOSPLIT` bits 4 and 8 tear them by design (experiment only, testing build).
+  Evidence for the M4: `TEAR-sse`, `TEAR-sse-st` and `TEAR-sse-ld` with every default
+  setting showed 0 torn in the 100-million-try soaks on performance cores (hardened) and
+  at `--qos background` on the efficiency cores (CPUs 0 to 5; the independent review's
+  run saw 3.1 million changed values, none torn). Candidate, not done: aligned 16-byte
+  accesses as `ldp`/`stp` of two X registers (single-copy atomic under FEAT_LSE2 when 16-byte
+  aligned) with the barriers kept. Cost from `OrderingCostProbe` (cycles per access,
+  performance / efficiency core): `ldp x` + `fmov` + `ins` 1.00 / 1.42 without a barrier,
+  against 1.38 / 1.00 for today's `ldr q` + `dmb ishld`, so with its `dmb ishld` roughly one
+  cycle more per load; `stp x` costs what `str q` costs (0.50 / 1.12), so `dmb ish` + `stp`
+  would be today's 2.00 / 2.36 plus the two register moves.
 - **Non-temporal stores are not ordered** (`movnti`, `movntdq`, `movntps`, `movntpd`,
   `movntq`, `movntss`, `movntsd`, `vmovntdq`, `vmovntps`, `vmovntpd`; `MemoryAccessType::STREAM`,
   `VStoreNonTemporal`): they stay plain stores with every ordering setting on, because x86
@@ -2203,63 +2282,6 @@ Of fault handling (criterion 4, met with documented limits):
 - The exactness costs speed on some loops: the block-entry stop check, `rep` string loops
   and the undo record for rotates and similar forms (the performance table in "Fault
   handling for an embedder").
-
-Of memory ordering (criterion 5):
-
-- **Misaligned ordered accesses run through a stub** (round 5, 1a; the cross-modification
-  gap of 1.0 is closed: an ordered access that crosses 16 bytes is patched only by turning
-  its NOP slot into a branch to a stub, which the architecture allows while other threads
-  run the code; "x86 memory ordering between threads", "The misaligned back-patch"). The
-  limit that remains: a thread that observes the
-  new branch and fetches the stub without a context synchronisation event of its own
-  relies on the stub's bytes having been made visible first (written, then
-  `sys_icache_invalidate`, then the branch); that is the same assumption the translator
-  makes for every block it publishes and links while other threads run, not one the Arm
-  ARM states for this case. When no stub can be made (the code buffer is full) the access
-  is emulated in the handler on each execution until the code is translated again. And
-  the cost: a patched access runs through two more taken branches than the old in-place
-  form; on the fast cores of the M6 that costs nothing measurable, on the Efficiency cores
-  about 1 ns per access, so a tight loop of misaligned accesses there can run up to 1.86
-  times as slowly as on `macos/v1` (1.36 times for a copy with both sides misaligned,
-  through one fused stub); see "The misaligned back-patch" for the table and the benchmark.
-- **`rep movs` through aliased mappings.** The copy paths judge overlap from the addresses;
-  a destination that reaches the source's memory through a second mapping 1 to 64 bytes
-  ahead of it in the copy's direction gives a result x86 does not: with string ordering
-  off (the 1.0 default: 32-byte chunks, the one-byte fill) at distances of 1 to 31 bytes,
-  with `MEMCPYSETTSOWIDE` at 1 to 8 bytes (measured: `fexmac_c_test rep-movs-alias`). Undetectable from
-  the addresses; the embedder declares aliased guest memory with `GUESTMEMORYALIASED=1`,
-  and every `rep movs` then copies element by element, exact (`fexmac_c_test
-  rep-movs-alias`; "Aliases and `rep movs`" in `docs/macOS-embedding-interface.md`).
-- `rep movs`/`rep stos` with string ordering on stay ordered element by element (also with
-  `MEMCPYSETTSOWIDE`, which only widens the ordered accesses): the Intel-only relaxation
-  of a fast string's stores is not used, since AMD documents none ("String instructions in
-  wider ordered units"). Misaligned elements (a `rep movsd` at an address not a multiple of
-  4, for one) keep one acquire load and release store per element, and an element across
-  16 bytes takes the alignment fault and is patched to branch to a stub (a barrier and a
-  plain access), after which every element of that loop runs through the stub: two taken
-  branches and a `dmb` per load and per store.
-- Split locked operations (operands across 16 bytes) have five stated limits, none seen
-  in the tests ("Remaining limits of split locked operations"), among them that the
-  split-lock lock is per process.
-- **16-byte atomicity rests on the M4, not on the architecture.** x86 with AVX guarantees
-  aligned 16-byte `movdqa`-class accesses to be atomic (Intel SDM vol. 3A 11.1.1, AMD APM
-  vol. 2 7.3.2). The port emits them as one `ldr q`/`str q`, which the Arm ARM (B2.2.1,
-  "Reads to SIMD and floating-point registers of a 128-bit value that is 64-bit aligned in
-  memory are treated as a pair of single-copy atomic 64-bit reads"; FEAT_LSE2 extends
-  16-byte atomicity only to `LDP`/`STP` of two 64-bit registers) does not promise to be
-  atomic. The M4 has not torn one (`TEAR-sse`). A host that did would tear them; `LDP`/`STP`
-  of two general registers would be architecturally atomic when aligned (not done).
-  `VECTORTSOSPLIT` bits 4 and 8 tear them by design (experiment only, testing build).
-  Evidence for the M4: `TEAR-sse`, `TEAR-sse-st` and `TEAR-sse-ld` with every default
-  setting showed 0 torn in the 100-million-try soaks on performance cores (hardened) and
-  at `--qos background` on the efficiency cores (CPUs 0 to 5; the independent review's
-  run saw 3.1 million changed values, none torn). Candidate, not done: aligned 16-byte
-  accesses as `ldp`/`stp` of two X registers (single-copy atomic under FEAT_LSE2 when 16-byte
-  aligned) with the barriers kept. Cost from `OrderingCostProbe` (cycles per access,
-  performance / efficiency core): `ldp x` + `fmov` + `ins` 1.00 / 1.42 without a barrier,
-  against 1.38 / 1.00 for today's `ldr q` + `dmb ishld`, so with its `dmb ishld` roughly one
-  cycle more per load; `stp x` costs what `str q` costs (0.50 / 1.12), so `dmb ish` + `stp`
-  would be today's 2.00 / 2.36 plus the two register moves.
 
 Of the code cache: a cache directory is trusted only if it is private to the user (same
 user only, by design); upstream's whole-section cache (`FXCC`) is not implemented on
@@ -2346,12 +2368,23 @@ load 2 to 4; none of these is a correctness defect):
   at the library default 1.44 to 1.51 → 1.55 to 1.61 against detection off). To be measured
   again by the gate; the 16K-aligned guest is not affected.
 
+Round 5 integration (none of these is a correctness defect):
+
+- **Host-call registration changes made back to back can starve other threads for
+  seconds.** Each change holds the context's thread lock and the core's invalidation lock
+  exclusively, and neither lock is fair: a host thread adding and removing a point with no
+  pause between changes held up thread creation and translation on other threads for up
+  to tens of seconds (`R1B_CHURN=4 fexmac_review1b_test lifetimes 100`: 2 of 4 runs did
+  not finish 100 lifetimes in 30 s, `r5-logs/integration/merge3/`); with 20 µs between
+  changes, 2,000 lifetimes in under a second. The locking is round 4's. Not changed.
+- **ThreadSanitizer reports a race inside the allocator** (rpmalloc's
+  `span_deallocate_block`, when a code buffer's map is freed on another thread) in
+  `fexmac_registry_test rs-churn` and `rs-memory-churn`; the same report appears on the
+  host-call branch's own tip (8 in one run). Not investigated.
+
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:
 
-- **Criterion 5's back-patch gap: closed in round 5** (1a, `macos/wp-r5-backpatch`; "x86
-  memory ordering between threads", "The misaligned back-patch"). Not merged yet; two
-  independent reviews pending.
 - **Benchmark figures:** the default set is FINAL since round 4 (M6). Still provisional:
   the option-set figures ("best full" and its parts), which have not been run under the
   strict gate from a clean tree (`python3 Scripts/macos_bench.py --loader
