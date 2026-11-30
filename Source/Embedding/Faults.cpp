@@ -419,6 +419,11 @@ namespace {
     State.__pc = reinterpret_cast<uint64_t>(&EmbedderFaultTrampoline);
     ClearTranslatorFPCR(Context);
     Current->InEmbedderFault.store(1, std::memory_order_seq_cst);
+    // An ordering switch that counted this thread before it saw the mark is answered here:
+    // the thread runs no more code made without ordering (Library.cpp, ordering deferred).
+    if (AcknowledgeOrdering(Current)) {
+      Current->Context->OrderingAcksAtResync.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   // ---- The core's faults ----

@@ -533,8 +533,12 @@ namespace {
           continue;
         }
         // A thread in a host function (InHost, changed under this lock while ordering is
-        // deferred) is in host code like one in its system call callback.
-        if (Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed)) {
+        // deferred) is in host code like one in its system call callback. So is a thread
+        // whose fault is in the embedder's handler (InEmbedderFault: its state is written
+        // back and it looks its code up anew when the handler returns; a thread that sets
+        // the mark after this look acknowledges there: Faults.cpp, DeliverToEmbedder).
+        if (Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+            Thread->InEmbedderFault.load(std::memory_order_seq_cst) == 0) {
           if (Break & BreakOrderingNoWait) {
             continue;
           }

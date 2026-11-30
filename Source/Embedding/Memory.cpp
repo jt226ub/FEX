@@ -4,25 +4,25 @@
 // translator, and self-modifying-code detection by write-protecting translated pages.
 // See "Guest memory" in fexmac.h and docs/macOS-embedding-interface.md.
 //
-// How a guest write to translated code is handled (SMCCHECKS mtrack):
-//  1. The core translates a block and reports each 4K guest page it read code from
-//     (MarkGuestExecutableRange, under the core's invalidation lock, shared). If the guest
-//     page is writable, the library removes host write access from its 16K host page.
+// How a guest write to translated code is handled (SMCCHECKS mtrack); the model, its
+// invariant and every path checked against it are in docs/macOS-foreign-memory-design.md:
+//  1. Before the translator reads a guest-writable page (QueryRange, under the core's
+//     invalidation lock, shared), the library removes host write access from its 16K host
+//     page (HostCodeProtected). Translations of it need no byte checks.
 //  2. A guest store to that host page faults. The fault handler (Faults.cpp) writes the
 //     guest state back from the host context, with rip at the storing instruction, and
 //     returns from the signal into a trampoline instead of the faulting code.
 //  3. The trampoline runs in ordinary context, on the dispatcher's stack, and calls
-//     ResolveCodeWrite: it takes the context's thread lock and the core's invalidation
-//     lock exclusively, gives the host page its write access back and discards the
-//     translations of the whole host page for every thread. No lock is taken in the
-//     signal handler, so the interrupted code cannot be holding one it needs: it was
-//     translated guest code, which holds none.
+//     ResolveCodeWrite: the page moves to byte checks (HostSMCChecked: marked, its
+//     translations discarded for every thread, every thread asked to look its code up
+//     again), and once every other thread inside translated code has passed a safe point
+//     it gets its write access back (ReleaseCodeProtection, the one place that does that).
+//     No lock is taken in the signal handler, so the interrupted code cannot be holding one
+//     it needs: it was translated guest code, which holds none.
 //  4. The trampoline re-enters the dispatcher at its fill-state entry with the
-//     single-instruction flag set, so the storing instruction is translated and run on
-//     its own: a block that writes into itself never runs the stale rest of itself, and
-//     because single-instruction translations do not report code pages, the page is not
-//     protected again before the store is done (otherwise the store would fault forever).
-//     The next block translated from the page protects it again.
+//     single-instruction flag set: the storing instruction is translated again (with byte
+//     checks now) and run; a block that writes into itself never runs the stale rest of
+//     itself.
 #include <FEXCore/Utils/GuardedCopy.h>
 #include "Internal.h"
 #ifdef FEXMAC_TESTING
@@ -1020,8 +1020,9 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryRange(uint64_t Address, b
     }
     return false;
   };
-  // And code on a host page that a code write with more than one guest thread moved to byte
-  // checks (GuestMemory::HostSMCChecked: it is not write-protected any more).
+  // And code on a host page that a write moved to byte checks (GuestMemory::HostSMCChecked:
+  // it is not write-protected any more, or will not be once every thread has passed a safe
+  // point).
   const auto CheckCode = [&](uint64_t Other) {
     return Context->WriteProtectCode &&
            ((!(Memory.Page(Other) & FEXMAC_PROT_WRITE) && HostWritable(Other)) || (Memory.HostBits(Other) & GuestMemory::HostSMCChecked));

@@ -740,14 +740,22 @@ with asynchronous signals blocked, so a signal handler never waits for its own t
 (the emulation blocks them before its access check, since round 5: D9, a handler that
 interrupted the check could narrow the page and the emulation faulted inside the fault
 handler). A guest fault on memory whose protection is being changed waits for the change
-too (below). Suspended guest threads (`thread_suspend` by a profiler, a garbage
-collector stopping the world, a debugger): the full rule is in `fexmac.h` ("SUSPENDING
-GUEST THREADS"): suspended at an arbitrary point, no `fexmac_memory_limit` from any thread
-and guest faults on pages being changed wait; suspended in translated code or in the
-embedder's fault handler, no `fexmac_memory_changed_wait` and no first store to a code
-page since the context has several threads (measured by the second review: a single such
-store waited the 2,006 ms of a suspension, `_wait` 2,000 ms); suspended in the embedder's
-own code outside fexmac, no restriction. The safe way to hold a thread still is
+too (below). The complete list of what can wait for what is in `fexmac.h` ("WHAT CAN WAIT
+FOR WHAT") and, with the lock order and the reasons, in
+`docs/macOS-foreign-memory-design.md` ("What waits for what"): bounded waits (a page lock,
+an emulation, a translation in progress) in every call that changes a protection, and
+waits for other threads' safe points in exactly three operations of this interface (a
+guest thread's own first store to a page holding translated code, `fexmac_memory_write_begin`
+on such a page, `fexmac_memory_changed_wait`). `fexmac_memory_map`, `_protect` and `_unmap`
+never wait for a safe point, and a thread in the embedder's callbacks, host functions or
+limit-fault handler is never waited for (fifth pass, after the fourth review's deadlock).
+Suspended guest threads (`thread_suspend` by a profiler, a garbage collector stopping the
+world, a debugger): the rule is in `fexmac.h` ("SUSPENDING GUEST THREADS"): suspended at an
+arbitrary point, no `fexmac_memory_limit` from any thread and guest faults on pages being
+changed wait; suspended in translated code, none of the three waiting operations (measured
+by the second review: a single such store waited the 2,006 ms of a suspension, `_wait`
+2,000 ms); suspended in the embedder's own code outside fexmac, no restriction. The safe
+way to hold a thread still is
 `fexmac_thread_request_stop` and waiting for the stop. These waits cannot be designed out
 without giving up the ordering (a waiter that timed out and applied its own protection
 could land a wider protection after a narrower call returned, the very defect the lock
@@ -757,21 +765,21 @@ count held by a thread it does not have; `fexmac_after_fork(context, 1)` clears 
 without the reset it waits for ever). Context destroy waits for calls in progress
 (`WaitForSignalSafeCalls`).
 
-**Self-modifying code with several threads, after the third review of 1b.** The
-invariant every path keeps, and the path-by-path check, are in
-`docs/macOS-foreign-memory-design.md` ("Self-modifying code: the invariant"). What changed:
-a guest-writable page is write-protected BEFORE the translator reads it (F1: after the
-decode, a store in between was never seen: `xrace` 876 stale of 1,000); an embedder write
-window, and a registration change, of a host page holding translated code wait for every
-thread's safe point first, and the window moves the page to byte checks (F4, with one
-thread too); the one-thread window is decided and opened under one hold of the thread lock
-(F7); a store refused by code protection that another thread's translation set while the
-store was being classified is a code write (F6, the interleaving measured with a debug
-build; before, a guest fault); a byte check's fault is recognised by the host instruction
-(F2); its state is exact (F3). A fault on an allowed access is not reported while other
-threads keep changing THAT page's protection (each change runs it again; stop requests are
-still answered): an embedder that churns the limit of a page the guest faults on delays
-the report for as long as it churns (F5).
+**Self-modifying code, after the fourth review of 1b (fifth pass).** The model, the
+invariant every path keeps and the path-by-path check are in
+`docs/macOS-foreign-memory-design.md` ("Self-modifying code: the model, the invariant").
+In short: a guest-writable page is write-protected BEFORE the translator reads it (F1);
+its first write, by a guest store or an embedder's write window, moves it to byte checks,
+with one guest thread or many (no code-write window any more); the write protection comes
+off in one place, only when no translation without checks of the page can exist or be
+running; a registration change never waits and keeps the protection instead; a thread
+whose fault goes to the embedder's handler is put at a safe point first; a refused,
+allowed access is classified in one place for the ordinary and the misaligned-atomic path
+(F6, R4-2); a byte check's fault is recognised by the host instruction (F2) and its state
+is exact (F3); a block split at a backward branch keeps its checks. A fault on an allowed
+access is not reported while other threads keep changing THAT page's protection (each
+change runs it again; stop requests are still answered): an embedder that churns the limit
+of a page the guest faults on delays the report for as long as it churns (F5).
 
 **Guest faults on allowed accesses** (round 5, reviews of 1b: D0, D3, E2). A guest access
 the registration allows that the host refused may be stale: a protection change was in
@@ -839,7 +847,9 @@ on a page that holds translated code: not claimed (way 1: passed to the handler 
 before the library's; way 2: `fexmac_handle_fault` returns 0), with `si_addr` set to the
 first byte of the access in a limited host page (an unaligned store, a `rep movs/stos`
 chunk or a 16- or 32-byte vector store that crosses into the page may be reported by the
-host below it). The context is untouched; the embedder records the access, lifts the limit
+host below it). The context is the library's and must not be changed: the guest state is written back
+and the context returns into the library's resume point, so the thread is at a safe point
+while the handler runs (fifth pass); the embedder records the access, lifts the limit
 with `fexmac_memory_limit` and returns; the instruction runs again and completes as x86
 would. One fault per page and arming, for every kind of write (`mc-write-watch-*`). The
 pages an access touches come from its host instruction (`AccessSize`): every memory
@@ -1702,42 +1712,43 @@ stack reached through other registers), whose accesses would then need no orderi
   with memory accesses it costs 2 to 6 times the time of `none` (the review's
   microbenchmarks, M4). `none` detects nothing.
 
-**With more than one guest thread** (round 5, redesigned after the second review of 1b).
-The write-protection window (step 3 below: the host page writable while the faulting
-store runs) is writable for every thread, protection being per process on macOS, so with
-several threads another thread's write to its own code in that window was not seen and
-that thread ran code translated from bytes older than its own store (on `macos/v1`, two
-threads rewriting their own code on one 16K page ran stale code in up to 19,900 of 20,000
-iterations; `fexmac_memory_test mc-smc-*`). So with several guest threads no window is
-opened. Instead, per host page and only where self-modification actually happens:
+**What a guest write to translated code does** (round 5; one rule since the fifth pass).
+Protection is per process on macOS, so a page made writable for one thread's store is
+writable for every thread, and another thread's write to its own code at that moment would
+not be seen (on `macos/v1`, two threads rewriting their own code on one 16K page ran stale
+code in up to 19,900 of 20,000 iterations). So no window is ever opened. Per host page,
+and only where code is actually written:
 
-1. A guest-writable code page is write-protected with ordinary translations (no byte
-   checks), with any number of threads, exactly as with one thread. Pages never written
-   as code keep full speed for ever.
-2. Its FIRST code write while the context has more than one guest thread handle moves
-   THAT PAGE ALONE to byte checks (`GuestMemory::HostSMCChecked`): marked, so new
-   translations from it check their guest bytes before every instruction (the mixed-page
-   mechanism above); its translations discarded for every thread; every thread asked to
-   look its code up again at its next safe point. The announcement and its target are
-   raised under the locks, so another thread faulting on the same page meanwhile (it
-   finds the page marked and does not move it again) waits for the same target. The page
-   stays write-protected: a thread may still be running a translation without checks.
+1. A guest-writable code page is write-protected (before the translator reads it) with
+   ordinary translations (no byte checks). Pages never written while they hold code keep
+   full speed for ever.
+2. The FIRST guest store to it, with any number of guest threads, moves THAT PAGE ALONE
+   to byte checks (`GuestMemory::HostSMCChecked`): marked, so new translations from it
+   check their guest bytes before every instruction (the mixed-page mechanism above); its
+   translations discarded for every thread; every thread asked to look its code up again
+   at its next safe point; all in one hold of the locks. The page stays write-protected: a
+   thread may still be running a translation without checks.
 3. The writer, in ordinary context and holding nothing, waits until every other thread
-   running translated code has passed a safe point since then (`WaitForSafePoints`, as
-   `fexmac_memory_changed_wait`; it catches up itself on every round, so two such writers
-   cannot wait for each other), then makes the page writable for good and completes the
-   store. From then on no translation without checks exists for the page.
+   that is executing translated code has passed a safe point since then
+   (`ReleaseCodeProtection`; it catches up itself on every round, so two such writers
+   cannot wait for each other; a thread in its callback, a host function or the embedder's
+   limit-fault handler is not waited for), then makes the page writable and runs its store
+   again. From then on no translation without checks exists for the page.
 
 A translation in progress from the page on another thread holds the core's invalidation
 lock shared, so step 2 (exclusive) waits for it and then discards its block; one that
-starts after step 2 sees the mark. A moved page stays byte-checked for the context's life,
-also after the threads go back to one (acceptable: the page has shown it is written as
-code; there is no way back to write protection after a quiet period). When the second
-thread handle is created, pages writable for everyone at that moment (a single-threaded
-code-write window still open, or an embedder's write window) are moved as in step 2;
-write-protected pages stay as they are. A write-watch limit on the page: the write reaches
-the embedder first (it is the embedder's), and once lifted it faults again as a code write
-and the page moves. `SMCCHECKS full` and `none` are unchanged (no write protection).
+starts after step 2 sees the mark. The page stays byte-checked for as long as the guest
+may write it; when no guest page of it is writable any more (a guest `mprotect` to R+X)
+its translations are discarded and new ones need no checks, and when it becomes writable
+again it is write-protected at once (it held code), so step 2 happens again at the next
+store. An embedder's write window on a write-protected page does steps 2 and 3 itself
+before it opens (`fexmac_memory_write_begin` then waits; on plain data it never does). A
+write-watch limit on the page: the write reaches the embedder first (it is the embedder's),
+and once lifted it faults again as a code write and the page moves. `SMCCHECKS full` and
+`none` are unchanged (no write protection). Before the fifth pass a context with ONE guest
+thread opened a window per store instead (35 us each, code unchecked afterwards): the
+figures for both, and what the one rule costs a single-threaded guest, are in the design
+document ("The model").
 
 History. The first round-5 fix byte-checked ALL guest-writable code once a second thread
 handle existed, idle or not: the second review measured the headline 1.46 times slower at
@@ -1745,8 +1756,7 @@ the library default with code registered RWX (interp 3.07, dfa 3.25, fft 3.16, c
 3.98) and 8-thread translation of RWX code 1.35 to 1.40 times the CPU
 (`fexmac_memory_hook_test mc-hook-smc-only-written-pages` fails that policy). And its
 conversion at the second thread made pages writable before discarding their translations
-(`mc-hook-smc-conversion-while-writing`: 63 to 67 stale iterations of 1,500 with that
-order, 0 now). Cost now: see "Cost" above and the port status document. Translating a
+(63 to 67 stale iterations of 1,500 with that order; that conversion no longer exists). Cost now: see "Cost" above and the port status document. Translating a
 byte-checked block of N instructions was quadratic in N in the core
 (`CreateNewCodeBlockAtEnd`; 0.6 s for 6,000 instructions); it now starts from the last
 block appended.

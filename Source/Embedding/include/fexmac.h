@@ -354,9 +354,11 @@ typedef struct fexmac_translation_counters {
   uint32_t damaged_databases_reset;  /* damaged databases emptied and started again */
   /* 2.4: compiled translations that check their guest bytes before instructions (self-
    * modifying-code detection by bytes: SMCCHECKS full, code on a 16K host page it shares
-   * with guest-writable memory, or a page written as code while the context had several
-   * guest threads). Each costs 1.7 to 4 times as much to run. A caller built against an
-   * older fexmac.h passes the older size and does not get it. */
+   * with guest-writable memory, or a guest-writable page that was written while it held
+   * translated code). Each costs up to 4 times as much to run. Zero here AND zero from
+   * fexmac_memory_code_write_count mean the guest's layout costs nothing for
+   * self-modifying-code detection. A caller built against an older fexmac.h passes the
+   * older size and does not get it. */
   uint64_t blocks_byte_checked;
 } fexmac_translation_counters;
 
@@ -930,11 +932,22 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *    fexmac_invalidate after changing code (the behaviour before guest memory
  *    registration existed); with memory registered, write protection of translated
  *    pages: when code on a writable page of registered memory is translated, the library
- *    removes host write access from that 16K host page; a guest write to it faults, the
- *    library discards the translations of that host page for every thread, gives write
- *    access back and lets the write happen (exact at the faulting instruction, see "Guest
- *    memory faults"). Host writes to such pages must be bracketed (see "Writes by the
- *    embedder" below). NOT seen: writes through another mapping of the same memory (the
+ *    removes host write access from that 16K host page; the first guest write to it faults,
+ *    and the library moves THAT HOST PAGE to byte checks: it discards the page's
+ *    translations for every thread, translations made from it from then on check their
+ *    guest bytes before every instruction (as SMCCHECKS full does everywhere), and once
+ *    every guest thread that is executing translated code has passed a safe point the page
+ *    gets its write access back and the write happens (exact at the faulting instruction,
+ *    see "Guest memory faults"). The same with one guest thread or many. A page never
+ *    written while it held translated code keeps translations without checks. A page
+ *    stops being checked when the guest may no longer write any of it (a guest that makes
+ *    its code R+X again after writing it pays one fault per page and change, and no
+ *    checks). THE COST: code on a page that is written while it holds code runs up to 4
+ *    times slower from then on; keep code and written data on different 16K pages
+ *    (fexmac_memory_code_write_count and fexmac_translation_counters.blocks_byte_checked
+ *    show it). THE WAIT: the storing guest thread waits for the other guest threads that
+ *    are executing translated code (see "WHAT CAN WAIT FOR WHAT" below). Host writes to
+ *    write-protected pages must be bracketed (see "Writes by the embedder" below). NOT seen: writes through another mapping of the same memory (the
  *    embedder that made the alias calls fexmac_invalidate for it). Code on a host page
  *    with mixed protections is checked instead of protected (see "Granularity").
  *    SMCCHECKS full (an option): the core checks the guest bytes of the
@@ -1008,14 +1021,14 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  * guest's call with EFAULT, as Linux would; fexmac_memory_write_begin_ex reports the
  * first such page). Otherwise, until the matching fexmac_memory_write_end, the host
  * pages of the range are writable and are not write-protected again for translated
- * code, and _end discards translations made from the range meanwhile. Since such a page
- * is writable for every thread, a host page of the range that holds translated
- * guest-writable code first moves to byte checks (blocks translated from it check their
- * guest bytes before every instruction, from then on), so that a guest thread's write to
- * its own code there is still seen; for that, fexmac_memory_write_begin waits until every
- * guest thread running translated code has passed a safe point (its own guest thread, if
- * it is called from a system call callback, is not waited for). See "SUSPENDING GUEST
- * THREADS" below. For the
+ * code, and _end discards translations made from the range meanwhile. Code translated
+ * from the range while the window is open checks its guest bytes. A host page of the
+ * range that the library write-protects for translated code moves to byte checks first
+ * (as at a guest write to it, above), so that a guest thread's write to its own code
+ * there is still seen; ONLY THEN fexmac_memory_write_begin waits until every guest thread
+ * that is executing translated code has passed a safe point (see "WHAT CAN WAIT FOR
+ * WHAT"); a range of plain data never waits. fexmac_thread_call writes the call's
+ * arguments and return address to the guest stack the same way. For the
  * embedder's own writes into memory the guest may not write (loading an image into
  * read-only or executable pages), fexmac_memory_write_begin_ex with FEXMAC_WRITE_FORCE
  * makes the host pages writable whatever the guest protection, until the matching
@@ -1036,7 +1049,14 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
 /* Records that [address, address + size) is mapped with the guest protection `prot`
  * (FEXMAC_PROT_* bits) and sets the host protection of the host pages it covers (see
  * "Granularity"). Discards translations of those host pages. Also used for a guest
- * mprotect. FEXMAC_ERROR_INVALID_ARGUMENT for unaligned or out-of-range arguments
+ * mprotect. fexmac_memory_map, _protect and _unmap NEVER wait for another guest thread to
+ * reach a safe point (2.4, final form): they may be called while holding any lock, also
+ * one the embedder's fault handler takes. Other guest threads see the change at their next
+ * safe point (fexmac_memory_changed_wait afterwards gives "none is executing code from the
+ * old registration when I go on"); until then a thread still inside a translation from a
+ * page that is, or has just become, guest-writable cannot store into it unseen: such a
+ * page stays write-protected by the library, and the first guest store to it afterwards is
+ * handled as a write to translated code (above). FEXMAC_ERROR_INVALID_ARGUMENT for unaligned or out-of-range arguments
  * (addresses must be below 2^47), FEXMAC_ERROR_UNSUPPORTED if the host refuses the
  * protection. */
 FEXMAC_EXPORT fexmac_result fexmac_memory_map(fexmac_context* context, uint64_t address, uint64_t size, uint32_t prot);
@@ -1064,7 +1084,8 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_write_begin_ex(fexmac_context* context
  * protections (accepted with FEXMAC_PROT_ALLOW_UNENFORCED, or a partial unmap): on those
  * host pages the guest's 4K protections are not enforced. */
 FEXMAC_EXPORT uint64_t fexmac_memory_unenforced_count(fexmac_context* context);
-/* Number of guest writes to write-protected code the library has handled. */
+/* Number of guest writes to write-protected code the library has handled (each moved a
+ * 16K host page to byte checks, or found it being moved). */
 FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
 
 /* ---------------------------------------------------------------------------------
@@ -1084,22 +1105,55 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * each). Every holder runs with asynchronous signals blocked, so a signal handler never
  * waits for its own thread.
  *
+ * WHAT CAN WAIT FOR WHAT (the complete list; every fexmac_* call not named here waits for
+ * nothing but the library's own short critical sections).
+ *  (A) Bounded waits, in every call that changes a page's protection or discards
+ *      translations (fexmac_memory_map, _protect, _unmap, _write_begin, _write_end, _limit,
+ *      fexmac_invalidate, host-call registration, fexmac_memory_changed_wait) and in the
+ *      library's fault handling: for another thread's protection change of the same page
+ *      (one mprotect), for a misaligned-atomic emulation in progress (one emulated
+ *      access), and for translations in progress on other guest threads (each finishes
+ *      without waiting for anything of the embedder's).
+ *  (B) Waits for SAFE POINTS, that is for every OTHER guest thread that is executing
+ *      translated code to reach its next block entry or loop back-edge. Exactly these:
+ *       - a GUEST THREAD's own store to a page the library write-protects for translated
+ *         code (inside fexmac_thread_run; no call of the embedder's is involved);
+ *       - fexmac_memory_write_begin (and fexmac_thread_call's write to the guest stack)
+ *         when a host page of the range is write-protected for translated code;
+ *       - fexmac_memory_changed_wait;
+ *       - fexmac_context_mark_memory_shared, and with the option TSODEFERRED the
+ *         fexmac_thread_run or host write window that ends the deferral.
+ *      NOT waited for, ever: a thread that is not in a run, a thread in its system call
+ *      callback or in a host function, and a thread whose fault the library handed to the
+ *      embedder's fault handler (an access a limit of fexmac_memory_limit refused): the
+ *      library puts that thread at a safe point before it hands the fault over. So the
+ *      embedder's callbacks, host functions and limit-fault handler may block on any lock
+ *      for any time, also on a lock held by a thread that is inside one of the calls of
+ *      (B); and fexmac_memory_map, _protect and _unmap may be called with any lock held.
+ *      What the library cannot see, and what therefore must not happen to a guest thread
+ *      while another thread is inside a wait of (B) and the first needs something only
+ *      that thread can give (a lock it holds): the guest thread suspended (below); blocked
+ *      in an ASYNCHRONOUS signal handler of the embedder's that interrupted translated
+ *      code; with way 2 (the host owns the signals), blocked in the host's handler BEFORE
+ *      the fault was offered to fexmac_handle_fault (offer every fault first, before
+ *      taking any lock); blocked in the embedder's handling of a fault on a protection it
+ *      set with a raw mprotect instead of fexmac_memory_limit.
+ *
  * SUSPENDING GUEST THREADS (thread_suspend: a profiler, a garbage collector stopping the
- * world, a debugger). The library waits for other threads in three places, so while any
- * guest thread's host thread is suspended:
+ * world, a debugger). While any guest thread's host thread is suspended:
  *  (1) suspended at an arbitrary point (it may be inside a protection change or a
  *      misaligned-atomic emulation): no fexmac_memory_limit from any thread or signal
- *      handler (it may wait for the suspended thread's page lock or emulation), and guest
- *      faults on memory whose protection is being changed wait for the change;
- *  (2) suspended in translated code or in the embedder's own fault handler: no
- *      fexmac_memory_changed_wait (it waits for that thread's next safe point); no other
- *      guest thread may store to a code page for the first time since the context has
- *      several guest threads (that store moves the page to byte checks and waits for every
- *      thread running translated code to pass a safe point; a store to data, or to a page
- *      already moved, never waits); and no fexmac_memory_write_begin, fexmac_memory_map,
- *      _protect or _unmap of a host page holding translated code (they wait the same way);
+ *      handler (it may wait for the suspended thread's page lock or emulation), no call of
+ *      (A), and guest faults on memory whose protection is being changed wait for the
+ *      change;
+ *  (2) suspended in translated code: none of the waits of (B): no
+ *      fexmac_memory_changed_wait, no fexmac_memory_write_begin on a page that may hold
+ *      translated code, and no other guest thread may store to a page that holds
+ *      translated code for the first time (a store to data, or to a page already moved to
+ *      byte checks, never waits);
  *  (3) suspended only inside the embedder's own code, outside every fexmac_* call and
- *      every signal handler the library is part of: no restriction.
+ *      every signal handler the library is part of (also: inside its system call callback,
+ *      a host function, or its handler for a limit fault): no restriction.
  * The safe way to hold a guest thread still is fexmac_thread_request_stop and waiting for
  * its run to return FEXMAC_STOP_REQUESTED: the thread is then outside translated code and
  * holds nothing of the library's. In a fork child, fexmac_after_fork(context, 1) clears whatever a thread
@@ -1133,9 +1187,10 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * system call callback or host function (that thread itself is not waited for: it is
  * not executing translated code). It processes every change announced before it, then
  * waits until every guest thread that is executing translated code has passed a safe
- * point. A thread inside the embedder's own fault handler (a write-watch handler, say) is
- * executing translated code for this purpose: it is waited for, so a handler that waits
- * for the thread calling fexmac_memory_changed_wait deadlocks. Processing also applies
+ * point (see "WHAT CAN WAIT FOR WHAT"). A thread inside the embedder's handler for a limit
+ * fault is not executing translated code: the library put it at a safe point before it
+ * handed the fault over, it is not waited for, and it runs no guest instruction before it
+ * has discarded what was announced. Processing also applies
  * the embedder's limits again on host pages of the announced ranges (see
  * fexmac_memory_limit: remapped memory). FEXMAC_ERROR_BUSY from the log callback.
  *
@@ -1177,11 +1232,16 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * sets the signal's si_addr to the first byte of the access that lies in a host page
  * whose limit refuses it (the host may report an address below that page for an access
  * that crosses into it: an unaligned store, a rep movs/stos chunk, a 16- or 32-byte
- * vector store). The signal context is untouched: the guest state is the one in the
- * middle of the faulting instruction's translation, which nothing may change. The
+ * vector store). THE SIGNAL CONTEXT IS THE LIBRARY'S AND MUST NOT BE CHANGED: before the
+ * fault is handed over, the library writes the guest's state back at the faulting
+ * instruction (the state fexmac_thread_get_state would report for a fault there) and
+ * makes the context return into its own resume point, so that for as long as the handler
+ * runs the guest thread is at a safe point (see "WHAT CAN WAIT FOR WHAT": the handler may
+ * block on the embedder's own locks). The pc in the context is therefore not the faulting
+ * host instruction; fexmac_fault_access still answers for it. The
  * embedder's handler records what it needs (for a write-watch: the page is dirty),
- * lifts or widens the limit with fexmac_memory_limit and returns: the host instruction
- * runs again and the guest instruction completes as if nothing had happened (one fault
+ * lifts or widens the limit with fexmac_memory_limit and returns: the guest instruction
+ * runs again from its start and completes as if nothing had happened (one fault
  * per page and arming, whatever the instruction: a misaligned atomic, a rep string, a
  * push, a vector store). If it returns without lifting the limit, the instruction faults
  * again (as with any handler that returns without fixing the cause). It may instead
@@ -1197,7 +1257,7 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * like any fault in its process (fexmac_fault_access returns 0 for them) and lifts the
  * limit as for the guest's own. The translator's reads of guest code never reach it:
  * fexmac_handle_fault claims them (see below); nor does the check that code moved to byte
- * checks (self-modifying code with several threads) makes of its own bytes before each
+ * checks (self-modifying code) makes of its own bytes before each
  * instruction: on a page the limit makes unreadable that is an instruction fetch, and the
  * thread stops with a fetch fault as described next. (So an embedder that materialised
  * guest CODE lazily on a no-access page, from its own handler's fault, now gets a fetch
@@ -1324,9 +1384,14 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  *     to the action it replaced).
  *
  *  2. The host owns SIGBUS/SIGSEGV: it does not call fexmac_install_fault_handlers and
- *     calls fexmac_handle_fault first in its own handler for both signals. If that
- *     returns 1 the host must return from its handler at once without touching the
- *     context; the library has already edited it.
+ *     calls fexmac_handle_fault FIRST in its own handler for both signals, before it takes
+ *     any lock (a guest thread that blocks in the host's handler before the library has
+ *     seen its fault counts as executing translated code: see "WHAT CAN WAIT FOR WHAT").
+ *     If that returns 1 the host must return from its handler at once without touching
+ *     the context; the library has already edited it. If it returns 0 for a fault in
+ *     translated code that a limit of fexmac_memory_limit refused, the library has edited
+ *     the context too (see "Guest accesses the limit refuses"): the host handles its
+ *     limit and returns, without changing the context.
  *
  * A fault inside the library's own handling code is reported on standard error and
  * turns into an ordinary crash rather than a hang: with SA_NODEFER the nested fault
@@ -1376,7 +1441,8 @@ FEXMAC_EXPORT fexmac_result fexmac_install_fault_handlers(void);
 FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext);
 
 /* For a SIGBUS or SIGSEGV that fexmac_handle_fault left to the embedder (an access its
- * limit refuses, 2.4): whether the guest instruction that faulted reads or writes,
+ * limit refuses, 2.4), called from the handler it was handed to, on the faulting thread:
+ * whether the guest instruction that faulted reads or writes,
  * FEXMAC_ACCESS_READ or FEXMAC_ACCESS_WRITE, from the host instruction that faulted
  * (stores, atomics including a failing compare-and-exchange, and vector and string stores
  * are writes; clflush is a read, as x86 checks it); 0 if the fault is not in translated
@@ -1390,7 +1456,8 @@ FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontex
  * (fexmac_thread_call's stack writes, which are writes): 0. The hardware's own syndrome is
  * not enough either: Apple silicon reports an alignment fault of a misaligned atomic that
  * writes as a read, and an atomic on an inaccessible page as a read. Async-signal-safe;
- * reads the instruction at the context's pc. Since 2.4. */
+ * the library recorded the faulting instruction's kind when it handed the fault over
+ * (the context's pc is its resume point by then). Since 2.4. */
 FEXMAC_EXPORT int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext);
 
 #ifdef __cplusplus

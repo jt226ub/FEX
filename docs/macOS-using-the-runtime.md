@@ -86,12 +86,15 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    begins, or code registered read-write-execute next to data) cannot be protected
    without catching the data stores too: read-execute code there checks its bytes before
    every instruction, and read-write-execute code moves to byte checks at the first store
-   once a second guest thread exists. Byte-checked code runs much slower (the port status
-   document has the figures for the benchmark guest). So: load images with 16K-aligned
-   segments (relink with `-Wl,-segalign,0x4000`, or place each segment on its own 16K
-   pages), register code read-execute where the guest does not write it, and keep a
-   guest's own JIT buffers on pages that hold nothing else. `fexmac_context_get_counters`
-   reports `blocks_byte_checked`: zero means the layout costs nothing.
+   to its host page (with one guest thread or many: one fault, then that page's code is
+   checked for as long as the guest may write the page). Byte-checked code runs much
+   slower (the port status document has the figures for the benchmark guest). So: load
+   images with 16K-aligned segments (relink with `-Wl,-segalign,0x4000`, or place each
+   segment on its own 16K pages), register code read-execute where the guest does not
+   write it, and keep a guest's own JIT buffers on pages that hold nothing else.
+   `fexmac_context_get_counters` reports `blocks_byte_checked` and
+   `fexmac_memory_code_write_count` the stores that hit translated code: BOTH zero mean
+   the layout costs nothing.
 4. **Create a thread** on each host thread that will run guest code:
    `fexmac_thread_create`. Fill a `fexmac_x86_state` (instruction pointer, stack pointer,
    registers, `fs`/`gs` base) and apply it with `fexmac_thread_set_state`.

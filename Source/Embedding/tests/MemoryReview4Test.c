@@ -98,7 +98,11 @@ static void* RunThread(void* Arg) {
  * Added in the fifth pass: 4 and 5 are 0 and 2 with the blocked thread's own code on the SAME
  * host page as the caller's (so it is parked inside a translation of the page being changed);
  * 6: no embedder lock at all: thread A STORES INTO ITS OWN CODE (a guest code write) while
- * thread B is in the embedder's handler, which waits for A's next system call. */
+ * thread B is in the embedder's handler, which waits for A's next system call;
+ * 7 (run with REV_OPT=TSODEFERRED=1): ONE guest thread, in the embedder's handler waiting
+ * for the lock, while a host thread that holds the lock calls
+ * fexmac_context_mark_memory_shared (the ordering switch, which waits for every thread
+ * inside translated code). */
 static pthread_mutex_t EmbedderLock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *DCode, *DWatch, *DData;
 static fexmac_context* DContext;
@@ -202,14 +206,34 @@ static int TestDead(int Mode) {
   fexmac_memory_map(DContext, A(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   fexmac_memory_limit(DContext, A(DWatch), P16K, FEXMAC_PROT_READ);
   static struct Runner RA, RB;
-  RA.Thread = CreateThreadAt(DContext, A(DCode), A(Stack) + 0x8000);
+  if (Mode != 7) {
+    RA.Thread = CreateThreadAt(DContext, A(DCode), A(Stack) + 0x8000);
+  }
   RB.Thread = CreateThreadAt(DContext, A(BCode), A(Stack) + 0x18000);
   pthread_create(&RB.Host, NULL, RunThread, &RB);
   usleep(20000);
+  if (Mode == 7) {
+    pthread_mutex_lock(&EmbedderLock);
+    ((volatile uint64_t*)DData)[0] = 1;
+    const uint64_t T0 = NowNs();
+    while (!atomic_load(&DInHandler) && NowNs() - T0 < 2000000000ull) {
+      usleep(100);
+    }
+    usleep(20000);
+    const uint64_t T1 = NowNs();
+    alarm(5); /* a deadlock here is in this thread: ended by the alarm */
+    DResult = fexmac_context_mark_memory_shared(DContext);
+    alarm(0);
+    DCallNs = NowNs() - T1;
+    pthread_mutex_unlock(&EmbedderLock);
+    atomic_store(&RA.Done, 1);
+    RA.Stop.reason = FEXMAC_STOP_HALT;
+  } else {
   if (Mode == 6) {
     ((volatile uint64_t*)DData)[0] = 1; /* B: store to the watched page now */
   }
   pthread_create(&RA.Host, NULL, RunThread, &RA);
+  }
   const uint64_t T0 = NowNs();
   while (!(atomic_load(&RA.Done) && atomic_load(&RB.Done)) && NowNs() - T0 < 5000000000ull) {
     usleep(1000);
@@ -595,7 +619,7 @@ static const struct {
   const char* Env;
   unsigned Seconds;
 } Standing4[] = {
-  {"dead 0", NULL, 30}, {"dead 1", NULL, 30}, {"dead 2", NULL, 30}, {"dead 3", NULL, 30}, {"dead 4", NULL, 30}, {"dead 5", NULL, 30}, {"dead 6", NULL, 30},
+  {"dead 0", NULL, 30}, {"dead 1", NULL, 30}, {"dead 2", NULL, 30}, {"dead 3", NULL, 30}, {"dead 4", NULL, 30}, {"dead 5", NULL, 30}, {"dead 6", NULL, 30}, {"dead 7", "REV_OPT=TSODEFERRED=1", 30},
   {"crc 0", NULL, 30},  {"crc 1", NULL, 30},  {"farentry 1 3000", NULL, 120}, {"farentry 2 4000", NULL, 120},
   {"storm 1 20000", NULL, 60}, {"storm 2 20000", NULL, 60},
   {"selfmod 3000 0", NULL, 60}, {"selfmod 3000 1", NULL, 60}, {"selfmod 3000 2", NULL, 60},
