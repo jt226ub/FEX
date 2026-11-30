@@ -453,7 +453,11 @@ What the figures mean for an embedder:
   A6: a guest store to data there would change the code unseen otherwise). Registered RWX
   the same code is write-protected instead, 0.76 of that (a data store to such a page is a
   code write: a fault and a re-translation; the benchmark makes 184 in a run).
-- With a second guest thread, RWX code on a host page that the guest WRITES (here: data
+- (As measured before the fifth pass of round 5, which made this the rule for one guest
+  thread too and fixed the core defect that left some byte-checked loops unchecked: the
+  factors of this section are too low by about 8% on the headline, 1.44 to 1.51 → 1.55 to
+  1.61 for the default in a short set; to be measured again by the gate.)
+  With a second guest thread, RWX code on a host page that the guest WRITES (here: data
   sharing the hot code's 16K page) moves to byte checks at that page's first write
   (one write in the benchmark), and costs 1.30 against one thread. `macos/v1` shows 1.00
   there because it keeps the write-protection window with several threads, which runs
@@ -1879,8 +1883,10 @@ names.
   and the dynamic L1 cache's growth after the map's lock was released.
 - **A request lost when the interrupt page was made writable again** after a code write
   (`FexmacFinishCodeWriteResume` read the flags first, then set the protection): a stop
-  request or a resync made in between went unanswered. Test `fexmac_memory_hook_test
-  mc-hook-request-during-code-write-finish` (with the old order the run went to its hlt).
+  request or a resync made in between went unanswered. (That path, the one-thread
+  code-write window, and its test `mc-hook-request-during-code-write-finish` were removed
+  in the fifth pass of round 5; the same order is kept wherever the interrupt page is made
+  writable again, `UnprotectInterruptPageUnlessRequested`.)
 
 ## Found by the first review of round 5, item 1b (fixed in round 5)
 

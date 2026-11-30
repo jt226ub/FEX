@@ -1927,8 +1927,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
 #ifdef __APPLE__
   // The embedding library's answer (executable, and whether blocks check their bytes)
-  // can change between blocks without an invalidation (a context's second guest thread
-  // makes guest-writable code byte-checked): it is kept only while the library's epoch
+  // can change between blocks without an invalidation (a page moves to byte checks or is
+  // write-protected, a limit forbids reading it): it is kept only while the library's epoch
   // stays the same. Readability is not part of it: the decoder's reads are guarded
   // (PeekByte).
   if (const uint64_t Epoch = CTX->SyscallHandler->ExecutableRangeEpoch(); Epoch != ExecutableRangeEpochSeen) {

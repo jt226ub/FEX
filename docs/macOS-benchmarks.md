@@ -273,9 +273,11 @@ segment; host pages are 16K on Apple silicon, so the code on that page shares it
 writable memory. Under `mtrack` such code checks its bytes before every instruction
 (round 4: a store to the data there would otherwise change the code unseen), and this
 benchmark's hot code is on that page. Registered RWX, the same page is write-protected
-instead and every data store to it is a code write; with a second guest thread the
-first such store moves the page to byte checks for good (round 5: write protection with
-several threads cannot tell a data store from a code store on one host page).
+instead, and the first data store to it is a code write that moves the page to byte
+checks for as long as the guest may write it, with one guest thread or many (round 5,
+fifth pass: write protection cannot tell a data store from a code store on one host page;
+before that pass a context with one guest thread took every such store as a code write,
+35 us each).
 `--guest-align 16k` links the guest with 16K-aligned segments: no host page holds both
 code and writable data, no translation is byte-checked and no store is a code write
 (the script fails the run otherwise, from `FEXCoreBench`'s counters). The default stays
@@ -283,7 +285,10 @@ code and writable data, no translation is byte-checked and no store is a code wr
 "Headline figures and the self-modifying-code default". Advice to embedders: lay guest
 images out with 16K-aligned segments, register code read-execute where the guest does not
 write it, and expect code that the guest does write, or that shares a 16K host page with
-memory the guest writes, to run byte-checked once a second guest thread exists.
+memory the guest writes, to run byte-checked (1.4 to 6 times slower; the figures below
+for byte-checked configurations were taken before round 5's fifth pass fixed a core
+defect that left loops entered through a split block without their checks, and are about
+8% too low on the headline: see the fifth-pass report).
 
 ### Results
 

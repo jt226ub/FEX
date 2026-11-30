@@ -946,8 +946,7 @@ ways; `MC_BREAK_PAGE_LOCK=1` runs it against a build without the page lock
 (`fexmac_testing_apply_without_page_lock`), which it must catch. `fexmac_memory_bench`
 measures the calls and a write-watch round trip. Round 5, second request:
 `fexmac_memory_test mc-smc-*` (self-modifying code with several threads, above);
-`fexmac_memory_hook_test` `mc-hook-request-during-code-write-finish`,
-`-smc-conversion-while-writing`, `-stale-fault-during-lift`, `-range-before-count`
+`fexmac_memory_hook_test` `mc-hook-stale-fault-during-lift`, `-range-before-count`
 (`fexmac_testing_set_post_change_hook`: the range is stored before the count that
 publishes it), `-late-limit-handed-on` (`fexmac_testing_set_fault_hook`: a limit set
 inside the fault handling still hands the fault on), `-fork-during-apply`,

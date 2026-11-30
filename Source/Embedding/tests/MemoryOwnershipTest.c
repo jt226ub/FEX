@@ -275,9 +275,11 @@ int main(int argc, char** argv) {
   fexmac_context_destroy(Ctx);
   /* With one guest thread every guest store is a code write: the window path must have
    * been exercised. */
-  /* Fifth pass: the first store to X is a code write (X moves to byte checks), with one guest
-   * thread as with two. */
-  const int Fail = WideSeen || Slipped || CodeWrites < 1;
+  /* Fifth pass: with one guest thread and no host windows the first store to X is a code
+   * write (X moves to byte checks; before, every store was one). With the host's windows
+   * (the two-thread phase) a window may move X before any guest store faults: no count is
+   * required there. */
+  const int Fail = WideSeen || Slipped || (Guests == 1 && CodeWrites < 1);
   printf("%s\n", Fail ? "FAIL" : "PASS");
   return Fail;
 }
