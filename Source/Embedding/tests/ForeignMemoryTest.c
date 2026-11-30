@@ -318,8 +318,14 @@ static void WriteWatch(int Way2, int OnCodePage) {
          Way2 ? "host calls fexmac_handle_fault first" : "embedder's handler installed before fexmac's", OnCodePage ? "code" : "data", Stop.reason,
          Stop.signal, Stop.si_code, WatchHits, fexmac_memory_code_write_count(G.Context));
   if (OnCodePage) {
-    Check(Stop.reason == FEXMAC_STOP_HALT && WatchHits == 0 && fexmac_memory_code_write_count(G.Context) >= 1,
-          "TODAY: the library takes the write as a code write, makes the page writable (removing the watch) and the embedder never sees it");
+    /* Round 5, fifth pass: the guest's store in the first run was this page's first code
+     * write and moved it to byte checks (no write protection of the library's on it any
+     * more), so the embedder's unannounced read-only protection is now refused as on a data
+     * page, and not taken for the library's own and removed. (A watch set raw on a page the
+     * library still write-protects is still taken for a code write: use fexmac_memory_limit.) */
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == BUS_ADRERR && WatchHits == 0 && fexmac_memory_code_write_count(G.Context) >= 1,
+          "TODAY: the page moved to byte checks at its first code write; the unannounced watch is refused as the guest's fault (BUS_ADRERR stop), "
+          "the embedder's handler never sees it");
   } else {
     Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == BUS_ADRERR && WatchHits == 0,
           "TODAY: the library claims the fault as the guest's (BUS_ADRERR stop); the embedder's write-watch handler never sees it");

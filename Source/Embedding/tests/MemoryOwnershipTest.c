@@ -167,8 +167,9 @@ int main(int argc, char** argv) {
     int Failed = 0;
     for (int Guests = 1; Guests <= 2; ++Guests) {
       char Command[1024];
-      /* One guest thread, no host write windows (they keep X writable): every guest store is
-       * a code write. Two guest threads with the host's windows, as the review ran it. */
+      /* One guest thread without host write windows, and two guest threads with the host's
+       * windows, as the review ran it. (Before the fifth pass every guest store of the
+       * one-thread phase was a code write; now X's first store moves it to byte checks.) */
       snprintf(Command, sizeof(Command), "%s OWN_GUESTS=%d perl -e 'alarm 120; exec {$ARGV[0]} @ARGV' '%s' 5", Guests == 1 ? "OWN_NOWIN=1" : "",
                Guests, argv[0]);
       printf("phase: %d guest thread(s)\n", Guests);
@@ -274,7 +275,9 @@ int main(int argc, char** argv) {
   fexmac_context_destroy(Ctx);
   /* With one guest thread every guest store is a code write: the window path must have
    * been exercised. */
-  const int Fail = WideSeen || Slipped || (Guests == 1 && CodeWrites < 100);
+  /* Fifth pass: the first store to X is a code write (X moves to byte checks), with one guest
+   * thread as with two. */
+  const int Fail = WideSeen || Slipped || CodeWrites < 1;
   printf("%s\n", Fail ? "FAIL" : "PASS");
   return Fail;
 }

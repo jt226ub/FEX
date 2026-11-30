@@ -969,6 +969,54 @@ static void TestF6CodeProtectionDuringClassification(void) {
   fexmac_context_destroy(HookContext);
 }
 
+/* Fifth pass (the fourth review, R4-5): the library's own write to the guest stack for a guest
+ * call (the return address), on a host page that another guest thread translates code from
+ * for the first time between the library's look at the page and its copy (the hook runs that
+ * thread there): the page is write-protected for code when the copy runs. Before, the copy
+ * was a plain memcpy after an unlocked look at the protection: it faulted in library code and
+ * the process ended. Required: the call is made and returns. */
+static uint8_t* GSPage;
+static struct HookRunner GSB;
+static _Atomic int GSFired;
+static void GSHook(uint64_t Address) {
+  if (Address >= U(GSPage) && Address < U(GSPage) + P16K && !atomic_exchange(&GSFired, 1)) {
+    pthread_create(&GSB.Host, NULL, HookRun, &GSB);
+    pthread_join(GSB.Host, NULL);
+    Shared[2] = (uint32_t)HostProt(U(GSPage));
+  }
+}
+static void TestGuestStackWriteRacesProtection(void) {
+  uint8_t* Code = MapGuestMemory(P16K);
+  GSPage = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x20000);
+  const uint8_t F[] = {0xB8, 0x4D, 0x00, 0x00, 0x00, 0xC3}; /* mov eax, 77; ret */
+  memcpy(Code, F, sizeof(F));
+  GSPage[0x100] = 0xF4; /* hlt: the other thread's code on the stack's host page */
+  fexmac_install_fault_handlers();
+  HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, U(Code), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(GSPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread* A = CreateThreadAt(HookContext, U(Code), U(Stack) + 0x8000);
+  GSB.Thread = CreateThreadAt(HookContext, U(GSPage) + 0x100, U(Stack) + 0x18000);
+  fexmac_guest_call C;
+  fexmac_guest_call_init(&C);
+  C.function = U(Code);
+  C.stack = U(GSPage) + 0x3000;
+  fexmac_stop Stop;
+  fexmac_stop_init(&Stop);
+  fexmac_testing_set_write_guest_stack_hook(GSHook);
+  const fexmac_result R = fexmac_thread_call(A, &C, &Stop);
+  fexmac_testing_set_write_guest_stack_hook(NULL);
+  printf("  hook fired %d, the stack's host page protection at the copy %u (1 = read only); call result %d, stop %d, rax %llu\n",
+         atomic_load(&GSFired), Shared[2], (int)R, Stop.reason, (unsigned long long)C.rax);
+  Check(atomic_load(&GSFired) && Shared[2] == 1, "the stack's host page was write-protected for code between the look and the copy");
+  Check(R == FEXMAC_OK && Stop.reason == FEXMAC_STOP_RETURNED && C.rax == 77, "the guest call was made and returned 77");
+  fexmac_thread_destroy(A);
+  fexmac_thread_destroy(GSB.Thread);
+  fexmac_context_destroy(HookContext);
+}
+
 static const struct Subtest Subtests[] = {
   {"mc-hook-stale-fault-during-lift", TestStaleFaultDuringLift, 0, NULL, NULL, 0},
   {"mc-hook-range-before-count", TestRangeBeforeCount, 0, NULL, NULL, 0},
@@ -983,6 +1031,7 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-embedder-fault-safe-point-code-write", TestEmbedderFaultSafePointCodeWrite, 0, NULL, NULL, 0},
   {"mc-hook-embedder-fault-safe-point-window", TestEmbedderFaultSafePointWindow, 0, NULL, NULL, 0},
   {"mc-hook-write-window-waits-for-safe-points", TestWriteWindowWaitsForSafePoints, 0, NULL, NULL, 0},
+  {"mc-hook-guest-stack-write-races-protection", TestGuestStackWriteRacesProtection, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-range-limit-during-unprotect", TestRangeLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},

@@ -863,7 +863,11 @@ static void WriteWatch(int HostOwns) {
       Check(GetState(G.Thread).gpr[RDX] == 0x22, "round %d: the guest's rewrite of its own (watched) code took effect (edx %#" PRIx64 ")", Round,
             GetState(G.Thread).gpr[RDX]);
     }
-    Check(fexmac_memory_code_write_count(G.Context) > CodeWrites, "round %d: and was handled as a code write underneath the watch", Round);
+    /* Fifth pass: the page's first guest write (the run before the watch) was a code write
+     * and moved it to byte checks; the rewrites under the watch are seen by the checks (edx
+     * above). */
+    (void)CodeWrites;
+    Check(fexmac_memory_code_write_count(G.Context) >= 1, "round %d: the page's first write was handled as a code write", Round);
   }
   Teardown(&G);
 }
@@ -1644,9 +1648,9 @@ static void TestSMCSharedPageCache(void) {
   }
 }
 
-/* One thread alone first (its page write-protected, its writes taken as code writes),
- * then a second thread created while it runs, rewriting its own code on the same page:
- * the page moves to byte checks when the second thread is created. */
+/* One thread alone first (its page write-protected until its first code write moves it to
+ * byte checks), then a second thread created while it runs, rewriting its own code on the
+ * same page. */
 static void TestSMCSecondThreadLater(void) {
   fexmac_install_fault_handlers();
   SMCContext = CreateContext(NULL, NULL);
@@ -1668,12 +1672,13 @@ static void TestSMCSecondThreadLater(void) {
   fexmac_thread_create(SMCContext, &G[0].Thread);
   pthread_create(&T[0], NULL, SMCRunner, &G[0]);
   const uint64_t Start = NowNs();
-  while (fexmac_memory_code_write_count(SMCContext) < 2000 && NowNs() - Start < 10000000000ull) {
+  while (fexmac_memory_code_write_count(SMCContext) < 1 && NowNs() - Start < 10000000000ull) {
     usleep(100);
   }
+  usleep(20000);
   const uint64_t Alone = fexmac_memory_code_write_count(SMCContext);
-  printf("  alone: %" PRIu64 " code writes handled (write protection in use)\n", Alone);
-  Check(Alone >= 2000, "the first thread's writes went through write protection while it was alone");
+  printf("  alone: %" PRIu64 " code write(s) handled (the page moved to byte checks at the first)\n", Alone);
+  Check(Alone >= 1, "the first thread's first write was a code write while it was alone");
   fexmac_thread_create(SMCContext, &G[1].Thread);
   pthread_create(&T[1], NULL, SMCRunner, &G[1]);
   for (int I = 0; I < 2; ++I) {
@@ -1856,7 +1861,10 @@ static void TestSMCSingleThread(void) {
   printf("  %" PRIu64 " stale iterations, sum %" PRIu64 " (x86 %" PRIu64 "), code writes handled %" PRIu64 "\n", Bad, Sum, Expected,
          fexmac_memory_code_write_count(SMCContext));
   Check(G.Stop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected, "right results");
-  Check(fexmac_memory_code_write_count(SMCContext) >= SMCIterations - 1, "every write taken as a code write (write protection, not byte checks)");
+  /* Fifth pass: one rule for any number of threads. The first write is a code write and
+   * moves the page to byte checks, which see the rest. */
+  Check(fexmac_memory_code_write_count(SMCContext) >= 1 && fexmac_memory_code_write_count(SMCContext) < 16,
+        "the first write taken as a code write, the rest seen by byte checks (%" PRIu64 " code writes)", fexmac_memory_code_write_count(SMCContext));
   fexmac_thread_destroy(G.Thread);
   fexmac_context_destroy(SMCContext);
 }

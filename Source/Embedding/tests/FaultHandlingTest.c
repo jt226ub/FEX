@@ -1012,7 +1012,9 @@ static void TestSMCPatchLoop(void) {
     printf("  multiblock %d: %" PRIu64 " code writes handled, %.1f us per patch-and-call\n", Multiblock, Faults, Time * 1e6 / 1000);
     Check(Stop.reason == FEXMAC_STOP_HALT && State.gpr[RBX] == 499500, "every call ran the patched code (sum %" PRIu64 ", expected 499500)",
           State.gpr[RBX]);
-    Check(Faults >= 999, "the patches were caught by write protection (%" PRIu64 ")", Faults);
+    /* Round 5, fifth pass: the first patch is caught by write protection and moves the page
+     * to byte checks; the checks see the others (the sum above shows every one was seen). */
+    Check(Faults >= 1, "the first patch was caught by write protection (%" PRIu64 ")", Faults);
     fexmac_thread_destroy(Thread);
     fexmac_context_destroy(Context);
   }
