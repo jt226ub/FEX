@@ -180,6 +180,9 @@ FEXMAC_EXPORT void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64
 FEXMAC_EXPORT void fexmac_testing_no_safe_point_for_embedder_faults(int mode);
 FEXMAC_EXPORT void fexmac_testing_no_code_write_recheck(int mode); /* 2: nor whether the page's protection changed */
 FEXMAC_EXPORT void fexmac_testing_break_release(int enable);
+/* Every guest store to a write-protected page moves the page to byte checks, also a page
+ * that holds no translation (not wrong: slower; for measuring). */
+FEXMAC_EXPORT void fexmac_testing_always_move_to_checks(int enable);
 
 #ifdef __cplusplus
 }

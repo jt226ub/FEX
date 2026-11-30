@@ -940,9 +940,11 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *    gets its write access back and the write happens (exact at the faulting instruction,
  *    see "Guest memory faults"). The same with one guest thread or many. A page never
  *    written while it held translated code keeps translations without checks. A page
- *    stops being checked when the guest may no longer write any of it (a guest that makes
- *    its code R+X again after writing it pays one fault per page and change, and no
- *    checks). THE COST: code on a page that is written while it holds code runs up to 4
+ *    stops being checked when the guest may no longer write any of it. A guest that
+ *    makes its code read-write (without execute), rewrites it and makes it read-execute
+ *    again pays nothing for this (no fault, no checks); one that makes it
+ *    read-write-EXECUTE to rewrite it pays one fault per page and change while other
+ *    guest threads run (about 60 us measured), and no checks. THE COST: code on a page that is written while it holds code runs up to 4
  *    times slower from then on; keep code and written data on different 16K pages
  *    (fexmac_memory_code_write_count and fexmac_translation_counters.blocks_byte_checked
  *    show it). THE WAIT: the storing guest thread waits for the other guest threads that
@@ -1054,9 +1056,13 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  * one the embedder's fault handler takes. Other guest threads see the change at their next
  * safe point (fexmac_memory_changed_wait afterwards gives "none is executing code from the
  * old registration when I go on"); until then a thread still inside a translation from a
- * page that is, or has just become, guest-writable cannot store into it unseen: such a
- * page stays write-protected by the library, and the first guest store to it afterwards is
- * handled as a write to translated code (above). FEXMAC_ERROR_INVALID_ARGUMENT for unaligned or out-of-range arguments
+ * page that the guest may write AND execute after the change cannot store into it unseen:
+ * such a page stays write-protected by the library, and the first guest store to it
+ * afterwards is handled as a write to translated code (above). A thread still inside a
+ * translation from a page that is no longer executable (or mapped) stops with a fetch
+ * fault at its next safe point; what it does until then is not x86's (x86 would have
+ * refused its next fetch): do not change the protection of code a guest thread is
+ * executing without stopping that thread, as on any system. FEXMAC_ERROR_INVALID_ARGUMENT for unaligned or out-of-range arguments
  * (addresses must be below 2^47), FEXMAC_ERROR_UNSUPPORTED if the host refuses the
  * protection. */
 FEXMAC_EXPORT fexmac_result fexmac_memory_map(fexmac_context* context, uint64_t address, uint64_t size, uint32_t prot);

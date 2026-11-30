@@ -626,6 +626,9 @@ namespace {
   // fexmac_testing_break_release: the deliberately wrong build that takes the protection
   // off without waiting for, or looking at, the other threads.
   std::atomic<bool> TestReleaseNoWait {};
+  // fexmac_testing_always_move_to_checks: every code write moves its page to byte checks,
+  // also a page that holds no translation.
+  std::atomic<bool> TestAlwaysMoveToChecks {};
 #endif
 
   // THE ONLY PLACE that takes the library's code write protection off a host page that the
@@ -735,11 +738,16 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
   fexmac_result Result = FEXMAC_OK;
   // NO WAIT HERE (fifth pass; the fourth review's deadlock). A registration change never
   // waits for other threads' safe points. What makes it sound is protection: a host page
-  // that the guest may write after the change and for which a translation without byte
-  // checks may still be reachable or running KEEPS (or gets) the library's code write
-  // protection through the change, in the same hold of the locks in which its translations
-  // are discarded. That is a page write-protected for code now, and a page the guest could
-  // not write until now that code was ever translated from. A thread still inside one of
+  // that the guest may write AND execute after the change and for which a translation
+  // without byte checks may still be reachable or running KEEPS (or gets) the library's
+  // code write protection through the change, in the same hold of the locks in which its
+  // translations are discarded. That is a page write-protected for code now, and a page
+  // that was not both writable and executable until now that code was ever translated
+  // from. (A page the guest may no longer execute needs none: its translations are
+  // discarded, none can be made, and a thread still inside one is executing code that x86
+  // would refuse to fetch; it stops with a fetch fault at its next safe point. So a guest
+  // that makes its code read-write, rewrites it and makes it read-execute again pays
+  // nothing here.) A thread still inside one of
   // the discarded translations that stores to the page faults, and the store is resolved on
   // that thread (ResolveCodeWrite). The protection comes off here only if one look shows
   // that no thread can be inside translated code (ReleaseCodeProtection, not waiting).
@@ -778,17 +786,21 @@ fexmac_result SetGuestMemory(fexmac_context* Context, uint64_t Address, uint64_t
     fextl::vector<uint64_t> Keep;
     if (Context->WriteProtectCode) {
       for (uint64_t HostPage = RangeStart; HostPage < RangeEnd; HostPage += GuestMemory::HostPage) {
-        bool WritableAfter = false;
+        bool WritableAfter = false, ExecutableAfter = false, WritableBefore = false, ExecutableBefore = false;
         for (uint64_t Page = HostPage; Page < HostPage + GuestMemory::HostPage; Page += GuestMemory::GuestPage) {
-          const uint8_t Info = (Page >= Address && Page < Address + Size) ? ((Value & GuestMemory::Mapped) ? Value : 0) : Memory.Page(Page);
+          const uint8_t Before = Memory.Page(Page);
+          const uint8_t Info = (Page >= Address && Page < Address + Size) ? ((Value & GuestMemory::Mapped) ? Value : 0) : Before;
           WritableAfter |= (Info & GuestMemory::Mapped) && (Info & FEXMAC_PROT_WRITE);
+          ExecutableAfter |= (Info & GuestMemory::Mapped) && (Info & FEXMAC_PROT_EXEC);
+          WritableBefore |= (Before & GuestMemory::Mapped) && (Before & FEXMAC_PROT_WRITE);
+          ExecutableBefore |= (Before & GuestMemory::Mapped) && (Before & FEXMAC_PROT_EXEC);
         }
         const uint8_t Bits = Memory.HostBits(HostPage);
-        if (!WritableAfter || (Bits & GuestMemory::HostForced)) {
+        if (!WritableAfter || !ExecutableAfter || (Bits & GuestMemory::HostForced)) {
           continue;
         }
         const bool Protected = Bits & GuestMemory::HostCodeProtected;
-        const bool MayHoldUnchecked = !GuestWritable(Memory, HostPage) && !(Bits & GuestMemory::HostSMCChecked) &&
+        const bool MayHoldUnchecked = !(WritableBefore && ExecutableBefore) && !(Bits & GuestMemory::HostSMCChecked) &&
                                       ((Bits & GuestMemory::HostHasCode) || Memory.EverCode.contains(HostPage)) && !Memory.Writers.contains(HostPage);
         if (Protected || MayHoldUnchecked) {
           Keep.push_back(HostPage);
@@ -1180,12 +1192,33 @@ void RaiseSMCReleaseTarget(fexmac_context* Context) {
 void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address) {
   auto* Context = Thread->Context;
   const uint64_t HostPage = Address & ~HostPageMask;
+  // Whether the storing instruction itself lies on the page it writes (it may straddle into
+  // it): then the page must move to byte checks whatever else is so, because translating
+  // the instruction again would write-protect the page again before the store could run.
+  const uint64_t Rip = Thread->Thread->CurrentFrame->State.rip;
+  const bool StoresFromThePage = (Rip & ~HostPageMask) == HostPage || ((Rip + 15) & ~HostPageMask) == HostPage;
   WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
     auto& Memory = Context->Memory;
     Memory.CodeWriteFaults.fetch_add(1, std::memory_order_relaxed);
     const uint8_t Bits = Memory.HostBits(HostPage);
     if (!(Bits & GuestMemory::HostCodeProtected) || (Bits & GuestMemory::HostSMCChecked)) {
       // Done, or being done, by another thread: wait with it below.
+      return;
+    }
+#ifdef FEXMAC_TESTING
+    const bool AlwaysMove = TestAlwaysMoveToChecks.load();
+#else
+    constexpr bool AlwaysMove = false;
+#endif
+    if (!(Bits & GuestMemory::HostHasCode) && !StoresFromThePage && !AlwaysMove) {
+      // The page holds no translation (they were discarded and none was made since: a page
+      // a registration change left protected, the guest having made its code writable to
+      // rewrite it): nothing to move. It only waits, below, for whoever may still be inside
+      // one of the discarded translations (every discard of a protected page raised the
+      // target), and then is simply writable; the next translation from it protects it
+      // again. (Measured: a guest that makes code read-write-execute, writes it and makes
+      // it read-execute again, beside two running threads: 134 us per round with a move to
+      // byte checks at every round, 58 without.)
       return;
     }
     Memory.SetHostBits(HostPage, GuestMemory::HostSMCChecked, 0);
@@ -1594,6 +1627,10 @@ extern "C" void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context*
 
 extern "C" void fexmac_testing_set_release_hook(void (*hook)(int waiting)) {
   fexmac::TestReleaseHook.store(hook);
+}
+
+extern "C" void fexmac_testing_always_move_to_checks(int enable) {
+  fexmac::TestAlwaysMoveToChecks.store(enable != 0);
 }
 
 extern "C" void fexmac_testing_break_release(int enable) {

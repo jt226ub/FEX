@@ -492,17 +492,20 @@ static int TestLoop(uint64_t Iterations) {
  * into an RWX heap (64 bytes apart, so 256 share a host page with code that already ran) and
  * calls each <calls> times; each call loops <iterations> times. With toggle 1 the heap is
  * R+X and the guest makes it RW before each function and R+X after (a system call each: the
- * W^X discipline). Reports time, code writes and byte-checked translations. */
+ * W^X discipline); with toggle 2 it makes it RWX and then R+X. Reports time, code writes and byte-checked translations. */
 static uint8_t* JHeap;
 static uint64_t JHeapSize;
 static fexmac_context* JContext;
+static int JToggle;
 static fexmac_syscall_action JSyscall(fexmac_thread* Thread, void* User) {
   (void)User;
   fexmac_x86_state St = GetState(Thread);
-  fexmac_memory_protect(JContext, A(JHeap), JHeapSize, St.gpr[RAX] == 1 ? (FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) : (FEXMAC_PROT_READ | FEXMAC_PROT_EXEC));
+  fexmac_memory_protect(JContext, A(JHeap), JHeapSize,
+                        St.gpr[RAX] == 1 ? (FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | (JToggle == 2 ? FEXMAC_PROT_EXEC : 0)) : (FEXMAC_PROT_READ | FEXMAC_PROT_EXEC));
   return FEXMAC_SYSCALL_RESUME;
 }
 static int TestJitSim(int Threads, uint64_t Functions, uint64_t Calls, uint32_t Iterations, int Toggle) {
+  JToggle = Toggle; /* 2: the heap stays executable while it is writable (RWX, then R+X again) */
   JHeapSize = (Functions * 64 + P16K - 1) & ~(P16K - 1);
   JHeap = MapGuestMemory(JHeapSize);
   uint8_t* Driver = MapGuestMemory(P16K);
@@ -536,26 +539,45 @@ static int TestJitSim(int Threads, uint64_t Functions, uint64_t Calls, uint32_t 
   Put(&P, "48 83 c7 40 49 ff cc 0f 85");
   Put32(&P, (uint32_t)(int32_t)(Gen - (P + 4)));
   Put(&P, "f4");
+  uint8_t* SpinAt = P;
+  Put(&P, "eb fe");
   fexmac_install_fault_handlers();
   JContext = NewContext(JSyscall, NULL);
   fexmac_memory_map(JContext, A(JHeap), JHeapSize, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (Toggle ? 0 : FEXMAC_PROT_WRITE));
   fexmac_memory_map(JContext, A(Driver), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
   fexmac_memory_map(JContext, A(Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   fexmac_thread* T = CreateThreadAt(JContext, A(Driver), A(Stack) + 0x8000);
-  fexmac_thread* Extra[8] = {0};
+  /* REV4_SPIN=1: the extra threads RUN (a loop on the driver's page, with a back-edge), so
+   * they are inside translated code while the first thread generates code. */
+  static struct Runner Extra[8];
+  const int Spin = getenv("REV4_SPIN") != NULL;
   for (int i = 1; i < Threads && i < 8; ++i) {
-    fexmac_thread_create(JContext, &Extra[i]);
+    if (Spin) {
+      uint8_t* SpinStack = MapGuestMemory(0x10000);
+      fexmac_memory_map(JContext, A(SpinStack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      Extra[i].Thread = CreateThreadAt(JContext, A(SpinAt), A(SpinStack) + 0x8000);
+      pthread_create(&Extra[i].Host, NULL, RunThread, &Extra[i]);
+    } else {
+      fexmac_thread_create(JContext, &Extra[i].Thread);
+    }
+  }
+  if (Spin) {
+    usleep(20000);
   }
   const uint64_t T0 = NowNs();
   const fexmac_stop S = Run(T);
   const uint64_t Ns = NowNs() - T0;
+  for (int i = 1; Spin && i < Threads && i < 8; ++i) {
+    fexmac_thread_request_stop(Extra[i].Thread);
+    pthread_join(Extra[i].Host, NULL);
+  }
   fexmac_translation_counters Cn;
   memset(&Cn, 0, sizeof(Cn));
   Cn.struct_size = sizeof(Cn);
   fexmac_context_get_counters(JContext, &Cn);
-  printf("  threads %d, %llu functions x %llu calls x %u iterations, toggle %d: %.3f ms (%.2f ns per loop iteration, all included); code writes %llu; "
+  printf("  threads %d%s, %llu functions x %llu calls x %u iterations, toggle %d: %.3f ms (%.2f ns per loop iteration, all included); code writes %llu; "
          "blocks compiled %llu, byte-checked %llu\n",
-         Threads, (unsigned long long)Functions, (unsigned long long)Calls, Iterations, Toggle, Ns / 1e6,
+         Threads, Spin ? " (running)" : "", (unsigned long long)Functions, (unsigned long long)Calls, Iterations, Toggle, Ns / 1e6,
          (double)Ns / ((double)Functions * (double)Calls * Iterations), (unsigned long long)fexmac_memory_code_write_count(JContext),
          (unsigned long long)Cn.blocks_compiled, (unsigned long long)Cn.blocks_byte_checked);
   printf("RESULT: %s jitsim\n", S.reason == FEXMAC_STOP_HALT ? "PASS" : "FAIL");
@@ -614,6 +636,94 @@ static int TestSelfMod(uint32_t Iterations, int Shape) {
   return Ok ? 0 : 1;
 }
 
+/* ---- crossrmw: read-modify-write, plain, stack, locked and vector stores that cross from an
+ * unwatched page into a write-watched one, at every offset (fifth pass). A guest instruction
+ * whose fault is handed to the embedder runs again FROM ITS START (the thread is at a safe
+ * point while the handler runs): right only if the faulting host store wrote nothing and the
+ * instruction's state was put back exactly. Required: the x86 result, one fault per case. */
+static uint8_t* XWatch;
+static fexmac_context* XCtx;
+static _Atomic int XHits;
+static struct sigaction XPrev[2];
+static void XHandler(int S, siginfo_t* I, void* U) {
+  if ((uint8_t*)I->si_addr >= XWatch && (uint8_t*)I->si_addr < XWatch + P16K) {
+    atomic_fetch_add(&XHits, 1);
+    fexmac_memory_limit(XCtx, A(XWatch), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  struct sigaction* Pv = &XPrev[S == SIGBUS];
+  if (Pv->sa_flags & SA_SIGINFO) {
+    Pv->sa_sigaction(S, I, U);
+  } else {
+    signal(S, SIG_DFL);
+  }
+}
+static int TestCrossRmw(void) {
+  struct sigaction Act;
+  memset(&Act, 0, sizeof(Act));
+  Act.sa_sigaction = XHandler;
+  Act.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Act, &XPrev[0]);
+  sigaction(SIGBUS, &Act, &XPrev[1]);
+  fexmac_install_fault_handlers();
+  int Bad = 0, Cases = 0;
+  /* 0 add qword [rcx], rax; 1 inc qword [rcx]; 2 xadd [rcx], rax; 3 mov [rcx], rax; 4 push rax
+   * (rsp crossing); 5 neg qword [rcx]; 6 lock add [rcx], rax; 7 movq xmm0, rax; movups [rcx], xmm0 */
+  static const char* Code[] = {"48 01 01", "48 ff 01", "48 0f c1 01", "48 89 01", "50", "48 f7 19", "f0 48 01 01", "66 48 0f 6e c0 0f 11 01"};
+  const uint64_t Rax = 0x0000000100000001ull;
+  for (int Kind = 0; Kind < 8; ++Kind) {
+    for (int Off = 1; Off <= (Kind == 7 ? 15 : 7); ++Off) {
+      uint8_t* C = MapGuestMemory(P16K);
+      uint8_t* D = MapGuestMemory(2 * P16K);
+      uint8_t* St = MapGuestMemory(2 * P16K);
+      XWatch = Kind == 4 ? St + P16K : D + P16K;
+      uint8_t* Target = XWatch - Off;
+      const uint64_t Init[2] = {0x1111111122222222ull, 0x3333333344444444ull};
+      memcpy(Target, Init, 16);
+      uint8_t* P = C;
+      Put(&P, Code[Kind]);
+      Put(&P, "f4");
+      XCtx = NewContext(NULL, NULL);
+      fexmac_memory_map(XCtx, A(C), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+      fexmac_memory_map(XCtx, A(D), 2 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      fexmac_memory_map(XCtx, A(St), 2 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      fexmac_thread* T = CreateThreadAt(XCtx, A(C), Kind == 4 ? A(Target) + 8 : A(St) + 0x2000);
+      fexmac_x86_state S = GetState(T);
+      S.gpr[RCX] = A(Target);
+      S.gpr[RAX] = Rax;
+      SetState(T, &S);
+      atomic_store(&XHits, 0);
+      fexmac_memory_limit(XCtx, A(XWatch), P16K, FEXMAC_PROT_READ);
+      const fexmac_stop Stop = Run(T);
+      uint64_t Got[2], Want[2] = {Init[0], Init[1]};
+      memcpy(Got, Target, 16);
+      switch (Kind) {
+      case 0:
+      case 2:
+      case 6: Want[0] += Rax; break;
+      case 1: Want[0] += 1; break;
+      case 3:
+      case 4: Want[0] = Rax; break;
+      case 5: Want[0] = 0 - Want[0]; break;
+      default:
+        Want[0] = Rax;
+        Want[1] = 0;
+        break;
+      }
+      ++Cases;
+      if (!(Stop.reason == FEXMAC_STOP_HALT && Got[0] == Want[0] && Got[1] == Want[1] && atomic_load(&XHits) == 1)) {
+        ++Bad;
+        printf("  kind %d offset %d: stop %d, embedder faults %d, got %016llx %016llx, x86 %016llx %016llx\n", Kind, Off, Stop.reason, atomic_load(&XHits),
+               (unsigned long long)Got[0], (unsigned long long)Got[1], (unsigned long long)Want[0], (unsigned long long)Want[1]);
+      }
+      fexmac_thread_destroy(T);
+      fexmac_context_destroy(XCtx);
+    }
+  }
+  printf("  %d cases, %d wrong\nRESULT: %s crossrmw\n", Cases, Bad, Bad ? "FAIL" : "PASS");
+  return Bad ? 1 : 0;
+}
+
 static const struct {
   const char* Args;
   const char* Env;
@@ -624,6 +734,7 @@ static const struct {
   {"storm 1 20000", NULL, 60}, {"storm 2 20000", NULL, 60},
   {"selfmod 3000 0", NULL, 60}, {"selfmod 3000 1", NULL, 60}, {"selfmod 3000 2", NULL, 60},
   {"selfmod 3000 0", "REV4_WINDOW=1", 60}, {"selfmod 3000 2", "REV4_WINDOW=1", 60}, {"selfmod 3000 0", "REV_OPT=SMCCHECKS=full", 60},
+  {"crossrmw", NULL, 60}, {"crossrmw", "REV_OPT=TSOENABLED=0", 60}, {"jitsim 3 500 10 100", "REV4_SPIN=1", 60}, {"jitsim 3 500 10 100 1", "REV4_SPIN=1", 60}, {"jitsim 3 500 10 100 2", "REV4_SPIN=1", 60},
   {"jitsim 1 500 10 100", NULL, 60}, {"jitsim 2 500 10 100", NULL, 60}, {"jitsim 1 500 10 100 1", NULL, 60},
 };
 
@@ -664,6 +775,7 @@ int main(int argc, char** argv) {
   if (!strcmp(T, "crc")) return TestCrc(atoi(argv[2]));
   if (!strcmp(T, "loop")) return TestLoop(strtoull(argv[2], 0, 0));
   if (!strcmp(T, "jitsim")) return TestJitSim(atoi(argv[2]), strtoull(argv[3], 0, 0), strtoull(argv[4], 0, 0), (uint32_t)strtoul(argv[5], 0, 0), argc > 6 ? atoi(argv[6]) : 0);
+  if (!strcmp(T, "crossrmw")) return TestCrossRmw();
   if (!strcmp(T, "selfmod")) return TestSelfMod((uint32_t)strtoul(argv[2], 0, 0), argc > 3 ? atoi(argv[3]) : 0);
   if (!strcmp(T, "wb"))return TestWriteBeginCost(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   fprintf(stderr, "unknown test\n");

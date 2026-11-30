@@ -687,10 +687,11 @@ static uint8_t *SPCode, *SPData, *SPWatch;
 static fexmac_context* SPContext;
 static _Atomic int SPInHandler, SPHandled, SPSawWritable;
 static struct sigaction SPPrevious[2];
+static _Atomic int SPHoldFull; /* hold for the whole 100 ms, whatever the page's protection */
 static void SPFaultHook(void* Address) {
   if ((uint8_t*)Address >= SPData && (uint8_t*)Address < SPData + P16K && !atomic_exchange(&SPInHandler, 1)) {
     const uint64_t T0 = NowNs();
-    while (HostProt(U(SPCode)) != 3 && NowNs() - T0 < 100000000ull) {
+    while ((atomic_load(&SPHoldFull) || HostProt(U(SPCode)) != 3) && NowNs() - T0 < 100000000ull) {
       usleep(100);
     }
     atomic_store(&SPSawWritable, HostProt(U(SPCode)) == 3);
@@ -710,6 +711,9 @@ static void ApplyMutant(void) {
 }
 static void SafePointCase(int Mode) {
   ApplyMutant();
+  /* Mode 5: the page is writable (and not executable) between the two changes, by design;
+   * what counts is its protection when the thread is let go, after both. */
+  atomic_store(&SPHoldFull, Mode == 5);
   SPCode = MapGuestMemory(P16K);
   SPData = MapGuestMemory(P16K);
   uint8_t* Stack = MapGuestMemory(0x20000);
@@ -723,8 +727,10 @@ static void SafePointCase(int Mode) {
   const uint8_t B1[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x48, 0x01, 0x01, 0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0xB0, 0x00, 0x88, 0x06, 0xF4};
   PutBytes(&P, B1, sizeof(B1));
   /* A: mov rsi, data; mov rdi, code + 0x800; spin: cmp qword [rsi+8], 0; je spin;
-   *    mov byte [rdi], 0x90; hlt */
-  P = SPCode + 0x400;
+   *    mov byte [rdi], 0x90; hlt. Mode 4: A's code is on a page of its own (R+X), so its
+   *    store comes from outside P. */
+  uint8_t* ACode = Mode == 4 ? MapGuestMemory(P16K) : NULL;
+  P = Mode == 4 ? ACode : SPCode + 0x400;
   uint8_t* AEntry = P;
   PutMovImm64(&P, RSI, U(SPData));
   PutMovImm64(&P, RDI, U(SPCode) + 0x800);
@@ -732,14 +738,20 @@ static void SafePointCase(int Mode) {
   PutBytes(&P, A1, sizeof(A1));
   fexmac_install_fault_handlers();
   SPContext = HookContext = CreateContext(NULL, NULL);
+  if (Mode == 4) {
+    fexmac_memory_map(HookContext, U(ACode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  }
   /* Mode 3: P is R+X while B's block is translated (no write protection of the library's:
    * the registration protects it); the embedder then makes it RWX. */
-  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (Mode == 3 ? 0 : FEXMAC_PROT_WRITE));
+  /* Mode 5: as 3, but the embedder first makes P read-write WITHOUT execute (no protection
+   * is needed for a page nobody may execute) and then read-write-execute: the protection
+   * must be there after the second change, because B never passed a safe point. */
+  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (Mode >= 3 ? 0 : FEXMAC_PROT_WRITE));
   fexmac_memory_map(HookContext, U(SPData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   struct HookRunner RB = {.Thread = CreateThreadAt(HookContext, U(B), U(Stack) + 0x8000)};
   struct HookRunner RA = {.Thread = CreateThreadAt(HookContext, U(AEntry), U(Stack) + 0x18000)};
-  if (Mode == 0) {
+  if (Mode == 0 || Mode == 4) {
     pthread_create(&RA.Host, NULL, HookRun, &RA);
     usleep(20000);
   }
@@ -752,9 +764,17 @@ static void SafePointCase(int Mode) {
   int HeldAtReturn = 1;
   if (Mode == 0) {
     ((volatile uint64_t*)SPData)[1] = 1; /* A writes P as code now */
-  } else if (Mode == 1 || Mode == 3) {
+  } else if (Mode == 1 || Mode == 3 || Mode == 4 || Mode == 5) {
+    if (Mode == 5) {
+      fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    }
     fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
     HeldAtReturn = !atomic_load(&SPHandled);
+    if (Mode == 4) {
+      /* A, from its own page, stores into P now: P holds no translation any more (the
+       * change discarded B's), but B is still inside one. */
+      ((volatile uint64_t*)SPData)[1] = 1;
+    }
   } else {
     fexmac_memory_write_begin(HookContext, U(SPCode) + 0x3000, 16);
     HeldAtReturn = !atomic_load(&SPHandled);
@@ -762,12 +782,16 @@ static void SafePointCase(int Mode) {
   const uint64_t CallNs = NowNs() - T0;
   pthread_join(RB.Host, NULL);
   fexmac_testing_set_fault_hook(NULL);
-  if (Mode == 0) {
+  if (Mode == 0 || Mode == 4) {
     pthread_join(RA.Host, NULL);
   } else {
     RA.Stop.reason = FEXMAC_STOP_HALT;
   }
   const uint8_t Got = ((volatile uint8_t*)SPData)[0];
+  if (Mode == 4) {
+    printf("  A's store into P: 0x%02x (0x90); P byte-checked afterwards: %d\n", SPCode[0x800], fexmac_testing_code_checked(HookContext, U(SPCode)));
+    Check(SPCode[0x800] == 0x90, "the other thread's store into the page was made");
+  }
   printf("  B's next instruction gave %u (x86 7); stops %d, %d; code writes %llu; the call took %.3f ms, B still held at its return: %d; "
          "P writable while B was held: %d\n",
          Got, RB.Stop.reason, RA.Stop.reason, (unsigned long long)fexmac_memory_code_write_count(HookContext), CallNs / 1e6, HeldAtReturn,
@@ -777,8 +801,10 @@ static void SafePointCase(int Mode) {
         Mode == 0 ? "a code write moving P to byte checks" :
         Mode == 1 ? "a registration change of P" :
         Mode == 3 ? "P made guest-writable (R+X to RWX)" :
+        Mode == 4 ? "P made guest-writable, then written by another thread from another page" :
+        Mode == 5 ? "P made read-write, then read-write-execute" :
                     "an embedder write window on P");
-  if (Mode == 1 || Mode == 3) {
+  if (Mode == 1 || Mode == 3 || Mode == 4 || Mode == 5) {
     Check(HeldAtReturn, "the registration change returned while the other thread was still inside its block (it does not wait)");
   }
   if (Mode == 2) {
@@ -800,6 +826,12 @@ static void TestWriteWindowWaitsForSafePoints(void) {
 }
 static void TestProtectMakesWritableGetsProtection(void) {
   SafePointCase(3);
+}
+static void TestStoreToPageWithoutTranslationsWaits(void) {
+  SafePointCase(4);
+}
+static void TestProtectThroughNonExecutable(void) {
+  SafePointCase(5);
 }
 
 /* Fifth pass. A guest thread whose fault is in the EMBEDDER's handler (a write-watch) is at a
@@ -1192,6 +1224,8 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-smc-move-waits-for-safe-points", TestSMCMoveWaitsForSafePoints, 0, NULL, NULL, 0},
   {"mc-hook-protect-keeps-protection-no-wait", TestProtectKeepsProtection, 0, NULL, NULL, 0},
   {"mc-hook-protect-rx-to-rwx-gets-protection", TestProtectMakesWritableGetsProtection, 0, NULL, NULL, 0},
+  {"mc-hook-store-to-page-without-translations-waits", TestStoreToPageWithoutTranslationsWaits, 0, NULL, NULL, 0},
+  {"mc-hook-protect-rx-rw-rwx-gets-protection", TestProtectThroughNonExecutable, 0, NULL, NULL, 0},
   {"mc-hook-query-waits-for-applied-protection", TestQueryWaitsForAppliedProtection, 0, NULL, NULL, 0},
   {"mc-hook-embedder-fault-safe-point-code-write", TestEmbedderFaultSafePointCodeWrite, 0, NULL, NULL, 0},
   {"mc-hook-embedder-fault-safe-point-window", TestEmbedderFaultSafePointWindow, 0, NULL, NULL, 0},

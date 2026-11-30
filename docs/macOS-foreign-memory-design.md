@@ -188,7 +188,8 @@ registered):
 - **plain**: writable. No translation without byte checks of P exists or is running.
 - **protected** (`HostCodeProtected`): not writable on the host. Translations of P need no
   checks. Entered by the translator before it reads the page (`QueryRange`), and by a
-  registration change that makes writable a page code was ever translated from.
+  registration change that makes writable AND executable a page that was not both and that
+  code was ever translated from.
 - **checked** (`HostSMCChecked`): writable. Every translation of P checks its guest bytes
   before each instruction. Entered from protected by the page's first write: a guest store
   (`ResolveCodeWrite`) or an embedder's write window (`WriteBegin`). While both marks are
@@ -219,9 +220,19 @@ that loses (a JIT that never appends to a page that already ran; not measured la
 the per-kernel figures above). With two or more guest threads nothing changes: the rule was
 already this.
 
-A page stops being checked when no guest page of it is writable any more (a guest JIT that
-makes its code R+X after writing it: `jitsim ... 1`, 0 byte-checked translations), or when
-it is released.
+A page stops being checked when no guest page of it is writable any more, or when it is
+released. A store to a protected page that holds NO translation (they were discarded and
+none was made since) and that does not come from the page itself does not move the page: it
+waits for the same safe points and the page is then plain again.
+
+A guest JIT that keeps its code R+X and makes it writable only to rewrite it
+(`jitsim <threads> 500 10 100 <toggle>`, two more threads RUNNING, `REV4_SPIN=1`):
+
+| per round of 500 | before (`7c650a159`) | now |
+|---|---|---|
+| RW (no execute), write, R+X (`toggle 1`) | 8.4 to 20.4 ms, 0 code writes | 16.4 to 19.9 ms, 0 code writes (a page nobody may execute needs no protection) |
+| RWX, write, R+X (`toggle 2`) | (the same path: not write-protected, so a thread still inside a translation of the page could store into it unseen) | 29.1 ms, 498 code writes (58 us per round: the page stays protected until the running threads have passed a safe point; 134 us before the no-translation case above was added) |
+| one thread, either | 9.5 ms | 9.5 ms, 0 code writes (one look shows nobody is inside translated code) |
 
 ### The invariant
 
@@ -261,8 +272,9 @@ code, which are never inside embedder code that the library called or handed a f
 **Stated exceptions** (outside the invariant, each documented in `fexmac.h`):
 `FEXMAC_WRITE_FORCE` windows (the embedder makes a page writable that the guest may not
 write: unsafe while guest code could write it); a page all of whose guest pages were
-unmapped (released: the memory is the embedder's; a thread still inside a translation of it
-runs to its next safe point and then takes a fetch fault); raw `mprotect`/`mmap` by the
+unmapped, or that the guest may no longer execute (a thread still inside a translation of
+it runs to its next safe point and then takes a fetch fault; x86 would have refused its
+next fetch, so nothing it does until then is promised, including a store into that page); raw `mprotect`/`mmap` by the
 embedder (bounded by the announcement); `SMCCHECKS none`; writes through another mapping.
 
 ### Every path, from the code
@@ -278,8 +290,8 @@ held shared (a translation), M = `GuestMemory::Mutex`, P = the page's lock word 
 | a block is split at a backward branch | `Frontend.cpp`, the split | (b) is inherited (`ForceFullSMCDetection`); before the fifth pass the split-off part (a loop body) lost its checks, on `macos/v1` too | S | n/a |
 | a single instruction is run on its own | `CompileSingleStep` | queried like any block; not cached, so it cannot be reached again | S | n/a |
 | blocks are linked, cached per thread, returned to | the core (`ExitFunctionLink`, L1/L2, call/return stack) | every discard below removes them under X; a link is made only to a block the map still holds | S | n/a |
-| a guest store to a protected page | `HandleCodeWrite` (handler) → trampoline → `ResolveCodeWrite` → `ReleaseCodeProtection(wait)` | I2: mark checked, discard, ask every thread, raise the target: one hold; wait (no lock); compare the target again, write access, clear the mark: one hold | T+X+M twice, nothing while waiting | nothing (the thread came from translated code) |
-| the registration changes | `SetGuestMemory` (`fexmac_memory_map`, `_protect`, `_unmap`) → `ReleaseCodeProtection(no wait)` | (a) continuous: a page writable afterwards that is protected, or was not writable and ever held code, keeps or gets the mark (set before the guest pages change); a page not writable afterwards is protected by the registration and stops being checked; a released page: exception | T+X+M, ONE hold: decide, mark, registration, `Apply`, discard, ask; then one look at the threads and a second hold that takes the mark off only if I2 holds; NEVER waits | any lock, also one its fault handler takes |
+| a guest store to a protected page | `HandleCodeWrite` (handler) → trampoline → `ResolveCodeWrite` → `ReleaseCodeProtection(wait)` | I2: mark checked, discard, ask every thread, raise the target: one hold (no mark if the page holds no translation and the store comes from another page); wait (no lock); compare the target again, write access, clear the mark: one hold | T+X+M twice, nothing while waiting | nothing (the thread came from translated code) |
+| the registration changes | `SetGuestMemory` (`fexmac_memory_map`, `_protect`, `_unmap`) → `ReleaseCodeProtection(no wait)` | (a) continuous: a page writable and executable afterwards that is protected, or was not both and ever held code, keeps or gets the mark (set before the guest pages change); a page not writable afterwards is protected by the registration and stops being checked; a page not executable or released afterwards: exception | T+X+M, ONE hold: decide, mark, registration, `Apply`, discard, ask; then one look at the threads and a second hold that takes the mark off only if I2 holds; NEVER waits | any lock, also one its fault handler takes |
 | a write window opens | `WriteBegin(begin)` | (b) for everything translated from the range from now (`Writers`), I2 for pages protected now | T+X+M, ONE hold: validate, count in `Writers`, mark protected pages checked, discard, ask; without a protected page the window is open at the end of that hold; with one: wait (no lock), release, second hold | any lock, unless a page of the range may be protected: then not a lock that a guest thread running translated code needs to reach a safe point (none exists for threads the library knows to be in embedder code; see "What waits for what") |
 | a write window closes | `WriteBegin(end)` | discards what was translated meanwhile; a discard of a protected page asks every thread and raises the target (`WithCodeLocked`) | T+X+M | any lock |
 | a forced window | `WriteBegin(FEXMAC_WRITE_FORCE)` | exception | T+X+M | any lock |
@@ -330,7 +342,8 @@ Deterministic, hook-driven (`fexmac_memory_hook_test`, `fexmac_memory_review4_ho
 | property | test | build without it |
 |---|---|---|
 | a registration change does not wait and keeps the protection | `mc-hook-protect-keeps-protection-no-wait`, `dead 0`, `1`, `4` | `s7`, `s11`, `release-no-wait` |
-| a page made writable that ever held code gets the protection | `mc-hook-protect-rx-to-rwx-gets-protection` | `s6` |
+| a page made writable and executable that ever held code gets the protection, also through a state without execute | `mc-hook-protect-rx-to-rwx-gets-protection`, `mc-hook-protect-rx-rw-rwx-gets-protection` | `s6`, `s13` |
+| a store to a protected page without translations waits too | `mc-hook-store-to-page-without-translations-waits` | `release-no-wait` |
 | a guest code write waits for threads inside translated code | `mc-hook-smc-move-waits-for-safe-points` | `s10`, `release-no-wait` |
 | a write window waits for them, and is open afterwards | `mc-hook-write-window-waits-for-safe-points`, `window-race` (with the embedder's own write) | `release-no-wait`, `s3` |
 | a later discard stops the release | `mc-hook-release-after-later-discard` | `s2`, `s8` |
