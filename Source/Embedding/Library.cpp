@@ -1875,6 +1875,12 @@ fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int suppo
   return FEXMAC_OK;
 }
 
+void fexmac_testing_plant_undo_record(fexmac_thread* thread, uint64_t rsp) {
+  auto& State = thread->Thread->CurrentFrame->State;
+  State.UndoRSP = rsp;
+  State.UndoMask = FEXCore::Core::CPUState::UNDO_RSP;
+}
+
 int fexmac_testing_assertions_enabled(void) {
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   return 1;

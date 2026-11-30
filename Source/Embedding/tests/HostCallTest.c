@@ -2744,6 +2744,156 @@ static void TestFaultAfterIretq(void) {
   fexmac_context_destroy(Context);
 }
 
+/* ---- The undo record across transfers (round 5; adopted from the undo-fix review, reviewer C,
+ * review-r5-undo/notes/reviewer_tests.c.inc, unchanged apart from this line) ----
+ * A record-setting instruction that leaves its block and whose next stop is a FETCH fault
+ * (the target is not mapped), then the embedder sets a new state and runs code whose load
+ * faults: rsp and the flags at each stop must be the real ones. Option sets: the four
+ * instruction-test modes' (MAXINST/MULTIBLOCK/TSO). */
+static const fexmac_option RvOpts[4][5] = {
+  {{"MAXINST", "1"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "1"}, {"VECTORTSOENABLED", "1"}, {"MEMCPYSETTSOENABLED", "1"}},
+};
+/* Kind 0: 32-bit far call to 0x1000; 1: 64-bit far call (FEX reads m16:32 for it too);
+ * 2: iretq to the unmapped hole. */
+static void RvXferThenFault(int Kind) {
+  fexmac_install_fault_handlers();
+  for (int Mode = 0; Mode < 4; ++Mode) {
+    struct Mem M = MapMem();
+    Writable(&M);
+    fexmac_context* Context = CreateContextWithOptions(RvOpts[Mode], 5, NULL, NULL);
+    RegisterMem(Context, &M);
+    struct Asm A = {M.Code, 0};
+    const uint64_t Start = Here(&A);
+    fexmac_thread* Thread = NULL;
+    CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+    fexmac_x86_state S = GetState(Thread);
+    const uint64_t Rsp0 = M.StackTop - 0x200;
+    uint64_t WantRsp = 0, WantRip = 0;
+    if (Kind == 0 || Kind == 1) {
+      if (Kind == 1) Bytes(&A, "48");
+      Bytes(&A, "ff 1f"); /* call far [rdi] */
+      uint32_t Off = 0x1000;
+      uint16_t Sel = (uint16_t)S.cs;
+      memcpy(M.Data, &Off, 4);
+      memcpy(M.Data + 4, &Sel, 2);
+      WantRsp = Rsp0 - (Kind == 1 ? 16 : 8);
+      WantRip = 0x1000;
+      S.gpr[RDI] = (uint64_t)(uintptr_t)M.Data;
+      S.gpr[RSP] = Rsp0;
+    } else {
+      Bytes(&A, "48 cf");
+      uint64_t* F = (uint64_t*)(uintptr_t)Rsp0;
+      F[0] = (uint64_t)(uintptr_t)M.Hole;
+      F[1] = S.cs;
+      F[2] = 0x247;
+      F[3] = M.StackTop - 0x80;
+      F[4] = S.ss;
+      WantRsp = M.StackTop - 0x80;
+      WantRip = (uint64_t)(uintptr_t)M.Hole;
+      S.gpr[RSP] = Rsp0;
+    }
+    A.At = 0x200;
+    const uint64_t Second = Here(&A);
+    Bytes(&A, "48 8b 03"); /* mov rax, [rbx] (rbx: the hole) */
+    Hlt(&A);
+    S.rip = Start;
+    S.rflags = 0x202;
+    SetState(Thread, &S);
+    fexmac_stop Stop = Run(Thread);
+    fexmac_x86_state After = GetState(Thread);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == WantRip, "mode %d kind %d: first stop %s rip 0x%" PRIx64 " (0x%" PRIx64 " wanted)",
+          Mode, Kind, StopName(Stop.reason), After.rip, WantRip);
+    Check(After.gpr[RSP] == WantRsp, "mode %d kind %d: rsp at the fetch fault 0x%" PRIx64 " (0x%" PRIx64 " wanted; 0x%" PRIx64 " before)", Mode,
+          Kind, After.gpr[RSP], WantRsp, Rsp0);
+    if (Kind == 2) {
+      Check((After.rflags & 0xC5) == 0x45, "mode %d kind %d: flags at the fetch fault 0x%" PRIx64, Mode, Kind, After.rflags);
+    }
+    /* The embedder now runs other code: a fault in an instruction without a record. */
+    fexmac_x86_state T = After;
+    T.rip = Second;
+    T.gpr[RSP] = M.StackTop - 0x400;
+    T.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+    T.rflags = 0x2C3; /* CF ZF SF IF */
+    SetState(Thread, &T);
+    Stop = Run(Thread);
+    After = GetState(Thread);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == Second, "mode %d kind %d: second stop %s rip 0x%" PRIx64, Mode, Kind,
+          StopName(Stop.reason), After.rip);
+    Check(After.gpr[RSP] == M.StackTop - 0x400, "mode %d kind %d: rsp at the second fault 0x%" PRIx64 " (0x%" PRIx64 " wanted)", Mode, Kind,
+          After.gpr[RSP], M.StackTop - 0x400);
+    Check((After.rflags & 0xC5) == 0xC1, "mode %d kind %d: flags at the second fault 0x%" PRIx64 " (0x2c3 set)", Mode, Kind, After.rflags);
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+static void TestRvCallf32Xfer(void) { RvXferThenFault(0); }
+static void TestRvCallf64Xfer(void) { RvXferThenFault(1); }
+static void TestRvIretqXfer(void) { RvXferThenFault(2); }
+
+/* iretq, then (same option sets) a fault in the next block; and enter 16,1 followed in the
+ * SAME block by a faulting plain store. */
+static void TestRvSameBlockAndNext(void) {
+  fexmac_install_fault_handlers();
+  for (int Mode = 0; Mode < 4; ++Mode) {
+    for (int Which = 0; Which < 2; ++Which) {
+      struct Mem M = MapMem();
+      Writable(&M);
+      fexmac_context* Context = CreateContextWithOptions(RvOpts[Mode], 5, NULL, NULL);
+      RegisterMem(Context, &M);
+      struct Asm A = {M.Code, 0};
+      const uint64_t Start = Here(&A);
+      fexmac_thread* Thread = NULL;
+      CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+      fexmac_x86_state S = GetState(Thread);
+      const uint64_t Rsp0 = M.StackTop - 0x200;
+      uint64_t WantRsp, WantRbp = 0, FaultRip;
+      if (Which == 0) {
+        Bytes(&A, "c8 10 00 01"); /* enter 16, 1 */
+        FaultRip = Here(&A);
+        Bytes(&A, "48 89 03");    /* mov [rbx], rax: rbx the hole */
+        Hlt(&A);
+        WantRsp = Rsp0 - 16 - 16;
+        WantRbp = Rsp0 - 8;
+        S.gpr[RBP] = (uint64_t)(uintptr_t)M.Data + 0x100;
+      } else {
+        Bytes(&A, "48 cf");
+        A.At = 0x100;
+        FaultRip = Here(&A);
+        Bytes(&A, "48 89 03");
+        Hlt(&A);
+        uint64_t* F = (uint64_t*)(uintptr_t)Rsp0;
+        F[0] = FaultRip;
+        F[1] = S.cs;
+        F[2] = 0x247;
+        F[3] = M.StackTop - 0x80;
+        F[4] = S.ss;
+        WantRsp = M.StackTop - 0x80;
+      }
+      S.rip = Start;
+      S.gpr[RSP] = Rsp0;
+      S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+      S.rflags = 0x202;
+      SetState(Thread, &S);
+      const fexmac_stop Stop = Run(Thread);
+      const fexmac_x86_state After = GetState(Thread);
+      Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == FaultRip, "mode %d %s: stop %s rip 0x%" PRIx64, Mode, Which ? "iretq" : "enter",
+            StopName(Stop.reason), After.rip);
+      Check(After.gpr[RSP] == WantRsp, "mode %d %s: rsp 0x%" PRIx64 " (0x%" PRIx64 " wanted, 0x%" PRIx64 " before)", Mode, Which ? "iretq" : "enter",
+            After.gpr[RSP], WantRsp, Rsp0);
+      if (Which == 0) {
+        Check(After.gpr[RBP] == WantRbp, "mode %d enter: rbp 0x%" PRIx64 " (0x%" PRIx64 " wanted)", Mode, After.gpr[RBP], WantRbp);
+      } else {
+        Check((After.rflags & 0xC5) == 0x45, "mode %d iretq: flags 0x%" PRIx64, Mode, After.rflags);
+      }
+      fexmac_thread_destroy(Thread);
+      fexmac_context_destroy(Context);
+    }
+  }
+}
+
 /* hc-add-from-signal-handler: a signal handler that interrupts a host thread while it runs
  * guest code (not in a host function or a system call callback) and calls
  * fexmac_host_call_add or _remove gets FEXMAC_ERROR_BUSY, without taking any lock: the
@@ -3214,6 +3364,49 @@ static void TestRegistryOldTableKept(void) {
 #endif
 
 #ifdef HOSTCALL_HOOKS
+/* hc-undo-record-cleared-on-entry: an undo record left set in the thread's state (as before
+ * round 5's fix a far call or iretq left one) must not reach the next fault, whether the
+ * embedder sets a new state first or just runs again: fexmac_thread_set_state and a run's
+ * entry clear it (defence in depth; the undo-fix review, L1). */
+static void UndoPlantedCase(int WithSetState) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 8b 03"); /* mov rax, [rbx]: rbx inaccessible */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = Start;
+  S.gpr[RSP] = M.StackTop - 0x80;
+  S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+  if (!WithSetState) {
+    SetState(Thread, &S);
+  }
+  fexmac_testing_plant_undo_record(Thread, 0x1234560);
+  if (WithSetState) {
+    SetState(Thread, &S);
+  }
+  const fexmac_stop Stop = Run(Thread);
+  const fexmac_x86_state After = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.gpr[RSP] == M.StackTop - 0x80,
+        "%s: stop %s, rsp at the fault 0x%" PRIx64 " (0x%" PRIx64 " wanted; 0x1234560 is the planted record)",
+        WithSetState ? "record planted, then set_state" : "record planted after set_state, then run", StopName(Stop.reason), After.gpr[RSP],
+        M.StackTop - 0x80);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+static void TestUndoRecordClearedOnEntry(void) {
+  UndoPlantedCase(1);
+  UndoPlantedCase(0);
+}
+#endif
+
+#ifdef HOSTCALL_HOOKS
 /* hc-registry-no-read-lock: with a point registered (on a page of its own), translating
  * 600 blocks of ordinary code on other pages makes no registry lock acquisition and no
  * exact search: the decoder asks about every instruction, and each answer must come from
@@ -3471,6 +3664,10 @@ static const struct Subtest Subtests[] = {
   {"hc-registry-shared-page", TestRegistrySharedPage, 0, NULL, NULL, 0},
   {"hc-add-from-signal-handler", TestAddFromSignalHandler, 0, NULL, NULL, 0},
   {"fault-after-iretq", TestFaultAfterIretq, 0, NULL, NULL, 0},
+  {"rv-callf32-xfer-then-fault", TestRvCallf32Xfer, 0, NULL, NULL, 0},
+  {"rv-callf64-xfer-then-fault", TestRvCallf64Xfer, 0, NULL, NULL, 0},
+  {"rv-iretq-xfer-then-fault", TestRvIretqXfer, 0, NULL, NULL, 0},
+  {"rv-same-block-and-next", TestRvSameBlockAndNext, 0, NULL, NULL, 0},
   {"hc-registry-sites-threads", TestRegistrySitesThreads, 0, NULL, NULL, 0},
   {"hc-multiblock-branch", TestMultiblockBranch, 0, NULL, NULL, 0},
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
@@ -3507,6 +3704,7 @@ static const struct Subtest Subtests[] = {
   {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
   {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
+  {"hc-undo-record-cleared-on-entry", TestUndoRecordClearedOnEntry, 0, NULL, NULL, 0},
   {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
   {"hc-registry-add-out-of-memory", TestRegistryAddOutOfMemory, 0, NULL, NULL, 0},
   {"hc-assertion-takes-no-lock", TestAssertionTakesNoLock, 0, NULL, NULL, 0},

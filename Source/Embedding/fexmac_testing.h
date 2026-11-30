@@ -140,6 +140,10 @@ FEXMAC_EXPORT void fexmac_testing_fail_registry_allocations(int count);
  * in a release build (they used to take the lock and keep it). */
 FEXMAC_EXPORT fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size);
 
+/* Leaves an undo record (rsp only) set in the thread's state, as a stopped instruction
+ * before round 5's fix could (for the tests that set_state and run entry clear it). */
+FEXMAC_EXPORT void fexmac_testing_plant_undo_record(fexmac_thread* thread, uint64_t rsp);
+
 /* 1 if the library and core were built with assertions (-DENABLE_ASSERTIONS=ON). */
 FEXMAC_EXPORT int fexmac_testing_assertions_enabled(void);
 
