@@ -145,11 +145,27 @@ namespace {
   // Every host thread that runs guest code or creates threads needs the core
   // allocator's per-thread state. Initialising it again is harmless; this just avoids
   // the call on every run.
+  //
+  // The heap is given back when the host thread exits: the first review of round 5 (D4)
+  // found every host thread that had used the library leaving its allocator heap behind
+  // (with its 256 MB spans, about 1 GB of reserved address space each), until thread
+  // creation failed after some 128,000 host threads. The core allocator (rpmalloc) has a
+  // pthread key destructor for this, but on macOS it runs after the thread's
+  // thread-local variables are torn down, so it no longer finds the heap (measured: it
+  // saw the default heap every time). A C++ thread_local's destructor runs before that.
+  struct AllocatorThreadState {
+    bool Initialized {};
+    ~AllocatorThreadState() {
+      if (Initialized) {
+        FEXCore::Allocator::FinalizeThread();
+      }
+    }
+  };
   void InitializeAllocatorForThisThread() {
-    static thread_local bool Initialized {};
-    if (!Initialized) {
+    static thread_local AllocatorThreadState State;
+    if (!State.Initialized) {
       FEXCore::Allocator::InitializeThread();
-      Initialized = true;
+      State.Initialized = true;
     }
   }
 
@@ -1813,6 +1829,10 @@ fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_context* context, in
 
 void fexmac_testing_set_block_placement(int remainder) {
   FEXCore::ArchHelpers::Arm64::SetBlockPlacementForTesting(remainder);
+}
+
+void fexmac_testing_fail_lookup_caches(int count) {
+  FEXCore::Context::SetLookupCacheFailuresForTesting(count);
 }
 
 void fexmac_testing_backpatch_counts(uint64_t* made, uint64_t* reused, uint64_t* emulated) {
