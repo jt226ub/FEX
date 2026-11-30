@@ -1603,11 +1603,17 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
   // A fault on a back-patch stub's access (ArchHelpers/Arm64.cpp: a misaligned ordered
   // access is run from a 16-byte stub outside its block once it has faulted) is handled
   // as the fault of the access the stub stands for: same registers, same address, and
-  // that pc is in its block, where the guest state is found. Put back if not handled.
+  // that pc is in its block, where the guest state is found. Put back if not handled AND
+  // the context was left as it was: a fault handed to the embedder (DeliverToEmbedder)
+  // also returns 0, with the context made to return into the library's resume trampoline,
+  // which must stay (round 5 integration: putting the pc back there left the thread in the
+  // middle of its block, marked as in the embedder's handler for good).
   const uint64_t InterruptedPC = Context->uc_mcontext->__ss.__pc;
+  uint64_t HandledPC = InterruptedPC;
   if (Kind.Kind == fexmac::FaultKind::Access && Thread->CTX->IsAddressInCodeBuffer(Thread, InterruptedPC)) {
     if (const auto Site = FEXCore::ArchHelpers::Arm64::BackPatchStubSite(Thread, InterruptedPC)) {
       Context->uc_mcontext->__ss.__pc = *Site;
+      HandledPC = *Site;
     }
   }
   int Handled = 0;
@@ -1629,7 +1635,7 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
       Handled = 1;
     }
   }
-  if (!Handled) {
+  if (!Handled && Context->uc_mcontext->__ss.__pc == HandledPC) {
     Context->uc_mcontext->__ss.__pc = InterruptedPC;
   }
 
