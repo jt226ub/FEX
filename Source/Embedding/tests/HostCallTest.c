@@ -2697,6 +2697,53 @@ static void* RunArgsMain(void* Arg) {
   return NULL;
 }
 
+/* fault-after-iretq: an iretq (which saves an undo record: rsp and flags from before it,
+ * for a fault in its stack reads) that succeeds, then a page fault in a later block, in an
+ * instruction with no undo record of its own: the state at that fault must be the real
+ * one (rsp and flags as iretq left them). The record used to be cleared by code emitted
+ * after iretq's block exit, which never runs (and which an assertion build rejects: "Didn't
+ * have a block exit IR op as its last instruction"), so the stale record replaced rsp and
+ * the flags at the next fault. Round 5 (the second review's assertion build). */
+static void TestFaultAfterIretq(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 cf"); /* iretq */
+  A.At = 0x100;
+  const uint64_t Next = Here(&A);
+  Bytes(&A, "48 8b 03"); /* mov rax, [rbx]: rbx points to inaccessible memory */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_x86_state S = GetState(Thread);
+  const uint64_t Frame = M.StackTop - 0x200;
+  const uint64_t NewRsp = M.StackTop - 0x80;
+  uint64_t* F = (uint64_t*)(uintptr_t)Frame;
+  F[0] = Next;
+  F[1] = S.cs;
+  F[2] = 0x247; /* CF, PF, ZF, IF: different from the flags before the iretq */
+  F[3] = NewRsp;
+  F[4] = S.ss;
+  S.rip = Start;
+  S.gpr[RSP] = Frame;
+  S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+  S.rflags = 0x202;
+  SetState(Thread, &S);
+  const fexmac_stop Stop = Run(Thread);
+  const fexmac_x86_state After = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == Next, "a fault at the load: stop %s, rip 0x%" PRIx64 " (0x%" PRIx64 " wanted)",
+        StopName(Stop.reason), After.rip, Next);
+  Check(After.gpr[RSP] == NewRsp, "rsp at the fault 0x%" PRIx64 ", iretq's 0x%" PRIx64 " wanted (0x%" PRIx64 ": from before the iretq)",
+        After.gpr[RSP], NewRsp, Frame);
+  Check((After.rflags & 0xC5) == 0x45, "flags at the fault 0x%" PRIx64 ": CF, PF, ZF as iretq set them wanted", After.rflags);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 /* hc-add-from-signal-handler: a signal handler that interrupts a host thread while it runs
  * guest code (not in a host function or a system call callback) and calls
  * fexmac_host_call_add or _remove gets FEXMAC_ERROR_BUSY, without taking any lock: the
@@ -3418,6 +3465,7 @@ static const struct Subtest Subtests[] = {
   {"hc-register-translated", TestRegisterTranslated, 0, NULL, NULL, 0},
   {"hc-registry-shared-page", TestRegistrySharedPage, 0, NULL, NULL, 0},
   {"hc-add-from-signal-handler", TestAddFromSignalHandler, 0, NULL, NULL, 0},
+  {"fault-after-iretq", TestFaultAfterIretq, 0, NULL, NULL, 0},
   {"hc-registry-sites-threads", TestRegistrySitesThreads, 0, NULL, NULL, 0},
   {"hc-multiblock-branch", TestMultiblockBranch, 0, NULL, NULL, 0},
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
