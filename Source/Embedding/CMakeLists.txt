@@ -139,7 +139,7 @@ target_link_libraries(fexmac_hook_test PRIVATE fexmac_testing)
 
 # The round 4 library tests (floating-point mode at the boundary, CPU count, protections
 # after destroy, cache identity, mixed pages and the cache), linked like fexmac_c_test.
-add_executable(fexmac_library_test tests/LibraryTest.c tests/FPModeTest.c tests/CPUCountTest.c tests/DestroyProtTest.c tests/CacheIdentityTest.c tests/MixedPageCacheTest.c tests/SentSignalTest.c tests/TestSupport.c)
+add_executable(fexmac_library_test tests/LibraryTest.c tests/FPModeTest.c tests/CPUCountTest.c tests/DestroyProtTest.c tests/CacheIdentityTest.c tests/MixedPageCacheTest.c tests/SentSignalTest.c tests/SentStormTest.c tests/TestSupport.c)
 set_target_properties(fexmac_library_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_include_directories(fexmac_library_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_library_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)

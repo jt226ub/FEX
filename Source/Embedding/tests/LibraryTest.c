@@ -21,6 +21,8 @@ extern const struct Subtest MixedPageSubtests[];
 extern const size_t MixedPageSubtestCount;
 extern const struct Subtest SentSignalSubtests[];
 extern const size_t SentSignalSubtestCount;
+extern const struct Subtest SentStormSubtests[];
+extern const size_t SentStormSubtestCount;
 
 int main(int argc, char** argv) {
   const struct {
@@ -33,6 +35,7 @@ int main(int argc, char** argv) {
     {CacheIdentitySubtests, CacheIdentitySubtestCount},
     {MixedPageSubtests, MixedPageSubtestCount},
     {SentSignalSubtests, SentSignalSubtestCount},
+    {SentStormSubtests, SentStormSubtestCount},
   };
   size_t Total = 0;
   for (size_t i = 0; i < sizeof(Groups) / sizeof(Groups[0]); ++i) {
