@@ -1691,6 +1691,27 @@ names.
   in the key. Test: `fexmac_library_test cache-identity-*` (compiled 0 across binaries
   with one identity, everything without one or with another library build; failed
   before).
+## Found in round 5 (macos/wp-r5-checks)
+
+- **Fixed: the state at a fault after a successful `iretq` or far call was wrong** (since
+  round 4's undo records): the record's clear was emitted after the instruction's block
+  exit and never ran, so the next fault in an instruction without a record of its own took
+  rsp and the flags from the stale record. Every block exit now clears a set record first
+  (`fexmac_hostcall_test fault-after-iretq`, which failed before; code-cache port revision
+  13). Found from the second registry review's assertion build, whose IR validation
+  rejected the block.
+- **Fixed: an assertions-enabled build (`-DENABLE_ASSERTIONS=ON`) died in the suite** (also
+  on `macos/v1`; release builds were not affected): `and` on memory in byte and word form
+  passed an 8- or 16-bit size to `_And`; the masked store of `maskmovq` (64 bits) hit a
+  128-bit-only assertion; a block that translates no instruction (an unsupported one, a clean
+  stop on macOS) left the decoder's buffer owned. With these, and the undo-record fix, the
+  whole suite passes under assertions (round 5 report, 1c-1d, "Follow-up 3").
+- **Fixed: host-call registry** (the round 5 follow-ups to 1c): translation looks points up
+  without a lock; registrations that run out of memory are refused with
+  `FEXMAC_ERROR_OUT_OF_MEMORY`; changes from a signal handler interrupting guest code are
+  refused with `FEXMAC_ERROR_BUSY`; the core's checks that the invalidation lock is held no
+  longer take it in a release build.
+
 ## Found in round 4 (all fixed in round 4)
 
 - **Fixed: code on a host page with mixed protections could run
