@@ -183,135 +183,6 @@ static void TestLiftDuringGuestProtect(void) {
   fexmac_context_destroy(HookContext);
 }
 
-/* A stop request made at the moment a thread finishes a store to write-protected code
- * (between the library's making the interrupt page writable again and its looking at the
- * requests) must not be lost: the run must stop with FEXMAC_STOP_REQUESTED, not run to its
- * end. Before round 5 the requests were read first and the page made writable after,
- * which lost a request made in between. */
-static fexmac_thread* FinishThread;
-static _Atomic int FinishFired;
-static void FinishHook(fexmac_thread* Thread) {
-  if (Thread == FinishThread && !atomic_exchange(&FinishFired, 1)) {
-    fexmac_thread_request_stop(Thread);
-  }
-}
-static void TestRequestDuringCodeWriteFinish(void) {
-  uint8_t* Code = MapGuestMemory(2 * P16K);
-  uint8_t* Stack = MapGuestMemory(0x10000);
-  uint8_t* Slot = Code + 0x1000;
-  Slot[0] = 0xB8;
-  memset(Slot + 1, 0, 4);
-  Slot[5] = 0xC3;
-  /* mov rdi, slot; call rdi (translates the slot: the page is write-protected);
-   * mov byte [rdi+1], 7 (one code write); mov ecx, 100000000; loop: dec rcx; jnz loop; hlt
-   * After the one code write nothing else protects the interrupt page: a lost request is
-   * never answered and the loop runs to its hlt. */
-  uint8_t* P = Code;
-  *P++ = 0x48;
-  *P++ = 0xBF;
-  const uint64_t S = (uint64_t)(uintptr_t)Slot;
-  memcpy(P, &S, 8);
-  P += 8;
-  const uint8_t Body[] = {0xFF, 0xD7, 0xC6, 0x47, 0x01, 0x07, 0xB9, 0x00, 0xE1, 0xF5, 0x05, 0x48, 0xFF, 0xC9, 0x75, 0xFB, 0xF4};
-  memcpy(P, Body, sizeof(Body));
-  fexmac_install_fault_handlers();
-  HookContext = CreateContext(NULL, NULL);
-  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Code, 2 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
-  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Stack, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  FinishThread = CreateThreadAt(HookContext, (uint64_t)(uintptr_t)Code, (uint64_t)(uintptr_t)Stack + 0x8000);
-  fexmac_testing_set_finish_code_write_hook(FinishHook);
-  const fexmac_stop Stop = Run(FinishThread);
-  fexmac_testing_set_finish_code_write_hook(NULL);
-  const fexmac_x86_state St = GetState(FinishThread);
-  printf("  stop %d at code + %#llx (the instruction after the code write is at + 0x10), rcx %llu (100,000,000 if the loop ran)\n", Stop.reason,
-         (unsigned long long)(Stop.instruction_address - (uint64_t)(uintptr_t)Code), (unsigned long long)St.gpr[RCX]);
-  Check(atomic_load(&FinishFired), "the request was made while the code write finished");
-  Check(Stop.reason == FEXMAC_STOP_REQUESTED, "the run stopped for the request (it was not lost)");
-  fexmac_thread_destroy(FinishThread);
-  fexmac_context_destroy(HookContext);
-}
-
-
-/* A context's second guest thread converts its write-protected code to byte checks
- * (EnterMultiThreadedSMC) while the first thread rewrites its own code in a loop. The
- * hook holds the conversion for 50 ms after the pages are marked and before their
- * translations are discarded: if the page were writable then (the order before the
- * fix), the first thread's stores would no longer fault and it would call the slot's old
- * translation, still in its lookup cache: stale iterations. Required: none. */
-static volatile uint64_t* ConvertSum;
-static uint64_t ConvertSumBefore, ConvertSumAfter;
-static void ConvertHook(void) {
-  ConvertSumBefore = *ConvertSum;
-  usleep(50000);
-  ConvertSumAfter = *ConvertSum;
-}
-static fexmac_thread* ConvertThread;
-static fexmac_stop ConvertStop;
-static void* ConvertRunner(void* Arg) {
-  (void)Arg;
-  ConvertStop = Run(ConvertThread);
-  return NULL;
-}
-static void TestSMCConversionWhileWriting(void) {
-  uint8_t* Code = MapGuestMemory(2 * P16K);
-  uint8_t* Data = MapGuestMemory(P16K);
-  uint8_t* Stack = MapGuestMemory(0x10000);
-  uint8_t* Slot = Code + 0x1000;
-  Slot[0] = 0xB8; /* mov eax, imm32; ret */
-  memset(Slot + 1, 0, 4);
-  Slot[5] = 0xC3;
-  enum { Iterations = 1500 };
-  /* mov rdi, slot; mov rsi, data; mov ecx, N
-   * loop: (delay); mov [rdi+1], cl; call rdi; add [rsi], rax; cmp al, cl; je ok;
-   * inc qword [rsi+8]; ok: dec rcx; jnz loop; hlt */
-  uint8_t* P = Code;
-  const uint64_t S = (uint64_t)(uintptr_t)Slot, D = (uint64_t)(uintptr_t)Data;
-  *P++ = 0x48, *P++ = 0xBF, memcpy(P, &S, 8), P += 8;
-  *P++ = 0x48, *P++ = 0xBE, memcpy(P, &D, 8), P += 8;
-  const uint32_t N = Iterations;
-  *P++ = 0xB9, memcpy(P, &N, 4), P += 4;
-  /* Before each store a delay loop (mov edx, imm32; d: dec edx; jnz d), so that the
-   * thread is mostly running translated code, not handling its code write, when the
-   * conversion starts (mov edx, 2,000,000: about 1 ms). */
-  const uint8_t Loop[] = {0xBA, 0x80, 0x84, 0x1E, 0x00, 0xFF, 0xCA, 0x75, 0xFC, 0x88, 0x4F, 0x01, 0xFF, 0xD7, 0x48, 0x01, 0x06,
-                          0x38, 0xC8, 0x74, 0x04, 0x48, 0xFF, 0x46, 0x08, 0x48, 0xFF, 0xC9, 0x75, 0xE2, 0xF4};
-  memcpy(P, Loop, sizeof(Loop));
-  fexmac_install_fault_handlers();
-  HookContext = CreateContext(NULL, NULL);
-  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Code, 2 * P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
-  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Data, P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  fexmac_memory_map(HookContext, (uint64_t)(uintptr_t)Stack, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  ConvertThread = CreateThreadAt(HookContext, (uint64_t)(uintptr_t)Code, (uint64_t)(uintptr_t)Stack + 0x8000);
-  pthread_t T;
-  pthread_create(&T, NULL, ConvertRunner, NULL);
-  const uint64_t Start = NowNs();
-  while (fexmac_memory_code_write_count(HookContext) < 100 && NowNs() - Start < 10000000000ull) {
-    usleep(100);
-  }
-  ConvertSum = (volatile uint64_t*)Data;
-  fexmac_testing_set_smc_convert_hook(ConvertHook);
-  fexmac_thread* Second = NULL;
-  fexmac_thread_create(HookContext, &Second);
-  fexmac_testing_set_smc_convert_hook(NULL);
-  pthread_join(T, NULL);
-  uint64_t Sum, Bad;
-  memcpy(&Sum, Data, 8);
-  memcpy(&Bad, Data + 8, 8);
-  uint64_t Expected = 0;
-  for (uint64_t C = Iterations; C > 0; --C) {
-    Expected += C & 0xFF;
-  }
-  printf("  the guest's sum moved by %llu while the conversion was held\n", (unsigned long long)(ConvertSumAfter - ConvertSumBefore));
-  printf("  stop %d, %llu stale iterations, sum %llu (x86 %llu), code writes %llu\n", ConvertStop.reason, (unsigned long long)Bad,
-         (unsigned long long)Sum, (unsigned long long)Expected, (unsigned long long)fexmac_memory_code_write_count(HookContext));
-  Check(ConvertStop.reason == FEXMAC_STOP_HALT && Bad == 0 && Sum == Expected,
-        "the writing thread saw each of its own writes while its pages moved to byte checks");
-  fexmac_thread_destroy(Second);
-  fexmac_thread_destroy(ConvertThread);
-  fexmac_context_destroy(HookContext);
-}
-
-
 /* Adopted from the first review of round 5, item 1b (its StaleHook.c): a lift of a
  * write-watch is held (apply hook, 200 ms) after the limit bits are cleared and before its
  * mprotect, while the guest stores to the page; the guest's faults meanwhile are stale and
@@ -798,24 +669,151 @@ static void TestF6LiftDuringReport(void) {
   fexmac_context_destroy(HookContext);
 }
 
-/* The safe-point wait of a page's move to byte checks (ReleaseSMCChecked): thread B runs a
- * block translated without checks from page P that stores into its own next instruction,
- * after a store to a watched data page whose fault the embedder's handler holds for up to
- * 100 ms. Meanwhile thread A writes P as code, which moves P to byte checks. A thread in the
- * embedder's fault handler is executing translated code: the move must wait for it before P
- * becomes writable, so B's own store then still faults and is seen. Without the wait P was
- * writable at once, B's store did not fault and B ran the old next instruction. */
+/* Fifth pass. What takes the library's code write protection off a page, and when
+ * (Memory.cpp, ReleaseCodeProtection). Thread B runs ONE block translated without checks from
+ * page P: a misaligned locked add on a data page (an alignment fault that the library emulates
+ * and returns from into the same block), then a store into its own next instruction. The fault
+ * hook holds B inside the library's handler, in the middle of that block, for up to 100 ms or
+ * until P is writable. Meanwhile:
+ *  mode 0: thread A writes P as code: P moves to byte checks, and A must WAIT for B's safe
+ *          point before P becomes writable;
+ *  mode 1: the embedder changes P's registration (fexmac_memory_protect, as for a guest
+ *          mprotect): the call must NOT wait (it returns while B is held) and P must STAY
+ *          write-protected;
+ *  mode 2: the embedder opens a write window on P: fexmac_memory_write_begin must wait.
+ * In every mode B's store into its own code must then fault and be seen (x86: 7). A build
+ * that takes the protection off without waiting (PASS5_MUTANT=release-no-wait) gives 0. */
 static uint8_t *SPCode, *SPData, *SPWatch;
 static fexmac_context* SPContext;
-static _Atomic int SPInHandler, SPHandled;
+static _Atomic int SPInHandler, SPHandled, SPSawWritable;
 static struct sigaction SPPrevious[2];
-static void SPHandler(int Signal, siginfo_t* Info, void* Context) {
-  if ((uint8_t*)Info->si_addr >= SPWatch && (uint8_t*)Info->si_addr < SPWatch + P16K) {
-    atomic_store(&SPInHandler, 1);
+static void SPFaultHook(void* Address) {
+  if ((uint8_t*)Address >= SPData && (uint8_t*)Address < SPData + P16K && !atomic_exchange(&SPInHandler, 1)) {
     const uint64_t T0 = NowNs();
     while (HostProt(U(SPCode)) != 3 && NowNs() - T0 < 100000000ull) {
       usleep(100);
     }
+    atomic_store(&SPSawWritable, HostProt(U(SPCode)) == 3);
+    atomic_store(&SPHandled, 1);
+  }
+}
+static void ApplyMutant(void) {
+  const char* M = getenv("PASS5_MUTANT");
+  if (!M) {
+    return;
+  }
+  if (!strcmp(M, "release-no-wait")) fexmac_testing_break_release(1);
+  if (!strcmp(M, "embedder-fault-waited-for")) fexmac_testing_no_safe_point_for_embedder_faults(1);
+  if (!strcmp(M, "embedder-fault-mid-block")) fexmac_testing_no_safe_point_for_embedder_faults(2);
+  if (!strcmp(M, "no-code-write-recheck")) fexmac_testing_no_code_write_recheck(1);
+  if (!strcmp(M, "no-refusal-reclassification")) fexmac_testing_no_code_write_recheck(2);
+}
+static void SafePointCase(int Mode) {
+  ApplyMutant();
+  SPCode = MapGuestMemory(P16K);
+  SPData = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x20000);
+  /* B (one block): mov rsi, data; mov rcx, data + 0x80c; mov eax, 1; lock add [rcx], rax
+   *    (crosses 16 bytes: held in the fault hook); mov byte [rip+1], 7 -> imm8 of the next
+   *    instruction;  next: mov al, 0; mov [rsi], al; hlt */
+  uint8_t* P = SPCode;
+  uint8_t* B = P;
+  PutMovImm64(&P, RSI, U(SPData));
+  PutMovImm64(&P, RCX, U(SPData) + 0x80C);
+  const uint8_t B1[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x48, 0x01, 0x01, 0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0xB0, 0x00, 0x88, 0x06, 0xF4};
+  PutBytes(&P, B1, sizeof(B1));
+  /* A: mov rsi, data; mov rdi, code + 0x800; spin: cmp qword [rsi+8], 0; je spin;
+   *    mov byte [rdi], 0x90; hlt */
+  P = SPCode + 0x400;
+  uint8_t* AEntry = P;
+  PutMovImm64(&P, RSI, U(SPData));
+  PutMovImm64(&P, RDI, U(SPCode) + 0x800);
+  const uint8_t A1[] = {0x48, 0x83, 0x7E, 0x08, 0x00, 0x74, 0xF9, 0xC6, 0x07, 0x90, 0xF4};
+  PutBytes(&P, A1, sizeof(A1));
+  fexmac_install_fault_handlers();
+  SPContext = HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(SPData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  struct HookRunner RB = {.Thread = CreateThreadAt(HookContext, U(B), U(Stack) + 0x8000)};
+  struct HookRunner RA = {.Thread = CreateThreadAt(HookContext, U(AEntry), U(Stack) + 0x18000)};
+  if (Mode == 0) {
+    pthread_create(&RA.Host, NULL, HookRun, &RA);
+    usleep(20000);
+  }
+  fexmac_testing_set_fault_hook(SPFaultHook);
+  pthread_create(&RB.Host, NULL, HookRun, &RB);
+  while (!atomic_load(&SPInHandler)) {
+    usleep(100);
+  }
+  const uint64_t T0 = NowNs();
+  int HeldAtReturn = 1;
+  if (Mode == 0) {
+    ((volatile uint64_t*)SPData)[1] = 1; /* A writes P as code now */
+  } else if (Mode == 1) {
+    fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+    HeldAtReturn = !atomic_load(&SPHandled);
+  } else {
+    fexmac_memory_write_begin(HookContext, U(SPCode) + 0x3000, 16);
+    HeldAtReturn = !atomic_load(&SPHandled);
+  }
+  const uint64_t CallNs = NowNs() - T0;
+  pthread_join(RB.Host, NULL);
+  fexmac_testing_set_fault_hook(NULL);
+  if (Mode == 0) {
+    pthread_join(RA.Host, NULL);
+  } else {
+    RA.Stop.reason = FEXMAC_STOP_HALT;
+  }
+  const uint8_t Got = ((volatile uint8_t*)SPData)[0];
+  printf("  B's next instruction gave %u (x86 7); stops %d, %d; code writes %llu; the call took %.3f ms, B still held at its return: %d; "
+         "P writable while B was held: %d\n",
+         Got, RB.Stop.reason, RA.Stop.reason, (unsigned long long)fexmac_memory_code_write_count(HookContext), CallNs / 1e6, HeldAtReturn,
+         atomic_load(&SPSawWritable));
+  Check(RB.Stop.reason == FEXMAC_STOP_HALT && RA.Stop.reason == FEXMAC_STOP_HALT && Got == 7 && !atomic_load(&SPSawWritable),
+        "%s: the page stays write-protected while a thread is inside a translation of it, and that thread's store to its own code is seen",
+        Mode == 0 ? "a code write moving P to byte checks" : Mode == 1 ? "a registration change of P" : "an embedder write window on P");
+  if (Mode == 1) {
+    Check(HeldAtReturn, "the registration change returned while the other thread was still inside its block (it does not wait)");
+  }
+  if (Mode == 2) {
+    Check(!HeldAtReturn, "the write window opened only after the other thread left its block (it waits)");
+    fexmac_memory_write_end(HookContext, U(SPCode) + 0x3000, 16);
+  }
+  fexmac_thread_destroy(RA.Thread);
+  fexmac_thread_destroy(RB.Thread);
+  fexmac_context_destroy(HookContext);
+}
+static void TestSMCMoveWaitsForSafePoints(void) {
+  SafePointCase(0);
+}
+static void TestProtectKeepsProtection(void) {
+  SafePointCase(1);
+}
+static void TestWriteWindowWaitsForSafePoints(void) {
+  SafePointCase(2);
+}
+
+/* Fifth pass. A guest thread whose fault is in the EMBEDDER's handler (a write-watch) is at a
+ * safe point: nothing waits for it, and it looks its code up again when the handler returns.
+ * Thread B runs one block from page P: a store to a watched data page, then a store into its
+ * own next instruction. The embedder's handler holds B for up to 100 ms or until P is
+ * writable. Thread A writes P as code meanwhile (mode 0), or the embedder opens a write
+ * window on P (mode 1). Required: the handler sees P writable (nobody waited for B), and B's
+ * store into its own code is still seen (7): B re-entered through the dispatcher and runs a
+ * translation that checks its bytes. PASS5_MUTANT=embedder-fault-waited-for: B counts as
+ * inside translated code (the handler times out: not seen writable).
+ * PASS5_MUTANT=embedder-fault-mid-block: B is not waited for but returns into its old block
+ * (0). */
+static void SPHandler(int Signal, siginfo_t* Info, void* Context) {
+  if ((uint8_t*)Info->si_addr >= SPWatch && (uint8_t*)Info->si_addr < SPWatch + P16K) {
+    atomic_store(&SPInHandler, 1);
+    Shared[1] = (uint32_t)fexmac_fault_access(Signal, Info, Context);
+    const uint64_t T0 = NowNs();
+    while (HostProt(U(SPCode)) != 3 && NowNs() - T0 < 100000000ull) {
+      usleep(100);
+    }
+    atomic_store(&SPSawWritable, HostProt(U(SPCode)) == 3);
     atomic_store(&SPHandled, 1);
     fexmac_memory_limit(SPContext, U(SPWatch), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
     return;
@@ -827,7 +825,8 @@ static void SPHandler(int Signal, siginfo_t* Info, void* Context) {
     signal(Signal, SIG_DFL);
   }
 }
-static void SafePointCase(int Mode) {
+static void EmbedderFaultCase(int Mode) {
+  ApplyMutant();
   struct sigaction Action;
   memset(&Action, 0, sizeof(Action));
   Action.sa_sigaction = SPHandler;
@@ -839,16 +838,13 @@ static void SafePointCase(int Mode) {
   SPWatch = MapGuestMemory(P16K);
   uint8_t* Stack = MapGuestMemory(0x20000);
   /* B (one block): mov rsi, data; mov rdx, watch; mov qword [rdx], 1 (held in the handler);
-   *    mov byte [rip+1], 7  -> imm8 of the next instruction;  next: mov al, 0; mov [rsi], al; hlt
-   * (mov byte [rip+disp32], imm8 = c6 05 disp32 imm8; disp 1 reaches the imm8 of b0 00.) */
+   *    mov byte [rip+1], 7; next: mov al, 0; mov [rsi], al; hlt */
   uint8_t* P = SPCode;
   uint8_t* B = P;
   PutMovImm64(&P, RSI, U(SPData));
   PutMovImm64(&P, RDX, U(SPWatch));
   const uint8_t B1[] = {0x48, 0xC7, 0x02, 0x01, 0x00, 0x00, 0x00, 0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0xB0, 0x00, 0x88, 0x06, 0xF4};
   PutBytes(&P, B1, sizeof(B1));
-  /* A: mov rsi, data; mov rdi, code + 0x800; spin: cmp qword [rsi+8], 0; je spin;
-   *    mov byte [rdi], 0x90; hlt */
   P = SPCode + 0x400;
   uint8_t* AEntry = P;
   PutMovImm64(&P, RSI, U(SPData));
@@ -863,10 +859,8 @@ static void SafePointCase(int Mode) {
   fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   struct HookRunner RB = {.Thread = CreateThreadAt(HookContext, U(B), U(Stack) + 0x8000)};
   struct HookRunner RA = {.Thread = CreateThreadAt(HookContext, U(AEntry), U(Stack) + 0x18000)};
-  /* Only for a code write by A (mode 0): A's later translations would otherwise protect P
-   * again (protection before the read) and hide a missing wait in the other modes. */
   if (Mode == 0) {
-    pthread_create(&RA.Host, NULL, HookRun, &RA); /* translates A's code: P write-protected */
+    pthread_create(&RA.Host, NULL, HookRun, &RA);
     usleep(20000);
   }
   fexmac_memory_limit(HookContext, U(SPWatch), P16K, FEXMAC_PROT_READ);
@@ -875,150 +869,36 @@ static void SafePointCase(int Mode) {
     usleep(100);
   }
   if (Mode == 0) {
-    ((volatile uint64_t*)SPData)[1] = 1; /* A writes P as code now */
-  } else if (Mode == 1) {
-    /* The embedder changes P's registration (as for a guest mprotect): the library's write
-     * protection of P ends. */
-    fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
     ((volatile uint64_t*)SPData)[1] = 1;
   } else {
-    /* The embedder opens a write window on P. */
     fexmac_memory_write_begin(HookContext, U(SPCode) + 0x3000, 16);
-    ((volatile uint64_t*)SPData)[1] = 1;
   }
   pthread_join(RB.Host, NULL);
   if (Mode == 0) {
     pthread_join(RA.Host, NULL);
   } else {
     RA.Stop.reason = FEXMAC_STOP_HALT;
-  }
-  const uint8_t Got = ((volatile uint8_t*)SPData)[0];
-  printf("  B's next instruction gave %u (x86 7); stops %d, %d; code writes %llu\n", Got, RB.Stop.reason, RA.Stop.reason,
-         (unsigned long long)fexmac_memory_code_write_count(HookContext));
-  Check(RB.Stop.reason == FEXMAC_STOP_HALT && RA.Stop.reason == FEXMAC_STOP_HALT && Got == 7,
-        "%s: a thread inside the embedder's fault handler is waited for before the page becomes writable",
-        Mode == 0 ? "a code write moving P to byte checks" : Mode == 1 ? "a registration change of P" : "an embedder write window on P");
-  if (Mode == 2) {
     fexmac_memory_write_end(HookContext, U(SPCode) + 0x3000, 16);
   }
+  const uint8_t Got = ((volatile uint8_t*)SPData)[0];
+  uint64_t Watched;
+  memcpy(&Watched, SPWatch, 8);
+  printf("  B's next instruction gave %u (x86 7); stops %d, %d; the handler saw P writable: %d; fexmac_fault_access in the handler: %u; "
+         "the watched store: %llu\n",
+         Got, RB.Stop.reason, RA.Stop.reason, atomic_load(&SPSawWritable), Shared[1], (unsigned long long)Watched);
+  Check(atomic_load(&SPSawWritable), "nobody waited for the thread inside the embedder's fault handler");
+  Check(RB.Stop.reason == FEXMAC_STOP_HALT && RA.Stop.reason == FEXMAC_STOP_HALT && Got == 7 && Watched == 1,
+        "that thread completed its watched store and then saw its own store into its code (it looked its code up again)");
+  Check(Shared[1] == FEXMAC_ACCESS_WRITE, "fexmac_fault_access names the write in the embedder's handler (got %u)", Shared[1]);
   fexmac_thread_destroy(RA.Thread);
   fexmac_thread_destroy(RB.Thread);
   fexmac_context_destroy(HookContext);
 }
-static void TestSMCMoveWaitsForSafePoints(void) {
-  SafePointCase(0);
+static void TestEmbedderFaultSafePointCodeWrite(void) {
+  EmbedderFaultCase(0);
 }
-static void TestProtectWaitsForSafePoints(void) {
-  SafePointCase(1);
-}
-static void TestWriteWindowWaitsForSafePoints(void) {
-  SafePointCase(2);
-}
-
-/* F7: the one-thread code-write window decided and opened under one hold of the thread
- * lock. The decided hook, inside the locks, starts a helper that creates a second guest
- * thread B and runs it on page P (a store into its own next instruction, after a store to
- * a watched page whose handler waits for the window); the window hook lets B run 100 ms.
- * With the decision and the window under two holds B was created in between: thread
- * creation saw no window, B translated P without checks before the window, and its own
- * store in the window went unseen. Required: B sees its store. */
-static uint8_t *F7Code, *F7Data, *F7Watch;
-static fexmac_context* F7Context;
-static _Atomic int F7Decided, F7WindowOpen, F7BDone;
-static uint8_t* F7BEntry;
-static uint8_t* F7Stack;
-static fexmac_stop F7BStop;
-static struct sigaction F7Previous[2];
-static void F7Handler(int Signal, siginfo_t* Info, void* Context) {
-  if ((uint8_t*)Info->si_addr >= F7Watch && (uint8_t*)Info->si_addr < F7Watch + P16K) {
-    const uint64_t T0 = NowNs();
-    while (!atomic_load(&F7WindowOpen) && NowNs() - T0 < 200000000ull) {
-      usleep(100);
-    }
-    fexmac_memory_limit(F7Context, U(F7Watch), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-    return;
-  }
-  struct sigaction* Previous = &F7Previous[Signal == SIGBUS];
-  if (Previous->sa_flags & SA_SIGINFO) {
-    Previous->sa_sigaction(Signal, Info, Context);
-  } else {
-    signal(Signal, SIG_DFL);
-  }
-}
-static void* F7Helper(void* Arg) {
-  (void)Arg;
-  fexmac_thread* B = NULL;
-  fexmac_thread_create(F7Context, &B);
-  fexmac_x86_state St = GetState(B);
-  St.rip = U(F7BEntry);
-  St.gpr[RSP] = U(F7Stack) + 0x18000;
-  SetState(B, &St);
-  F7BStop = Run(B);
-  atomic_store(&F7BDone, 1);
-  return NULL;
-}
-static pthread_t F7HelperThread;
-static void F7DecidedHook(uint64_t HostPage) {
-  if (HostPage == U(F7Code) && !atomic_exchange(&F7Decided, 1)) {
-    pthread_create(&F7HelperThread, NULL, F7Helper, NULL);
-    usleep(50000);
-  }
-}
-static void F7WindowHook(uint64_t HostPage) {
-  if (HostPage == U(F7Code) && atomic_load(&F7Decided)) {
-    atomic_store(&F7WindowOpen, 1);
-    const uint64_t T0 = NowNs();
-    while (!atomic_load(&F7BDone) && NowNs() - T0 < 200000000ull) {
-      usleep(100);
-    }
-  }
-}
-static void TestF7WindowAndThreadCreation(void) {
-  struct sigaction Action;
-  memset(&Action, 0, sizeof(Action));
-  Action.sa_sigaction = F7Handler;
-  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
-  sigaction(SIGSEGV, &Action, &F7Previous[0]);
-  sigaction(SIGBUS, &Action, &F7Previous[1]);
-  F7Code = MapGuestMemory(P16K);
-  F7Data = MapGuestMemory(P16K);
-  F7Watch = MapGuestMemory(P16K);
-  F7Stack = MapGuestMemory(0x20000);
-  /* B as in the safe-point test: watched store, then a store into its next instruction. */
-  uint8_t* P = F7Code + 0x400;
-  F7BEntry = P;
-  PutMovImm64(&P, RSI, U(F7Data));
-  PutMovImm64(&P, RDX, U(F7Watch));
-  const uint8_t B1[] = {0x48, 0xC7, 0x02, 0x01, 0x00, 0x00, 0x00, 0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0xB0, 0x00, 0x88, 0x06, 0xF4};
-  PutBytes(&P, B1, sizeof(B1));
-  /* A: call B's code once? No: A translates its own code on P (P write-protected), then
-   *    mov byte [code + 0x800], 0x90 (a code write: one thread, the window); hlt */
-  P = F7Code;
-  uint8_t* AEntry = P;
-  PutMovImm64(&P, RDI, U(F7Code) + 0x800);
-  const uint8_t A1[] = {0xC6, 0x07, 0x90, 0xF4};
-  PutBytes(&P, A1, sizeof(A1));
-  fexmac_install_fault_handlers();
-  F7Context = HookContext = CreateContext(NULL, NULL);
-  fexmac_memory_map(HookContext, U(F7Code), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
-  fexmac_memory_map(HookContext, U(F7Data), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  fexmac_memory_map(HookContext, U(F7Watch), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  fexmac_memory_map(HookContext, U(F7Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
-  fexmac_memory_limit(HookContext, U(F7Watch), P16K, FEXMAC_PROT_READ);
-  fexmac_thread* A = CreateThreadAt(HookContext, U(AEntry), U(F7Stack) + 0x8000);
-  fexmac_testing_set_code_write_hooks(F7DecidedHook, F7WindowHook);
-  const fexmac_stop SA = Run(A);
-  fexmac_testing_set_code_write_hooks(NULL, NULL);
-  if (atomic_load(&F7Decided)) {
-    pthread_join(F7HelperThread, NULL);
-  }
-  const uint8_t Got = ((volatile uint8_t*)F7Data)[0];
-  printf("  decided %d, window %d; A stop %d, B stop %d; B's next instruction gave %u (x86 7)\n", atomic_load(&F7Decided),
-         atomic_load(&F7WindowOpen), SA.reason, F7BStop.reason, Got);
-  Check(atomic_load(&F7Decided), "the window was chosen with one thread");
-  Check(F7BStop.reason == FEXMAC_STOP_HALT && Got == 7, "a thread created while the window was being opened sees its own code write");
-  fexmac_thread_destroy(A);
-  fexmac_context_destroy(HookContext);
+static void TestEmbedderFaultSafePointWindow(void) {
+  EmbedderFaultCase(1);
 }
 
 
@@ -1042,6 +922,7 @@ static void G6Hook(void* Address) {
   }
 }
 static void TestF6CodeProtectionDuringClassification(void) {
+  ApplyMutant();
   G6Code = MapGuestMemory(P16K);
   G6Page = MapGuestMemory(P16K);
   G6Data = MapGuestMemory(P16K);
@@ -1089,8 +970,6 @@ static void TestF6CodeProtectionDuringClassification(void) {
 }
 
 static const struct Subtest Subtests[] = {
-  {"mc-hook-request-during-code-write-finish", TestRequestDuringCodeWriteFinish, 0, NULL, NULL, 0},
-  {"mc-hook-smc-conversion-while-writing", TestSMCConversionWhileWriting, 0, NULL, NULL, 0},
   {"mc-hook-stale-fault-during-lift", TestStaleFaultDuringLift, 0, NULL, NULL, 0},
   {"mc-hook-range-before-count", TestRangeBeforeCount, 0, NULL, NULL, 0},
   {"mc-hook-late-limit-handed-on", TestLateLimitHandedOn, 0, NULL, NULL, 0},
@@ -1100,9 +979,10 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-f6-lift-during-report", TestF6LiftDuringReport, 0, NULL, NULL, 0},
   {"mc-hook-f6-code-protection-during-classification", TestF6CodeProtectionDuringClassification, 0, NULL, NULL, 0},
   {"mc-hook-smc-move-waits-for-safe-points", TestSMCMoveWaitsForSafePoints, 0, NULL, NULL, 0},
-  {"mc-hook-protect-waits-for-safe-points", TestProtectWaitsForSafePoints, 0, NULL, NULL, 0},
+  {"mc-hook-protect-keeps-protection-no-wait", TestProtectKeepsProtection, 0, NULL, NULL, 0},
+  {"mc-hook-embedder-fault-safe-point-code-write", TestEmbedderFaultSafePointCodeWrite, 0, NULL, NULL, 0},
+  {"mc-hook-embedder-fault-safe-point-window", TestEmbedderFaultSafePointWindow, 0, NULL, NULL, 0},
   {"mc-hook-write-window-waits-for-safe-points", TestWriteWindowWaitsForSafePoints, 0, NULL, NULL, 0},
-  {"mc-hook-f7-window-and-thread-creation", TestF7WindowAndThreadCreation, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-range-limit-during-unprotect", TestRangeLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},

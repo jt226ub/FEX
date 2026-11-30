@@ -1462,6 +1462,12 @@ void Decoder::AddBranchTarget(uint64_t Target) {
           .NumInstructions = BlockIt->NumInstructions - SplitIdx,
           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
           .BlockStatus = BlockIt->BlockStatus,
+          // The split-off part checks its guest bytes if the block it came from does (round
+          // 5, fifth pass: a loop whose back-edge enters the middle of a block already
+          // decoded lost the checks of its body, so on code that is byte-checked because it
+          // cannot be write-protected, a store into the loop's own later instructions was
+          // not seen; macos/v1 too).
+          .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
         };
 
         if (BlockIt->DataMasks.size()) {

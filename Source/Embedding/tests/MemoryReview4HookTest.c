@@ -72,7 +72,14 @@ static void* RunIt(void* Arg) {
   return NULL;
 }
 
+static void ApplyMutant(void) {
+  const char* M = getenv("PASS5_MUTANT");
+  if (M && !strcmp(M, "no-code-write-recheck")) fexmac_testing_no_code_write_recheck(1);
+  if (M && !strcmp(M, "no-refusal-reclassification")) fexmac_testing_no_code_write_recheck(2);
+  if (M && !strcmp(M, "release-no-wait")) fexmac_testing_break_release(1);
+}
 static void TestAtomicF6(void) {
+  ApplyMutant();
   uint8_t* Code = MapGuestMemory(P16K);
   Page = MapGuestMemory(P16K);
   Data = MapGuestMemory(P16K);
@@ -170,6 +177,7 @@ static void WMarkHook(uint64_t Start, uint64_t Length, void* User) {
   }
 }
 static void TestWindowRace(void) {
+  ApplyMutant();
   uint8_t* Both = MapGuestMemory(2 * P16K);
   WQ = Both;
   WP = Both + P16K;
@@ -247,6 +255,11 @@ static void TestWindowRace(void) {
   fexmac_testing_set_mark_executable_hook(NULL, NULL);
   fexmac_testing_set_post_change_hook(NULL);
   const uint64_t Stale = ((volatile uint64_t*)WData)[1];
+  fexmac_translation_counters Cn;
+  memset(&Cn, 0, sizeof(Cn));
+  Cn.struct_size = sizeof(Cn);
+  fexmac_context_get_counters(WCtx, &Cn);
+  printf("  blocks compiled %llu, byte-checked %llu\n", (unsigned long long)Cn.blocks_compiled, (unsigned long long)Cn.blocks_byte_checked);
   printf("  begin %d; posted %d, mark held %d; X stop %d; stale iterations %llu of 3000000; code writes %llu\n", (int)R, atomic_load(&WPosted),
          atomic_load(&WMarked), RX.Stop.reason, (unsigned long long)Stale, (unsigned long long)fexmac_memory_code_write_count(WCtx));
   Check(atomic_load(&WPosted) && atomic_load(&WMarked), "P was first translated between the begin's move and its window");

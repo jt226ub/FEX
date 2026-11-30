@@ -68,7 +68,9 @@ namespace {
   //    fetch fault in the check).
   // 15: round 5, 1b: a block entry more than 1 MB from its block's header records the
   //    header address PC-relatively (the far form was wrong once the block was copied).
-  constexpr uint32_t PortCacheRevision = 15;
+  // 16: round 5, 1b, fifth pass: a block split off at a backward branch keeps the byte checks
+  //    of the block it came from (code of byte-checked blocks only).
+  constexpr uint32_t PortCacheRevision = 16;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

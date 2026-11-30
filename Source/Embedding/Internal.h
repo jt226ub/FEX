@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <pthread.h>
+#include <set>
 #include <shared_mutex>
 #include <utility>
 
@@ -49,6 +50,7 @@ public:
   // the same answer. Memory.cpp.
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override;
   uint64_t ExecutableRangeEpoch() override;
+  FEXCore::HLE::ExecutableRangeInfo QueryRange(uint64_t Address, bool AlwaysLock);
   // The core reports each guest page it starts translating code from. With SMCCHECKS
   // mtrack and registered memory, the library write-protects the page. Memory.cpp.
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
@@ -81,6 +83,8 @@ void SetCurrentThread(fexmac_thread* Thread);
 // True while this host thread is inside the library's fault handling (fexmac_handle_fault
 // or the library's own signal handler). Logging is diverted to write(2) then.
 bool InFaultHandling();
+// Whether PC is where a fault handed to the embedder resumes (Faults.cpp).
+bool IsEmbedderFaultResume(uint64_t PC);
 
 // Writes a message to standard error with write(2) only. Async-signal-safe.
 void WriteRaw(const char* Message);
@@ -139,14 +143,17 @@ public:
   // The embedder's limit (fexmac_memory_limit): no write, no access.
   static constexpr uint8_t HostLimitNoWrite = 32;
   static constexpr uint8_t HostLimitNoRead = 64;
-  // Self-modifying code on this host page with more than one guest thread (round 5): the
-  // library no longer write-protects it for translated code; every block translated from
-  // it checks its guest bytes before each instruction instead (as SMCCHECKS full does
-  // everywhere). Write protection needs a window in which the page is writable for every
-  // thread while one thread's store runs, and another thread's write to its own code in
-  // that window would go unseen: with the checks, each thread's next instruction from the
-  // page sees every write, its own at once. Set once, never cleared (the context's
-  // lifetime).
+  // The host page was written while it held translated code (a guest store to it, or an
+  // embedder's write window on it; round 5): the library no longer write-protects it for
+  // translated code; every block translated from it checks its guest bytes before each
+  // instruction instead (as SMCCHECKS full does everywhere), so each thread's next
+  // instruction from the page sees every write, its own at once. The same for one guest
+  // thread or many (fifth pass: no code-write window). Set under the invalidation lock held
+  // exclusively; cleared only when the page is released or no guest page of it is writable
+  // any more (its translations are discarded then, and the registration protects it).
+  // While HostCodeProtected is also set the move is in progress: the page is still
+  // write-protected until every thread has passed a safe point (Memory.cpp,
+  // ConvertToChecked).
   static constexpr uint8_t HostSMCChecked = 128;
 
   static constexpr uint64_t GuestPage = 0x1000;
@@ -293,13 +300,11 @@ public:
   // of a host page: host pages whose 4K guest pages do not all agree (relaxed).
   std::atomic<uint64_t> UnenforcedChanges {};
 
-  // Guest threads of the context (fexmac_thread_create/_destroy), read without a lock by
-  // the code-translation queries: with more than one, guest-writable code is checked by
-  // its bytes, not write-protected (HostSMCChecked).
-  std::atomic<uint32_t> GuestThreads {};
-  bool MultiThreadedSMC() const {
-    return GuestThreads.load(std::memory_order_acquire) > 1;
-  }
+  // Host pages translated code was ever read from (MarkGuestExecutableRange). Such a page
+  // may still have a thread inside a translation of it after its translations were
+  // discarded, so when a registration change makes it guest-writable it is write-protected
+  // for code until that is known not to be so (SetGuestMemory). Guarded by Mutex.
+  std::set<uint64_t> EverCode;
 
   // Number of writes to write-protected code handled (statistics, relaxed).
   std::atomic<uint64_t> CodeWriteFaults {};
@@ -504,9 +509,11 @@ struct fexmac_context {
   // ProcessChanges has handled (every translation of their ranges discarded).
   std::atomic<uint64_t> ChangeRequests {};
   // The ChangeRequests value every thread running translated code must have caught up
-  // with before a page moved to byte checks (GuestMemory::HostSMCChecked) may lose its write
-  // protection: the change that discarded its translations without checks (Memory.cpp,
-  // ReleaseSMCChecked).
+  // with before ANY host page may lose the library's code write protection: raised, inside
+  // the locks, by every step that discards translations of a page that stays
+  // write-protected (Memory.cpp: ConvertToChecked, SetGuestMemory, WriteBegin). Whoever
+  // takes the protection off reads it inside the locks and checks it is still the value
+  // the threads were compared with.
   std::atomic<uint64_t> SMCReleaseTarget {};
   std::atomic<uint64_t> ChangesDone {};
   // Every thread handle of the context, newest first, linked through
@@ -563,12 +570,16 @@ struct fexmac_thread {
   std::atomic<uint32_t> Dead {};
   std::atomic<uint32_t> StopCallers {};
 
-  // A guest store to write-protected code is in progress on this thread (Memory.cpp): the
-  // host page it writes, kept writable and unprotected until the store has run, and the
-  // interrupt checks to pass before then (the single-instruction block's entry, then the
-  // next block's). Only this thread touches these.
-  uint64_t PendingCodeWritePage {};
-  uint32_t PendingCodeWriteChecks {};
+  // Set (by this thread's fault handling) while a fault of this thread is in the embedder's
+  // hands (an access its limit refused: Faults.cpp, DeliverToEmbedder). The guest state was
+  // written back first and the signal returns into a trampoline that clears this and passes
+  // a safe point before any guest instruction, so the thread executes no translated code
+  // while it is set and nobody waits for it (WaitForSafePoints). EmbedderFaultPC and
+  // EmbedderFaultWrite: the faulting host instruction's address and kind, for
+  // fexmac_fault_access (the signal context no longer holds them).
+  std::atomic<uint32_t> InEmbedderFault {};
+  uint64_t EmbedderFaultPC {};
+  bool EmbedderFaultWrite {};
 
   // Set by the ordering switch when this thread was running translated code made without
   // ordering; cleared (with Context->OrderingAcksPending lowered) by this thread itself
@@ -647,11 +658,10 @@ void InvalidateLocked(fexmac_context* Context, uint64_t Start, uint64_t Length);
 // invalidation lock.
 uint64_t InvalidationSignalMask();
 
-// Called in ordinary context after the fault handler left translated code because a
-// guest write hit a page the library write-protected for code (Memory.cpp), and once the
-// store has run (or the run ended first).
+// Called in ordinary context, on the storing guest thread, after the fault handler left
+// translated code because a guest write hit a page the library write-protected for code
+// (Memory.cpp).
 void ResolveCodeWrite(fexmac_thread* Thread, uint64_t Address);
-void FinishCodeWrite(fexmac_thread* Thread);
 
 #ifdef FEXMAC_TESTING
 // fexmac_testing_set_mark_executable_hook's hook, called from MarkGuestExecutableRange.
@@ -691,15 +701,14 @@ bool LimitForbids(const GuestMemory& Memory, uint64_t Address, bool Write);
 // stack if any change was announced since its last one. Cheap when there is none.
 void SyncChanges(fexmac_thread* Thread);
 void WaitForSafePoints(fexmac_context* Context, fexmac_thread* Self, uint64_t Target, bool SyncSelf);
+// One look, no waiting: whether every thread of the context other than Self that may be
+// inside translated code has caught up with Target (Library.cpp).
+bool AllPassedSafePoint(fexmac_context* Context, fexmac_thread* Self, uint64_t Target);
 inline bool ChangesPending(fexmac_thread* Thread) {
   return Thread->ChangesSeen.load(std::memory_order_relaxed) != Thread->Context->ChangeRequests.load(std::memory_order_acquire);
 }
 // The thread's call/return stack emptied (Library.cpp). Async-signal-safe.
 void ClearCallRetStack(fexmac_thread* Thread);
-// The context gained its second guest thread: every host page the library write-protects
-// for translated code moves to byte checks, its translations are discarded (Memory.cpp).
-// Ordinary context, no lock held.
-void EnterMultiThreadedSMC(fexmac_context* Context);
 void RaiseSMCReleaseTarget(fexmac_context* Context);
 // The 2.4 entry points' work (Memory.cpp); the exported functions are in Library.cpp.
 fexmac_result NotifyChanged(fexmac_context* Context, uint64_t Address, uint64_t Size);

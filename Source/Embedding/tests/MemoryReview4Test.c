@@ -463,6 +463,133 @@ static int TestLoop(uint64_t Iterations) {
   return 0;
 }
 
+/* ---- jitsim <threads> <functions> <calls> <iterations> [toggle]: a guest that generates code
+ * as a JIT does (fifth pass): one thread writes <functions> small functions one after another
+ * into an RWX heap (64 bytes apart, so 256 share a host page with code that already ran) and
+ * calls each <calls> times; each call loops <iterations> times. With toggle 1 the heap is
+ * R+X and the guest makes it RW before each function and R+X after (a system call each: the
+ * W^X discipline). Reports time, code writes and byte-checked translations. */
+static uint8_t* JHeap;
+static uint64_t JHeapSize;
+static fexmac_context* JContext;
+static fexmac_syscall_action JSyscall(fexmac_thread* Thread, void* User) {
+  (void)User;
+  fexmac_x86_state St = GetState(Thread);
+  fexmac_memory_protect(JContext, A(JHeap), JHeapSize, St.gpr[RAX] == 1 ? (FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) : (FEXMAC_PROT_READ | FEXMAC_PROT_EXEC));
+  return FEXMAC_SYSCALL_RESUME;
+}
+static int TestJitSim(int Threads, uint64_t Functions, uint64_t Calls, uint32_t Iterations, int Toggle) {
+  JHeapSize = (Functions * 64 + P16K - 1) & ~(P16K - 1);
+  JHeap = MapGuestMemory(JHeapSize);
+  uint8_t* Driver = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  /* the function: mov ecx, N; l: add eax, ecx; xor eax, 0x55; dec ecx; jnz l; ret (17 bytes) */
+  uint8_t F[24];
+  memset(F, 0x90, sizeof(F));
+  uint8_t* Q = F;
+  Put(&Q, "b9");
+  Put32(&Q, Iterations);
+  Put(&Q, "01 c8 35 55 00 00 00 ff c9 75 f5 c3");
+  uint64_t W[3];
+  memcpy(W, F, sizeof(W));
+  uint8_t* P = Driver;
+  MovImm(&P, RDI, A(JHeap));
+  MovImm(&P, 12, Functions);
+  uint8_t* Gen = P;
+  if (Toggle) Put(&P, "b8 01 00 00 00 0f 05");
+  MovImm(&P, RAX, W[0]);
+  Put(&P, "48 89 07");
+  MovImm(&P, RAX, W[1]);
+  Put(&P, "48 89 47 08");
+  MovImm(&P, RAX, W[2]);
+  Put(&P, "48 89 47 10");
+  if (Toggle) Put(&P, "b8 02 00 00 00 0f 05");
+  MovImm(&P, 13, Calls);
+  uint8_t* Call = P;
+  Put(&P, "ff d7 49 ff cd 75");
+  *P = (uint8_t)(int8_t)(Call - (P + 1));
+  ++P;
+  Put(&P, "48 83 c7 40 49 ff cc 0f 85");
+  Put32(&P, (uint32_t)(int32_t)(Gen - (P + 4)));
+  Put(&P, "f4");
+  fexmac_install_fault_handlers();
+  JContext = NewContext(JSyscall, NULL);
+  fexmac_memory_map(JContext, A(JHeap), JHeapSize, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (Toggle ? 0 : FEXMAC_PROT_WRITE));
+  fexmac_memory_map(JContext, A(Driver), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(JContext, A(Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread* T = CreateThreadAt(JContext, A(Driver), A(Stack) + 0x8000);
+  fexmac_thread* Extra[8] = {0};
+  for (int i = 1; i < Threads && i < 8; ++i) {
+    fexmac_thread_create(JContext, &Extra[i]);
+  }
+  const uint64_t T0 = NowNs();
+  const fexmac_stop S = Run(T);
+  const uint64_t Ns = NowNs() - T0;
+  fexmac_translation_counters Cn;
+  memset(&Cn, 0, sizeof(Cn));
+  Cn.struct_size = sizeof(Cn);
+  fexmac_context_get_counters(JContext, &Cn);
+  printf("  threads %d, %llu functions x %llu calls x %u iterations, toggle %d: %.3f ms (%.2f ns per loop iteration, all included); code writes %llu; "
+         "blocks compiled %llu, byte-checked %llu\n",
+         Threads, (unsigned long long)Functions, (unsigned long long)Calls, Iterations, Toggle, Ns / 1e6,
+         (double)Ns / ((double)Functions * (double)Calls * Iterations), (unsigned long long)fexmac_memory_code_write_count(JContext),
+         (unsigned long long)Cn.blocks_compiled, (unsigned long long)Cn.blocks_byte_checked);
+  printf("RESULT: %s jitsim\n", S.reason == FEXMAC_STOP_HALT ? "PASS" : "FAIL");
+  return S.reason == FEXMAC_STOP_HALT ? 0 : 1;
+}
+
+/* ---- selfmod <iterations> <shape>: one thread stores into the immediate of its NEXT
+ * instruction every iteration and counts the iterations that ran the old byte (fifth pass).
+ * shape 0: inc dl; mov [rip+1], dl; mov al, imm (straight line, the fourth review's loop);
+ * shape 1: the same with a taken jump between the store and the instruction. */
+static int TestSelfMod(uint32_t Iterations, int Shape) {
+  uint8_t* Code = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  uint8_t* P = Code;
+  if (Shape == 2) {
+    /* as the fourth review's window-race: a spin on [rsi+24] first (rsi = the stack page, set) */
+    Put(&P, "48 83 7e 18 00 74 f9");
+    ((volatile uint64_t*)Stack)[3] = 1;
+  }
+  Put(&P, "b9");
+  Put32(&P, Iterations);
+  Put(&P, "31 db 31 d2");
+  uint8_t* Loop = P;
+  if (Shape != 1) {
+    Put(&P, "fe c2 88 15 01 00 00 00 b0 00 38 d0 74 02 ff c3 ff c9 75");
+  } else {
+    Put(&P, "fe c2 88 15 03 00 00 00 eb 00 b0 00 38 d0 74 02 ff c3 ff c9 75");
+  }
+  *P = (uint8_t)(int8_t)(Loop - (P + 1));
+  ++P;
+  Put(&P, "f4");
+  fexmac_install_fault_handlers();
+  fexmac_context* C = NewContext(NULL, NULL);
+  fexmac_memory_map(C, A(Code), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(C, A(Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread* T = CreateThreadAt(C, A(Code), A(Stack) + 0x8000);
+  fexmac_x86_state St0 = GetState(T);
+  St0.gpr[RSI] = A(Stack);
+  SetState(T, &St0);
+  if (getenv("REV4_WINDOW")) {
+    fexmac_memory_write_begin(C, A(Code) + 0x3000, 16);
+  }
+  const uint64_t T0 = NowNs();
+  const fexmac_stop S = Run(T);
+  const uint64_t Ns = NowNs() - T0;
+  const uint64_t Stale = GetState(T).gpr[RBX];
+  fexmac_translation_counters Cn;
+  memset(&Cn, 0, sizeof(Cn));
+  Cn.struct_size = sizeof(Cn);
+  fexmac_context_get_counters(C, &Cn);
+  printf("  shape %d: %u iterations, %llu stale, %.1f ns/iteration; code writes %llu; blocks compiled %llu, byte-checked %llu\n", Shape, Iterations,
+         (unsigned long long)Stale, (double)Ns / Iterations, (unsigned long long)fexmac_memory_code_write_count(C),
+         (unsigned long long)Cn.blocks_compiled, (unsigned long long)Cn.blocks_byte_checked);
+  const int Ok = S.reason == FEXMAC_STOP_HALT && Stale == 0;
+  printf("RESULT: %s selfmod\n", Ok ? "PASS" : "FAIL");
+  return Ok ? 0 : 1;
+}
+
 static const struct {
   const char* Args;
   const char* Env;
@@ -471,6 +598,9 @@ static const struct {
   {"dead 0", NULL, 30}, {"dead 1", NULL, 30}, {"dead 2", NULL, 30}, {"dead 3", NULL, 30}, {"dead 4", NULL, 30}, {"dead 5", NULL, 30}, {"dead 6", NULL, 30},
   {"crc 0", NULL, 30},  {"crc 1", NULL, 30},  {"farentry 1 3000", NULL, 120}, {"farentry 2 4000", NULL, 120},
   {"storm 1 20000", NULL, 60}, {"storm 2 20000", NULL, 60},
+  {"selfmod 3000 0", NULL, 60}, {"selfmod 3000 1", NULL, 60}, {"selfmod 3000 2", NULL, 60},
+  {"selfmod 3000 0", "REV4_WINDOW=1", 60}, {"selfmod 3000 2", "REV4_WINDOW=1", 60}, {"selfmod 3000 0", "REV_OPT=SMCCHECKS=full", 60},
+  {"jitsim 1 500 10 100", NULL, 60}, {"jitsim 2 500 10 100", NULL, 60}, {"jitsim 1 500 10 100 1", NULL, 60},
 };
 
 static int RunStanding4(const char* Self) {
@@ -509,6 +639,8 @@ int main(int argc, char** argv) {
   if (!strcmp(T, "storm")) return TestStorm(atoi(argv[2]), strtoull(argv[3], 0, 0));
   if (!strcmp(T, "crc")) return TestCrc(atoi(argv[2]));
   if (!strcmp(T, "loop")) return TestLoop(strtoull(argv[2], 0, 0));
+  if (!strcmp(T, "jitsim")) return TestJitSim(atoi(argv[2]), strtoull(argv[3], 0, 0), strtoull(argv[4], 0, 0), (uint32_t)strtoul(argv[5], 0, 0), argc > 6 ? atoi(argv[6]) : 0);
+  if (!strcmp(T, "selfmod")) return TestSelfMod((uint32_t)strtoul(argv[2], 0, 0), argc > 3 ? atoi(argv[3]) : 0);
   if (!strcmp(T, "wb"))return TestWriteBeginCost(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   fprintf(stderr, "unknown test\n");
   return 2;

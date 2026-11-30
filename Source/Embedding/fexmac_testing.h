@@ -134,18 +134,6 @@ FEXMAC_EXPORT void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page
 /* A deliberately broken protocol, to show the ownership test can fail: the page lock is
  * not taken (the computation and the mprotect of two appliers may interleave). */
 FEXMAC_EXPORT void fexmac_testing_apply_without_page_lock(int enable);
-/* Called (NULL to stop) where a thread, after a store to write-protected code has run as
- * a single instruction, gives its interrupt fault page its write access back: between
- * making it writable and looking at the requests. The hook may make a request (as
- * another thread or a signal handler would at that moment). */
-FEXMAC_EXPORT void fexmac_testing_set_finish_code_write_hook(void (*hook)(fexmac_thread* thread));
-
-/* Called inside the conversion of a context's write-protected code pages to byte checks
- * when its second guest thread is created (Memory.cpp, EnterMultiThreadedSMC), after the
- * pages are marked and before their translations are discarded, with the library's locks
- * held. NULL removes it. */
-FEXMAC_EXPORT void fexmac_testing_set_smc_convert_hook(void (*hook)(void));
-
 /* Called inside fexmac_memory_changed's announcement (Memory.cpp, PostChange) before the
  * range is stored and the count that publishes it is raised; may call the library
  * (fexmac_memory_changed_wait, say). NULL removes it. */
@@ -170,11 +158,27 @@ FEXMAC_EXPORT void fexmac_testing_set_not_code_protected_hook(void (*hook)(void*
  * instruction (QueryGuestExecutableRange's answer): 1 yes, 0 no. */
 FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t address);
 
-/* The one-thread code-write window (Memory.cpp, ResolveCodeWrite): decided is called once
- * the window was chosen, with the library's locks held (it may start other threads but not
- * wait for them to enter the library); window after the window opened, with no lock held,
- * on the writing thread, before its store runs. NULL removes them. */
-FEXMAC_EXPORT void fexmac_testing_set_code_write_hooks(void (*decided)(uint64_t host_page), void (*window)(uint64_t host_page));
+/* Fifth pass. Called (NULL to stop) by the one function that takes the library's code write
+ * protection off a page (Memory.cpp, ReleaseCodeProtection) each time it is about to compare
+ * the threads with the target, with no lock held; waiting is 1 when the caller waits for safe
+ * points (a guest code write, a write window), 0 for the single look of a registration
+ * change. */
+FEXMAC_EXPORT void fexmac_testing_set_release_hook(void (*hook)(int waiting));
+
+/* Called (NULL to stop) in the library's write to the guest stack for a guest call
+ * (HostCall.inl, WriteGuestStack) between its look at the registration and its copy. */
+FEXMAC_EXPORT void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64_t address));
+
+/* Deliberately wrong builds, to show the tests can fail. no_safe_point_for_embedder_faults:
+ * mode 1, a thread whose fault is in the embedder's handler is left in the middle of its
+ * block and counts as inside translated code (waited for, as before the fifth pass); mode 2,
+ * it is left there and NOT waited for. no_code_write_recheck: the final classification of a
+ * refused, allowed access does not ask whether the page was write-protected for code
+ * meanwhile. break_release: the code write protection is taken off without waiting for, or
+ * looking at, the other threads. */
+FEXMAC_EXPORT void fexmac_testing_no_safe_point_for_embedder_faults(int mode);
+FEXMAC_EXPORT void fexmac_testing_no_code_write_recheck(int mode); /* 2: nor whether the page's protection changed */
+FEXMAC_EXPORT void fexmac_testing_break_release(int enable);
 
 #ifdef __cplusplus
 }

@@ -436,6 +436,9 @@ namespace {
 
 #ifdef FEXMAC_TESTING
   std::atomic<void (*)()> TestInvalidationHook {};
+  // fexmac_testing_set_write_guest_stack_hook: in WriteGuestStack (HostCall.inl) between its
+  // look at the registration and its copy.
+  std::atomic<void (*)(uint64_t)> TestWriteGuestStackHook {};
   // Called where the core reports guest code it starts executing: in CompileBlock after
   // compiling and before storing to the code cache.
   std::atomic<void (*)(uint64_t, uint64_t, void*)> TestMarkHook {};
@@ -758,28 +761,39 @@ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState
   Invalidate(Context, Thread, Start, Length);
 }
 
-// Until every thread of the context that is running translated code, other than Self, has
-// caught up with ChangeRequests value Target (SyncChanges at a safe point). With SyncSelf,
-// Self (a guest thread in ordinary context) catches up itself on every round, so that
-// two threads waiting for each other this way both make progress.
+// Whether every thread of the context other than Self that may be INSIDE TRANSLATED CODE has
+// caught up with ChangeRequests value Target (SyncChanges at a safe point). A thread is not
+// inside translated code, and passes a safe point before its next guest instruction, when it
+// is not in a run, is in its system call callback or a host function, or has a fault in the
+// embedder's hands (InEmbedderFault: its state was written back and it resumes through a
+// trampoline that syncs, Faults.cpp). The caller published Target (inside the invalidation
+// lock) before this looks, and the flags are read under the registry lock or are sequentially
+// consistent, so a thread seen outside translated code here sees Target when it comes back.
+bool AllPassedSafePoint(fexmac_context* Context, fexmac_thread* Self, uint64_t Target) {
+  std::lock_guard Registry {RegistryMutex};
+  std::lock_guard ThreadsLock {Context->ThreadsMutex};
+  for (auto* Thread : Context->Threads) {
+    if (Thread != Self && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+        Thread->InEmbedderFault.load(std::memory_order_seq_cst) == 0 && Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Until AllPassedSafePoint. With SyncSelf, Self (a guest thread in ordinary context) catches
+// up itself on every round, so that two threads waiting for each other this way both make
+// progress. Holds no lock while it waits. WHO MAY CALL THIS (docs/macOS-foreign-memory-
+// design.md, "What waits for what"): a guest thread resolving its own store to protected
+// code (it left translated code by a fault and holds nothing), fexmac_memory_changed_wait,
+// and fexmac_memory_write_begin for the first window on a page write-protected for code.
+// Nothing else, and never with a library lock held.
 void WaitForSafePoints(fexmac_context* Context, fexmac_thread* Self, uint64_t Target, bool SyncSelf) {
   for (unsigned Round = 0;; ++Round) {
     if (SyncSelf) {
       SyncChanges(Self);
     }
-    bool Waiting = false;
-    {
-      std::lock_guard Registry {RegistryMutex};
-      std::lock_guard ThreadsLock {Context->ThreadsMutex};
-      for (auto* Thread : Context->Threads) {
-        if (Thread != Self && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
-            Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
-          Waiting = true;
-          break;
-        }
-      }
-    }
-    if (!Waiting) {
+    if (AllPassedSafePoint(Context, Self, Target)) {
       return;
     }
     if (Round < 64) {
@@ -1380,13 +1394,6 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
     std::lock_guard RegistryLock {RegistryMutex};
     LiveThreads.insert(Thread);
   }
-  // The second guest thread: guest-writable code is checked by its bytes from now on
-  // (Memory.cpp, GuestMemory::HostSMCChecked).
-  const bool Second = context->Memory.GuestThreads.fetch_add(1, std::memory_order_acq_rel) == 1;
-  context->Memory.RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
-  if (Second) {
-    EnterMultiThreadedSMC(context);
-  }
   *out_thread = Thread;
   return FEXMAC_OK;
 }
@@ -1429,8 +1436,6 @@ fexmac_result fexmac_thread_destroy(fexmac_thread* thread) {
     // threads for ever in one context grows by that much each time.
     Context->DeadThreads.push_back(thread);
   }
-  Context->Memory.GuestThreads.fetch_sub(1, std::memory_order_acq_rel);
-  Context->Memory.RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
   thread->Levels.clear();
   thread->Levels.shrink_to_fit();
   thread->CallDepth.store(0, std::memory_order_relaxed);
@@ -1645,9 +1650,6 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     BarrierIntoHostCode(thread->Context);
     LeaveGuestFPMode(thread);
     FEXCore::CPUID::SetHostThreadVirtualCPU(0);
-    // The run can end (a guest fault, a stop) before a store to write-protected code
-    // that was being single-stepped reached the next block.
-    FinishCodeWrite(thread);
     if (!thread->Levels.empty()) {
       thread->Levels.back().Active = false;
       if (thread->PendingStop.reason == FEXMAC_STOP_RETURNED) {
@@ -2030,6 +2032,10 @@ void fexmac_testing_break_ordering_switch(uint32_t flags) {
 
 uint64_t fexmac_testing_callret_sp(fexmac_thread* thread) {
   return thread ? thread->Thread->CurrentFrame->State.callret_sp : 0;
+}
+
+void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64_t address)) {
+  fexmac::TestWriteGuestStackHook.store(hook);
 }
 
 void fexmac_testing_set_mark_executable_hook(void (*hook)(uint64_t start, uint64_t length, void* user_data), void* user_data) {
