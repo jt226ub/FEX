@@ -166,6 +166,17 @@ FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t 
  * before the locks are taken to take the protection off. */
 FEXMAC_EXPORT void fexmac_testing_set_release_hook(void (*hook)(int waiting));
 
+/* Guest code at and above `address` reads as not executable to the translator (0: off): a
+ * fetch then fails at a chosen byte, also in the middle of an instruction, as it does when a
+ * page becomes inaccessible between two of the translator's reads. */
+FEXMAC_EXPORT void fexmac_testing_set_fetch_end(fexmac_context* context, uint64_t address);
+
+/* Discards the translations of the host pages of [address, address + size) through the
+ * library's one locked-discard routine (Memory.cpp, WithCodeLocked) WITHOUT announcing it, as
+ * a caller that forgot to would: the routine itself must then ask every thread for a safe
+ * point when a page of the range is write-protected for code. */
+FEXMAC_EXPORT void fexmac_testing_discard_translations(fexmac_context* context, uint64_t address, uint64_t size);
+
 /* Called (NULL to stop) in the library's write to the guest stack for a guest call
  * (HostCall.inl, WriteGuestStack) between its look at the registration and its copy. */
 FEXMAC_EXPORT void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64_t address));

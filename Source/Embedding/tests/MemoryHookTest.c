@@ -1212,6 +1212,39 @@ static void TestQueryWaitsForAppliedProtection(void) {
   fexmac_context_destroy(HookContext);
 }
 
+/* Fifth review: the address of an instruction fetch fault. The translator reads guest code
+ * byte by byte; when a byte in the MIDDLE of an instruction cannot be fetched (the page was
+ * made inaccessible between two reads: here the test's fetch end), the fault address must be
+ * x86's, the first byte of the instruction in the page that could not be fetched from: the
+ * instruction's address (case 0: it reported rip+1), or the start of the next page for an
+ * instruction that straddles into it (case 1, unchanged). */
+static void TestFetchFaultAddress(void) {
+  uint8_t* Code = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x10000);
+  const uint8_t Mov[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4}; /* mov eax, 1; hlt */
+  memcpy(Code + 0x100, Mov, sizeof(Mov));
+  memcpy(Code + 0x1000 - 2, Mov, sizeof(Mov)); /* straddles the 4K boundary after 2 bytes */
+  fexmac_install_fault_handlers();
+  HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, U(Code), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(Stack), 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  const uint64_t Rip[2] = {U(Code) + 0x100, U(Code) + 0x1000 - 2};
+  const uint64_t End[2] = {Rip[0] + 1, U(Code) + 0x1000 + 1};
+  const uint64_t Want[2] = {Rip[0], U(Code) + 0x1000};
+  for (int Case = 0; Case < 2; ++Case) {
+    fexmac_thread* T = CreateThreadAt(HookContext, Rip[Case], U(Stack) + 0x8000);
+    fexmac_testing_set_fetch_end(HookContext, End[Case]);
+    const fexmac_stop S = Run(T);
+    fexmac_testing_set_fetch_end(HookContext, 0);
+    printf("  case %d: stop %d at %#llx, fault %#llx (x86 %#llx), access %u\n", Case, S.reason, (unsigned long long)S.instruction_address,
+           (unsigned long long)S.fault_address, (unsigned long long)Want[Case], S.access);
+    Check(S.reason == FEXMAC_STOP_GUEST_FAULT && S.access == FEXMAC_ACCESS_EXECUTE && S.instruction_address == Rip[Case] && S.fault_address == Want[Case],
+          "case %d: a fetch fault at the instruction, its address the first byte in the page that could not be fetched from", Case);
+    fexmac_thread_destroy(T);
+  }
+  fexmac_context_destroy(HookContext);
+}
+
 static const struct Subtest Subtests[] = {
   {"mc-hook-stale-fault-during-lift", TestStaleFaultDuringLift, 0, NULL, NULL, 0},
   {"mc-hook-range-before-count", TestRangeBeforeCount, 0, NULL, NULL, 0},
@@ -1232,6 +1265,7 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-write-window-waits-for-safe-points", TestWriteWindowWaitsForSafePoints, 0, NULL, NULL, 0},
   {"mc-hook-guest-stack-write-races-protection", TestGuestStackWriteRacesProtection, 0, NULL, NULL, 0},
   {"mc-hook-release-after-later-discard", TestReleaseAfterLaterDiscard, 0, NULL, NULL, 0},
+  {"mc-hook-fetch-fault-address", TestFetchFaultAddress, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-range-limit-during-unprotect", TestRangeLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},

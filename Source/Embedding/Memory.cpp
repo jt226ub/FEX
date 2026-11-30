@@ -906,14 +906,19 @@ fexmac_result WriteBegin(fexmac_context* Context, uint64_t Address, uint64_t Siz
     // changed: discarded, and every thread looks its code up again.
     WithCodeLocked(Context, true, [&](uint64_t& Start, uint64_t& End) {
       auto& Memory = Context->Memory;
+      // An end without its begin (no window is open on a page of the range) is refused and
+      // CHANGES NOTHING (the fifth review: it returned the error and still discarded the
+      // range's translations).
+      for (uint64_t HostPage = RangeStart; HostPage < RangeEnd; HostPage += GuestMemory::HostPage) {
+        if (!Memory.Writers.contains(HostPage)) {
+          Result = FEXMAC_ERROR_INVALID_ARGUMENT;
+          return;
+        }
+      }
       Start = RangeStart;
       End = RangeEnd;
       for (uint64_t HostPage = Start; HostPage < End; HostPage += GuestMemory::HostPage) {
         auto It = Memory.Writers.find(HostPage);
-        if (It == Memory.Writers.end()) {
-          Result = FEXMAC_ERROR_INVALID_ARGUMENT;
-          continue;
-        }
         if (--It->second == 0) {
           Memory.Writers.erase(It);
         }
@@ -1003,7 +1008,25 @@ uint64_t SyscallHandler::ExecutableRangeEpoch() {
   return Context->Memory.RangeEpoch.load(std::memory_order_seq_cst);
 }
 
+#ifdef FEXMAC_TESTING
+// fexmac_testing_set_fetch_end: guest code at and above this address reads as not
+// executable to the translator (0: off), so that a fetch can fail at a chosen BYTE.
+std::atomic<uint64_t> TestFetchEnd {};
+#endif
+
 FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) {
+#ifdef FEXMAC_TESTING
+  if (const uint64_t End = TestFetchEnd.load()) {
+    if (Address >= End) {
+      return {0, 0, false};
+    }
+    auto Info = QueryRange(Address, false);
+    if (Info.Size != 0 && Info.Base + Info.Size > End) {
+      Info.Size = End - Info.Base;
+    }
+    return Info;
+  }
+#endif
   return QueryRange(Address, false);
 }
 
@@ -1641,6 +1664,19 @@ extern "C" void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context*
 
 extern "C" void fexmac_testing_set_release_hook(void (*hook)(int waiting)) {
   fexmac::TestReleaseHook.store(hook);
+}
+
+extern "C" void fexmac_testing_discard_translations(fexmac_context* context, uint64_t address, uint64_t size) {
+  using fexmac::GuestMemory;
+  fexmac::WithCodeLocked(context, true, [&](uint64_t& Start, uint64_t& End) {
+    Start = address & ~(GuestMemory::HostPage - 1);
+    End = (address + size + GuestMemory::HostPage - 1) & ~(GuestMemory::HostPage - 1);
+  });
+}
+
+extern "C" void fexmac_testing_set_fetch_end(fexmac_context* context, uint64_t address) {
+  fexmac::TestFetchEnd.store(address);
+  context->Memory.RangeEpoch.fetch_add(1, std::memory_order_seq_cst);
 }
 
 extern "C" void fexmac_testing_always_move_to_checks(int enable) {

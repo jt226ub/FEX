@@ -291,8 +291,20 @@ namespace {
     // The only page fault the core raises itself is an instruction fetch from memory
     // QueryGuestExecutableRange says is not executable (NoExecOrPartialOp), at the first
     // byte it could not read. Describe it from the registered memory, as for data.
+    // The address reported is x86's: the processor fetches an instruction page by page, so
+    // the fault address is the first byte of the instruction that lies in the page it could
+    // not fetch from: the instruction's own address, or the start of the next page for an
+    // instruction that straddles into it. The translator reads byte by byte, and a page
+    // made inaccessible between two of its reads (an embedder's raw mprotect) gave the
+    // address of a byte in the MIDDLE of the instruction (round 5, fifth review: rip+1,
+    // about one run in 200 of mc-smc-checked-fetch-protnone).
     if (Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF && !Fault.Untranslatable) {
-      DescribePageFault(Thread->Context, &Stop, Fault.FaultAddress, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
+      const uint64_t Rip = Frame->State.rip;
+      uint64_t Address = Fault.FaultAddress;
+      if (Address > Rip && Address - Rip < 16) {
+        Address = std::max(Rip, Address & ~(GuestMemory::GuestPage - 1));
+      }
+      DescribePageFault(Thread->Context, &Stop, Address, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
     }
     Thread->PendingStop = Stop;
     LeaveDispatcher(Thread, Frame);

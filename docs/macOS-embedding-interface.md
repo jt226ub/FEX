@@ -776,7 +776,10 @@ running; a registration change never waits and keeps the protection instead; a t
 whose fault goes to the embedder's handler is put at a safe point first; a refused,
 allowed access is classified in one place for the ordinary and the misaligned-atomic path
 (F6, R4-2); a byte check's fault is recognised by the host instruction (F2) and its state
-is exact (F3); a block split at a backward branch keeps its checks. A fault on an allowed
+is exact (F3) and its address is x86's (the first byte of the instruction in the page that
+could not be fetched from, never a byte in its middle); a block split at a branch into its
+middle keeps its checks; `fexmac_memory_write_end` without its begin changes nothing; after
+a `siglongjmp` out of a limit-fault handler the guest thread is lost (busy for good). A fault on an allowed
 access is not reported while other threads keep changing THAT page's protection (each
 change runs it again; stop requests are still answered): an embedder that churns the limit
 of a page the guest faults on delays the report for as long as it churns (F5).

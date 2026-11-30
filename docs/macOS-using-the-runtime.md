@@ -207,6 +207,18 @@ Details: the reference, "Host calls and guest calls".
   code cannot run.
 - **16K pages.** Guest software assumes 4K. Protection finer than 16K cannot always be
   enforced; the library tells you when it cannot (`FEXMAC_DONE_UNENFORCED`).
+- **Self-modifying code and layout decide the speed.** Full speed: guest segments aligned
+  to 16K, code registered read-execute where the guest does not write it, and no guest
+  store to a 16K page while it holds translated code. A guest that writes a page that
+  holds code (a JIT keeping its code read-write-execute, a self-relocating image, code and
+  data sharing a page) gets that page's code checked byte by byte from then on, 1.4 to 6
+  times slower, for as long as the guest may write the page; it gets full speed back when
+  it makes the page non-writable. A guest that drops execute permission while it rewrites
+  code (read-write, then read-execute) pays nothing. `fexmac_translation_counters.
+  blocks_byte_checked` and `fexmac_memory_code_write_count` tell you which case you are in.
+- **Your fault handler for a limit must not change the signal context,** and leaving it
+  with `siglongjmp` loses the guest thread for good (`fexmac.h`, "Guest accesses the limit
+  refuses"). With way 2, offer every fault to `fexmac_handle_fault` before taking a lock.
 - **One context per process.**
 - **Floating-point mode.** Your callbacks and host functions run in your own
   floating-point mode (FPCR and the sticky FPSR flags), never the guest's. A handler you

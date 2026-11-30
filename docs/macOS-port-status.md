@@ -1905,6 +1905,32 @@ byte checks made them writable before discarding their translations (a stale win
 a thread running translated code), and translating a byte-checked block was quadratic in
 its length (0.6 s for 6,000 instructions).
 
+## Found by the fourth and fifth reviews of round 5, item 1b, and by the fifth pass (fixed in round 5)
+
+R4-1: `fexmac_memory_map`, `_protect`, `_unmap` and `_write_begin` waited for every guest
+thread's safe point and deadlocked against a thread in the embedder's fault handler that
+needed a lock the caller held (now: registration changes never wait and keep the page
+write-protected instead; a thread whose fault goes to the embedder is put at a safe point
+first and nothing waits for it); R4-3: a write window decided and opened in two holds of
+the locks; R4-2: an allowed misaligned atomic store reported as a guest fault; R4-5: the
+library's own write to the guest stack raced a first translation from that page. Found by
+the fifth pass, in the core and on `macos/v1` too: a block SPLIT at a branch into its
+middle (backward: a loop with a prologue; forward: a later block jumping into an earlier
+one) lost its byte checks, so on every byte-checked page a store into such a block's own
+later instructions was not seen (3,000 of 3,000 iterations stale; cache port revision 16).
+The one-thread code-write window is gone: one rule for any number of threads. Fifth
+review: an unmatched `fexmac_memory_write_end` returned an error and still discarded
+translations (now it changes nothing); an instruction fetch fault could report the address
+of a byte in the MIDDLE of the instruction when the page became inaccessible between two
+of the translator's reads (about one run in 200 of `mc-smc-checked-fetch-protnone`; now
+x86's address: the first byte of the instruction in the page that could not be fetched
+from). The model, the invariant, every path and what waits for what:
+`docs/macOS-foreign-memory-design.md`. Tests: `fexmac_memory_review4_test`,
+`fexmac_memory_review4_hook_test`, `fexmac_memory_review5_test` (split shapes 0 to 4 on
+mixed and RWX pages, 884 crossing stores into a watched page, registration changes under
+a running thread), `fexmac_memory_review5_hook_test`, `fexmac_memory_ownership_churn_test`,
+and the `mc-hook-*` tests named in the design document.
+
 ## Found by the third review of round 5, item 1b (fixed in round 5)
 
 F1: with several threads a guest-writable page was write-protected only after its first
@@ -1933,6 +1959,21 @@ pinned by tests; E7/E8: test fixes and coverage. The `ExitFunctionLink` fix also
 the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test linkrace`).
 
 ## Known limits
+
+- **What gives a guest full speed, and what self-modifying guests pay (round 5).** Full
+  speed needs three things of the guest's layout and behaviour: (1) segments aligned to 16K
+  host pages, so that no host page holds both code and memory the guest writes; (2) code
+  registered read-execute wherever the guest does not write it; (3) no store to a host page
+  while it holds translated code. Check it with `fexmac_context_get_counters`
+  (`blocks_byte_checked`) and `fexmac_memory_code_write_count`: both zero means nothing is
+  paid. Otherwise: code on a host page shared with guest-writable memory, and code on a
+  page that was written while it held code, is checked byte by byte before every
+  instruction, 1.4 to 6 times slower (tight loops most; measured 2.2 to 2.5 times on hot
+  loops), for as long as the guest may write the page; the store that moves a page there
+  costs one fault and, with other guest threads running, a wait for their next safe point.
+  A guest that makes code read-write WITHOUT execute, rewrites it and makes it read-execute
+  again pays nothing; one that makes it read-write-execute pays about 60 µs per change
+  while other threads run. See "Open items" for the remedy not yet built.
 
 - **Guest memory changed behind the library's back (round 4, G0; round 5, fexmac 2.4):**
   an embedder that changes registered memory itself announces it
@@ -2116,6 +2157,60 @@ a 32-bit offset also with REX.W (AMD's behaviour under an Intel CPUID), and `o32
 pops 64-bit values ("Known upstream behaviour, not macOS failures").
 
 ## Open items
+
+Round 5, item 1b (figures from the fifth review, M6 at load 11 to 20, and the fifth pass at
+load 2 to 4; none of these is a correctness defect):
+
+- **A code page written once stays byte-checked while the guest can still write it.** A
+  guest store to a page that holds translated code moves that 16K host page to byte checks
+  (the only sound answer with several threads, and since the fifth pass the rule for one
+  thread too), and nothing moves it back short of the guest making the page non-writable.
+  Hot loops on such a page run 2.2 to 2.5 times slower than on `macos/v1`: a loop on a page
+  patched once (a relocation) 1.35 ns per iteration → 3.2 to 3.4 ns (`fexmac_memory_review5_test
+  patchonce 20000000 1`); long-running generated code 177 to 197 ms → 424 to 442 ms with one
+  thread or two (`fexmac_memory_review4_test jitsim 1 2000 100 1000`). The earlier tip of
+  this round looked cheaper only because of the split-block defect (112 to 118 ms: unsound).
+  Who pays: packed or self-relocating images, managed-code JITs that keep code read-write-
+  execute, hot-patching. PROPOSED REMEDY (not built): move a checked page BACK to write
+  protection after a quiet period.
+  - *Why it is sound at any time:* it only narrows the page's protection. Setting the
+    protection mark and applying it (as the translator does before it reads a page) is
+    allowed in any state; translations that check their bytes stay valid under write
+    protection; the next store to the page faults and moves it to byte checks again by the
+    existing path. `ReleaseCodeProtection`'s rule is not involved (that rule is for taking
+    protection OFF).
+  - *What "quiet" is measured by:* per host page, a count of translations made from the
+    page (and of safe points the translating thread passes) since the page's last byte-check
+    MISMATCH (the core reports one through `InvalidateGuestCodeRange`, the only sign of a
+    write to a checked page that actually changed code) and since its last move to byte
+    checks; a store to DATA on the page is invisible while it is checked, so the first
+    return to write protection is also the test of whether the page is still written: if a
+    store faults soon after, the page's threshold doubles (bounded), so a page that is
+    written all the time stays checked and one written once gets its speed back.
+  - *What happens to its checked translations:* they keep running (correct, slow). To give
+    the speed back they must be discarded, which needs the invalidation lock exclusively:
+    do it at the same moment as the return to protection, from a safe point of the thread
+    that noticed the page is quiet (as announced changes are processed), not from inside a
+    translation, which holds the lock shared. A hot loop that never leaves its block still
+    passes the back-edge check, so a request to resync reaches it.
+  - *What must be decided:* the thresholds (N translations, the doubling bound), and whether
+    a page with an open write window or a limit is ever returned (no).
+- **A real guest fault can be reported late under unrelated announcements.** With 8 host
+  threads announcing changes (`fexmac_memory_changed`) to an UNRELATED page, a guest fault
+  that must be reported (a raw `PROT_NONE`, a read past the end of a mapped file) was
+  reported up to about 2.7 s late (3.2 s on the earlier tip; often under 1 s; the review's
+  `livelock <0|1> 2` with `REV_CHURNERS=8`): each announcement allows the faulting
+  instruction two more runs. Unrelated LIMIT churn delays it by at most 21 ms. Churn of the
+  faulting page's own limit delays the report for as long as it lasts, by design
+  (documented in the interface document).
+- **Translation is 2 to 3% slower than `macos/v1` with one thread** (one block per
+  translation, guest-writable code registered: 0.903 → 0.933 µs per block at load 2 to 4;
+  2% with eight threads; within noise with nothing registered), and nobody has located it.
+  The fifth pass removed the lock from the range query without effect on a quiet machine.
+- **Cost figures for byte-checked configurations** in this document and the benchmark
+  document predate the split-block fix and are too low (a short set: the 4K-aligned guest
+  at the library default 1.44 to 1.51 → 1.55 to 1.61 against detection off). To be measured
+  again by the gate; the 16K-aligned guest is not affected.
 
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:

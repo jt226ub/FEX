@@ -1082,7 +1082,9 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_unmap(fexmac_context* context, uint64_
 /* The registered guest protection of the page holding `address`, and whether it is
  * mapped (out values may be NULL). */
 FEXMAC_EXPORT fexmac_result fexmac_memory_query(fexmac_context* context, uint64_t address, uint32_t* prot, int* mapped);
-/* See "Writes by the embedder". Calls must pair up with the same range; they nest. */
+/* See "Writes by the embedder". Calls must pair up with the same range; they nest. An end
+ * for a range with a host page on which no window is open returns
+ * FEXMAC_ERROR_INVALID_ARGUMENT and changes nothing. */
 FEXMAC_EXPORT fexmac_result fexmac_memory_write_begin(fexmac_context* context, uint64_t address, uint64_t size);
 FEXMAC_EXPORT fexmac_result fexmac_memory_write_end(fexmac_context* context, uint64_t address, uint64_t size);
 /* As fexmac_memory_write_begin; flags 0 or FEXMAC_WRITE_FORCE. When refused,
@@ -1256,7 +1258,13 @@ FEXMAC_EXPORT uint64_t fexmac_memory_code_write_count(fexmac_context* context);
  * per page and arming, whatever the instruction: a misaligned atomic, a rep string, a
  * push, a vector store). If it returns without lifting the limit, the instruction faults
  * again (as with any handler that returns without fixing the cause). It may instead
- * leave with siglongjmp, as from any fault. Whether the access reads or writes:
+ * leave with siglongjmp, as from any fault, BUT THE GUEST THREAD IS THEN LOST: the
+ * fexmac_thread_run (or _call) it jumped out of never returned, so the thread stays busy
+ * for good: every later call on it (run, call, get_state, set_state, destroy) returns
+ * FEXMAC_ERROR_BUSY, and its context cannot be destroyed. Nothing else is affected (the
+ * library waits for no such thread). Leave that way only to abandon the thread; to stop
+ * guest code from the handler and keep the thread, lift the limit, call
+ * fexmac_thread_request_stop and return. Whether the access reads or writes:
  * fexmac_fault_access (the hardware's syndrome says "read" for some writes; see there for
  * what it can and cannot tell). An access
  * that crosses from one limited page into another may fault on the HIGHER page first

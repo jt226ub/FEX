@@ -312,7 +312,7 @@ held shared (a translation), M = `GuestMemory::Mutex`, P = the page's lock word 
 | a guest store to a protected page | `HandleCodeWrite` (handler) → trampoline → `ResolveCodeWrite` → `ReleaseCodeProtection(wait)` | I2: mark checked, discard, ask every thread, raise the target: one hold (no mark if the page holds no translation and the store comes from another page); wait (no lock); compare the target again, write access, clear the mark: one hold | T+X+M twice, nothing while waiting | nothing (the thread came from translated code) |
 | the registration changes | `SetGuestMemory` (`fexmac_memory_map`, `_protect`, `_unmap`) → `ReleaseCodeProtection(no wait)` | (a) continuous: a page writable and executable afterwards that is protected, or was not both and ever held code, keeps or gets the mark (set before the guest pages change); a page not writable afterwards is protected by the registration and stops being checked; a page not executable or released afterwards: exception | T+X+M, ONE hold: decide, mark, registration, `Apply`, discard, ask; then one look at the threads and a second hold that takes the mark off only if I2 holds; NEVER waits | any lock, also one its fault handler takes |
 | a write window opens | `WriteBegin(begin)` | (b) for everything translated from the range from now (`Writers`), I2 for pages protected now | T+X+M, ONE hold: validate, count in `Writers`, mark protected pages checked, discard, ask; without a protected page the window is open at the end of that hold; with one: wait (no lock), release, second hold | any lock, unless a page of the range may be protected: then not a lock that a guest thread running translated code needs to reach a safe point (none exists for threads the library knows to be in embedder code; see "What waits for what") |
-| a write window closes | `WriteBegin(end)` | discards what was translated meanwhile; a discard of a protected page asks every thread and raises the target (`WithCodeLocked`) | T+X+M | any lock |
+| a write window closes | `WriteBegin(end)` | discards what was translated meanwhile; an end without its begin is refused and changes nothing (fifth review: it discarded all the same) | T+X+M | any lock |
 | a forced window | `WriteBegin(FEXMAC_WRITE_FORCE)` | exception | T+X+M | any lock |
 | the library writes guest memory itself | `WriteGuestStack` (guest calls) | a guarded copy; if it faults, a write window | none, then as a window | as a window |
 | a limit is set or lifted | `SetLimit` → `Apply`/`ApplyRange` | the protection is computed from the page's state under P: a limit only narrows, a lift gives back what the state says (the mark included) | P only (lock-free state) | any lock; async-signal-safe |
@@ -368,13 +368,18 @@ Deterministic, hook-driven (`fexmac_memory_hook_test`, `fexmac_memory_review4_ho
 | a later discard stops the release | `mc-hook-release-after-later-discard` | `s2`, `s8` |
 | a thread in the embedder's fault handler is at a safe point and not waited for | `mc-hook-embedder-fault-safe-point-code-write`, `-window`, `dead 2`, `5`, `6`, `7` | `embedder-fault-waited-for`, `embedder-fault-mid-block`, `s9` |
 | protection applied before the read, without the lock | `mc-hook-query-waits-for-applied-protection`, `mc-hook-f1-protect-before-read` | `s5` |
-| a split block keeps its checks | `selfmod 3000 0` and `2` with `REV4_WINDOW=1` | `s1` |
+| a split block keeps its checks, split by a backward or a forward branch, once or twice | `selfmod 3000 0` and `2` with `REV4_WINDOW=1`; `fexmac_memory_review5_test split 0..4 3000 0|1` | `s1`, `r5` (forward only: caught by `split 2`) |
+| a fetch fault's address is x86's | `mc-hook-fetch-fault-address` | `s14` |
 | one classification of a refused access | `atomic-f6`, `mc-hook-f6-*` | `no-refusal-reclassification`, `no-code-write-recheck` |
 | the library's own write to the guest stack | `mc-hook-guest-stack-write-races-protection` | `s4` |
 
-Not shown by a failing test, argued only: the request for safe points made by
-`WithCodeLocked` for a discard that its caller did not announce (the end of a write window
-on a page that is still protected).
+The request for safe points that `WithCodeLocked` makes itself, for a discard of a
+protected page that its caller did not announce: the fifth review reached it through an
+unmatched `fexmac_memory_write_end`, which no longer discards anything; no call needs it
+now (ranges over 4,096 host pages take it without need), and it stays as the guard that
+makes ANY discard through that routine safe. It is tested through a test entry
+(`fexmac_memory_review5_hook_test wenobegin 2`, `fexmac_testing_discard_translations`; the
+build without the request fails it).
 
 ## History (before the fifth pass)
 

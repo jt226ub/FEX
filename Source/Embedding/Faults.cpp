@@ -1036,9 +1036,12 @@ namespace {
       SpillGuestState(Current, Context);
       fexmac_stop Stop {};
       Stop.instruction_address = Current->Thread->CurrentFrame->State.rip;
-      uint64_t First = FaultAddress;
-      if (HostAllows(First & ~(GuestMemory::GuestPage - 1), 1, false)) {
-        First = (First & ~(GuestMemory::GuestPage - 1)) + GuestMemory::GuestPage;
+      // x86's address: the first byte of the instruction in the page that could not be
+      // fetched from (never a byte in the middle of the instruction: the check loads the
+      // bytes in pieces, and the page may have become inaccessible between two of them).
+      uint64_t First = FaultAddress & ~(GuestMemory::GuestPage - 1);
+      if (HostAllows(First, 1, false)) {
+        First += GuestMemory::GuestPage;
       }
       DescribePageFault(Current->Context, &Stop, std::max(First, Rip), FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
       LeaveDispatcherFromHandler(Current, Context, Stop);
