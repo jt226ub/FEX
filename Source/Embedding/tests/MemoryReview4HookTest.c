@@ -246,6 +246,7 @@ static void TestWindowRace(void) {
   atomic_store(&WArmed, 1);
   const fexmac_result R = fexmac_memory_write_begin(WCtx, A(WQ) + 0x3000, P16K); /* the last 4K of Q and the first 12K of P */
   ((volatile uint64_t*)WData)[3] = 1; /* X: start storing into its own code */
+  WP[0x2000] = 0x90; /* fifth pass: the embedder's own write, inside the window's range on P */
   usleep(20000); /* the window: the embedder's write would be here */
   fexmac_memory_write_end(WCtx, A(WQ) + 0x3000, P16K);
   pthread_join(RX.Host, NULL);

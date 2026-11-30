@@ -493,6 +493,14 @@ void GuestMemory::RestoreRegisteredProtections() {
   Writers.clear();
 }
 
+// Every thread is asked to pass a safe point, and the value they must reach before any code
+// write protection is taken off is raised. With the core's invalidation lock held exclusively.
+static void PostSafePointRequest(fexmac_context* Context, uint64_t First, uint64_t Last) {
+  NotifyChanged(Context, First, Last - First);
+  RaiseSMCReleaseTarget(Context);
+  Context->Memory.SafePointsRequested = true;
+}
+
 namespace {
   FEXCore::Core::InternalThreadState* CallingGuestThread(fexmac_context* Context) {
     auto* Current = GetCurrentThread();
@@ -534,6 +542,7 @@ namespace {
     auto Lock = FEXCore::GuardSignalDeferringSectionWithFallback(Context->CTX->GetCodeInvalidationMutex(), CallingGuestThread(Context),
                                                                  InvalidationSignalMask());
     uint64_t Start = 0, End = 0;
+    Context->Memory.SafePointsRequested = false;
     {
       std::lock_guard MemoryLock {Context->Memory.Mutex};
       Fn(Start, End);
@@ -559,6 +568,19 @@ namespace {
       }
     }
     if (End > Start) {
+      // Translations of a page that stays write-protected for code are going: a thread may
+      // still be inside one, so the protection must not come off before every thread has
+      // passed a safe point since THIS discard (ReleaseCodeProtection). Fn has asked already
+      // where it knew; this covers every other discard (the end of a write window, say).
+      if (!Context->Memory.SafePointsRequested) {
+        bool AnyProtected = End - Start > 4096 * GuestMemory::HostPage;
+        for (uint64_t Page = Start & ~(GuestMemory::HostPage - 1); !AnyProtected && Page < End; Page += GuestMemory::HostPage) {
+          AnyProtected = Context->Memory.CodeProtected(Page);
+        }
+        if (AnyProtected) {
+          PostSafePointRequest(Context, Start, End);
+        }
+      }
       InvalidateLocked(Context, Start, End - Start);
       if (Resync) {
         // Threads inside a loop of the discarded code would not leave it on their own.
@@ -594,8 +616,7 @@ namespace {
   // byte checks. Every thread is asked to pass a safe point, and the value they must reach
   // before any code write protection is taken off is raised (ReleaseCodeProtection).
   void RequestSafePoints(fexmac_context* Context, uint64_t First, uint64_t Last) {
-    NotifyChanged(Context, First, Last - First);
-    RaiseSMCReleaseTarget(Context);
+    PostSafePointRequest(Context, First, Last);
   }
 
 #ifdef FEXMAC_TESTING
@@ -636,6 +657,12 @@ namespace {
       } else if (!AllPassedSafePoint(Context, Self, Target)) {
         return;
       }
+#ifdef FEXMAC_TESTING
+      // After the threads were compared with the target, before the locks are taken.
+      if (auto Hook = TestReleaseHook.load()) {
+        Hook(2);
+      }
+#endif
       bool Again = false;
       WithCodeLocked(Context, false, [&](uint64_t&, uint64_t&) {
         auto& Memory = Context->Memory;
@@ -1517,6 +1544,10 @@ void ProcessChanges(fexmac_context* Context) {
   for (size_t i = 0; i < Count; ++i) {
     InvalidateLocked(Context, Ranges[i][0], Ranges[i][1]);
   }
+  // These discards too must be passed by every thread before a code write protection comes
+  // off (a page of an announced range may stay write-protected, with a thread still inside
+  // one of its translations).
+  RaiseSMCReleaseTarget(Context);
   // Every thread's call/return stack may hold return addresses into the discarded code.
   // A thread running translated code may push more until its safe point, where it
   // clears its own again (SyncChanges).

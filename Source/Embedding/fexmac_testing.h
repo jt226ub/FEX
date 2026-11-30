@@ -162,7 +162,8 @@ FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t 
  * protection off a page (Memory.cpp, ReleaseCodeProtection) each time it is about to compare
  * the threads with the target, with no lock held; waiting is 1 when the caller waits for safe
  * points (a guest code write, a write window), 0 for the single look of a registration
- * change. */
+ * change; and once more with 2 after the comparison found every thread past the target,
+ * before the locks are taken to take the protection off. */
 FEXMAC_EXPORT void fexmac_testing_set_release_hook(void (*hook)(int waiting));
 
 /* Called (NULL to stop) in the library's write to the guest stack for a guest call

@@ -305,6 +305,9 @@ public:
   // discarded, so when a registration change makes it guest-writable it is write-protected
   // for code until that is known not to be so (SetGuestMemory). Guarded by Mutex.
   std::set<uint64_t> EverCode;
+  // Whether the current hold of the invalidation lock has asked every thread for a safe
+  // point already (Memory.cpp, WithCodeLocked). Guarded by that lock.
+  bool SafePointsRequested {};
 
   // Number of writes to write-protected code handled (statistics, relaxed).
   std::atomic<uint64_t> CodeWriteFaults {};

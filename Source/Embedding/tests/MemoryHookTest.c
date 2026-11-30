@@ -732,7 +732,9 @@ static void SafePointCase(int Mode) {
   PutBytes(&P, A1, sizeof(A1));
   fexmac_install_fault_handlers();
   SPContext = HookContext = CreateContext(NULL, NULL);
-  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  /* Mode 3: P is R+X while B's block is translated (no write protection of the library's:
+   * the registration protects it); the embedder then makes it RWX. */
+  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (Mode == 3 ? 0 : FEXMAC_PROT_WRITE));
   fexmac_memory_map(HookContext, U(SPData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   struct HookRunner RB = {.Thread = CreateThreadAt(HookContext, U(B), U(Stack) + 0x8000)};
@@ -750,7 +752,7 @@ static void SafePointCase(int Mode) {
   int HeldAtReturn = 1;
   if (Mode == 0) {
     ((volatile uint64_t*)SPData)[1] = 1; /* A writes P as code now */
-  } else if (Mode == 1) {
+  } else if (Mode == 1 || Mode == 3) {
     fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
     HeldAtReturn = !atomic_load(&SPHandled);
   } else {
@@ -772,8 +774,11 @@ static void SafePointCase(int Mode) {
          atomic_load(&SPSawWritable));
   Check(RB.Stop.reason == FEXMAC_STOP_HALT && RA.Stop.reason == FEXMAC_STOP_HALT && Got == 7 && !atomic_load(&SPSawWritable),
         "%s: the page stays write-protected while a thread is inside a translation of it, and that thread's store to its own code is seen",
-        Mode == 0 ? "a code write moving P to byte checks" : Mode == 1 ? "a registration change of P" : "an embedder write window on P");
-  if (Mode == 1) {
+        Mode == 0 ? "a code write moving P to byte checks" :
+        Mode == 1 ? "a registration change of P" :
+        Mode == 3 ? "P made guest-writable (R+X to RWX)" :
+                    "an embedder write window on P");
+  if (Mode == 1 || Mode == 3) {
     Check(HeldAtReturn, "the registration change returned while the other thread was still inside its block (it does not wait)");
   }
   if (Mode == 2) {
@@ -792,6 +797,9 @@ static void TestProtectKeepsProtection(void) {
 }
 static void TestWriteWindowWaitsForSafePoints(void) {
   SafePointCase(2);
+}
+static void TestProtectMakesWritableGetsProtection(void) {
+  SafePointCase(3);
 }
 
 /* Fifth pass. A guest thread whose fault is in the EMBEDDER's handler (a write-watch) is at a
@@ -1017,6 +1025,161 @@ static void TestGuestStackWriteRacesProtection(void) {
   fexmac_context_destroy(HookContext);
 }
 
+/* Fifth pass: the protection comes off only if no translation was discarded since the
+ * threads were compared with the target. Page P (R+X, code translated from it before) is made
+ * RWX by the embedder with no guest thread running: the registration change keeps P
+ * write-protected, finds every thread past the target, and is about to take the protection
+ * off (release hook, 2). There, thread B starts and runs a block from P (translated without
+ * checks: P is protected) that the fault hook holds in its middle; the embedder announces P
+ * changed and a helper processes the announcement, which discards B's block. The change must
+ * now leave P protected (B is inside a discarded translation of it): B's store into its own
+ * next instruction must fault and be seen (7). A build whose announcement processing does
+ * not raise the target took the protection off (0). */
+static _Atomic int RLFired;
+static struct HookRunner RLB;
+static pthread_t RLHelper;
+static void* RLWait(void* Arg) {
+  (void)Arg;
+  fexmac_memory_changed_wait(SPContext);
+  return NULL;
+}
+static void RLReleaseHook(int Waiting) {
+  if (Waiting != 2 || atomic_exchange(&RLFired, 1)) {
+    return;
+  }
+  fexmac_testing_set_fault_hook(SPFaultHook);
+  pthread_create(&RLB.Host, NULL, HookRun, &RLB);
+  while (!atomic_load(&SPInHandler)) {
+    usleep(100);
+  }
+  fexmac_memory_changed(SPContext, U(SPCode), P16K);
+  pthread_create(&RLHelper, NULL, RLWait, NULL); /* processes the announcement, then waits for B */
+  usleep(30000);
+}
+static void TestReleaseAfterLaterDiscard(void) {
+  ApplyMutant();
+  SPCode = MapGuestMemory(P16K);
+  SPData = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x20000);
+  uint8_t* P = SPCode;
+  uint8_t* B = P;
+  PutMovImm64(&P, RSI, U(SPData));
+  PutMovImm64(&P, RCX, U(SPData) + 0x80C);
+  const uint8_t B1[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x48, 0x01, 0x01, 0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0xB0, 0x00, 0x88, 0x06, 0xF4};
+  PutBytes(&P, B1, sizeof(B1));
+  SPCode[0x800] = 0xF4; /* hlt: code translated from P while it is R+X */
+  fexmac_install_fault_handlers();
+  SPContext = HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(SPData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(HookContext, U(Stack), 0x20000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_thread* First = CreateThreadAt(HookContext, U(SPCode) + 0x800, U(Stack) + 0x18000);
+  const fexmac_stop S0 = Run(First);
+  RLB.Thread = CreateThreadAt(HookContext, U(B), U(Stack) + 0x8000);
+  fexmac_testing_set_release_hook(RLReleaseHook);
+  fexmac_memory_protect(HookContext, U(SPCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_testing_set_release_hook(NULL);
+  const int ProtAfter = HostProt(U(SPCode));
+  if (atomic_load(&RLFired)) {
+    pthread_join(RLB.Host, NULL);
+    pthread_join(RLHelper, NULL);
+  }
+  fexmac_testing_set_fault_hook(NULL);
+  const uint8_t Got = ((volatile uint8_t*)SPData)[0];
+  printf("  first run stop %d; hook fired %d; P's host protection after the change %d (1 = still protected); B stop %d, its next instruction gave %u "
+         "(x86 7); P writable while B was held: %d\n",
+         S0.reason, atomic_load(&RLFired), ProtAfter, RLB.Stop.reason, Got, atomic_load(&SPSawWritable));
+  Check(atomic_load(&RLFired), "the change was about to take the protection off (no thread was running)");
+  Check(ProtAfter == 1 && !atomic_load(&SPSawWritable), "the page stayed write-protected: a translation of it was discarded meanwhile");
+  Check(RLB.Stop.reason == FEXMAC_STOP_HALT && Got == 7, "the thread inside the discarded translation saw its own store");
+  fexmac_thread_destroy(First);
+  fexmac_thread_destroy(RLB.Thread);
+  fexmac_context_destroy(HookContext);
+}
+
+/* Fifth pass: the executable-range query takes no lock for a page whose write protection is
+ * APPLIED; a mark whose mprotect has not landed must not count. Thread X translates from RWX
+ * page H for the first time; the apply hook holds its protection of H between the mark and
+ * the mprotect. There, thread Y calls a function on H for the first time (its query finds the
+ * mark set), and thread S stores into that function (the page is still writable: no fault)
+ * and publishes it. Y's query must wait for the protection to be applied before anything is
+ * read, so its translation has the new bytes: the call after the published store returns 1.
+ * A build that trusts the mark alone translated the old bytes and never saw the store (0). */
+static uint8_t *QWCode, *QWPage, *QWData;
+static _Atomic int QWFired;
+static struct HookRunner QWY;
+static void QWApplyHook(uint64_t Page, void* User) {
+  (void)User;
+  if (Page != U(QWPage) || atomic_exchange(&QWFired, 1)) {
+    return;
+  }
+  pthread_create(&QWY.Host, NULL, HookRun, &QWY);
+  usleep(30000);
+  ((volatile uint64_t*)QWData)[0] = 1; /* S: store into the function now */
+  const uint64_t T0 = NowNs();
+  while (!((volatile uint64_t*)QWData)[1] && NowNs() - T0 < 50000000ull) {
+    usleep(100);
+  }
+  usleep(10000);
+}
+static void TestQueryWaitsForAppliedProtection(void) {
+  QWCode = MapGuestMemory(P16K);
+  QWPage = MapGuestMemory(P16K);
+  QWData = MapGuestMemory(P16K);
+  uint8_t* Stack = MapGuestMemory(0x30000);
+  uint8_t* F = QWPage + 0x100; /* mov eax, 0; ret */
+  F[0] = 0xB8;
+  memset(F + 1, 0, 4);
+  F[5] = 0xC3;
+  QWPage[0x800] = 0xF4; /* X: hlt */
+  /* Y: mov rsi, data; mov rdi, F; call rdi; mov [rsi+16], eax;
+   *    spin: cmp qword [rsi+8], 0; je spin; cpuid; call rdi; mov [rsi+24], eax; hlt */
+  uint8_t* P = QWCode;
+  uint8_t* YEntry = P;
+  PutMovImm64(&P, RSI, U(QWData));
+  PutMovImm64(&P, RDI, U(F));
+  const uint8_t E1[] = {0xFF, 0xD7, 0x89, 0x46, 0x10, 0x48, 0x83, 0x7E, 0x08, 0x00, 0x74, 0xF9, 0x31, 0xC0, 0x0F, 0xA2, 0xFF, 0xD7, 0x89, 0x46, 0x18, 0xF4};
+  PutBytes(&P, E1, sizeof(E1));
+  /* S: mov rsi, data; mov rdi, F; spin: cmp qword [rsi], 0; je spin; mov dword [rdi+1], 1;
+   *    mov qword [rsi+8], 1; hlt */
+  P = QWCode + 0x200;
+  uint8_t* SEntry = P;
+  PutMovImm64(&P, RSI, U(QWData));
+  PutMovImm64(&P, RDI, U(F));
+  const uint8_t S1[] = {0x48, 0x83, 0x3E, 0x00, 0x74, 0xFA, 0xC7, 0x47, 0x01, 0x01, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x46, 0x08, 0x01, 0x00, 0x00, 0x00, 0xF4};
+  PutBytes(&P, S1, sizeof(S1));
+  fexmac_install_fault_handlers();
+  HookContext = CreateContext(NULL, NULL);
+  fexmac_memory_map(HookContext, U(QWCode), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(QWPage), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+  fexmac_memory_map(HookContext, U(QWData), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  fexmac_memory_map(HookContext, U(Stack), 0x30000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+  struct HookRunner RX = {.Thread = CreateThreadAt(HookContext, U(QWPage) + 0x800, U(Stack) + 0x8000)};
+  struct HookRunner RS = {.Thread = CreateThreadAt(HookContext, U(SEntry), U(Stack) + 0x18000)};
+  QWY.Thread = CreateThreadAt(HookContext, U(YEntry), U(Stack) + 0x28000);
+  pthread_create(&RS.Host, NULL, HookRun, &RS);
+  usleep(20000); /* S spins in its translation */
+  fexmac_testing_set_apply_hook(QWApplyHook, NULL);
+  pthread_create(&RX.Host, NULL, HookRun, &RX);
+  pthread_join(RX.Host, NULL);
+  fexmac_testing_set_apply_hook(NULL, NULL);
+  pthread_join(RS.Host, NULL);
+  if (atomic_load(&QWFired)) {
+    pthread_join(QWY.Host, NULL);
+  }
+  const uint32_t First = ((volatile uint32_t*)QWData)[4], Second = ((volatile uint32_t*)QWData)[6];
+  printf("  hook fired %d; Y's first call %u, its call after the published store %u (x86 1); stops %d, %d, %d; code writes %llu\n",
+         atomic_load(&QWFired), First, Second, RX.Stop.reason, RS.Stop.reason, QWY.Stop.reason,
+         (unsigned long long)fexmac_memory_code_write_count(HookContext));
+  Check(atomic_load(&QWFired), "another thread's first translation from the page was held between its mark and its mprotect");
+  Check(QWY.Stop.reason == FEXMAC_STOP_HALT && RS.Stop.reason == FEXMAC_STOP_HALT && Second == 1,
+        "a store made before the protection was applied is seen by a translation that found the mark set");
+  fexmac_thread_destroy(RX.Thread);
+  fexmac_thread_destroy(RS.Thread);
+  fexmac_thread_destroy(QWY.Thread);
+  fexmac_context_destroy(HookContext);
+}
+
 static const struct Subtest Subtests[] = {
   {"mc-hook-stale-fault-during-lift", TestStaleFaultDuringLift, 0, NULL, NULL, 0},
   {"mc-hook-range-before-count", TestRangeBeforeCount, 0, NULL, NULL, 0},
@@ -1028,10 +1191,13 @@ static const struct Subtest Subtests[] = {
   {"mc-hook-f6-code-protection-during-classification", TestF6CodeProtectionDuringClassification, 0, NULL, NULL, 0},
   {"mc-hook-smc-move-waits-for-safe-points", TestSMCMoveWaitsForSafePoints, 0, NULL, NULL, 0},
   {"mc-hook-protect-keeps-protection-no-wait", TestProtectKeepsProtection, 0, NULL, NULL, 0},
+  {"mc-hook-protect-rx-to-rwx-gets-protection", TestProtectMakesWritableGetsProtection, 0, NULL, NULL, 0},
+  {"mc-hook-query-waits-for-applied-protection", TestQueryWaitsForAppliedProtection, 0, NULL, NULL, 0},
   {"mc-hook-embedder-fault-safe-point-code-write", TestEmbedderFaultSafePointCodeWrite, 0, NULL, NULL, 0},
   {"mc-hook-embedder-fault-safe-point-window", TestEmbedderFaultSafePointWindow, 0, NULL, NULL, 0},
   {"mc-hook-write-window-waits-for-safe-points", TestWriteWindowWaitsForSafePoints, 0, NULL, NULL, 0},
   {"mc-hook-guest-stack-write-races-protection", TestGuestStackWriteRacesProtection, 0, NULL, NULL, 0},
+  {"mc-hook-release-after-later-discard", TestReleaseAfterLaterDiscard, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-unprotect", TestLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-range-limit-during-unprotect", TestRangeLimitDuringUnprotect, 0, NULL, NULL, 0},
   {"mc-hook-limit-during-protect", TestLimitDuringProtect, 0, NULL, NULL, 0},
