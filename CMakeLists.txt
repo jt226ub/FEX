@@ -423,7 +423,8 @@ if (ENABLE_FEX_ALLOCATOR)
   #    owner_thread also becomes a relaxed atomic: other threads read it on every free
   #    while a thread taking a heap over writes it (no ordering is needed: a reader sees 0
   #    or the new owner's id, never its own). It can go when rpmalloc upstream clears
-  #    owner_thread in heap_release (and reads it atomically).
+  #    owner_thread in heap_release (and reads it atomically). The patched file refuses
+  #    RPMALLOC_FIRST_CLASS_HEAPS=1 (#error), where an owner of 0 means "any thread".
   # Not gated to macOS: the hazard is rpmalloc's, wherever heaps are given back. A patch
   # that does not apply exactly (no fuzz) stops the configuration, so a new rpmalloc
   # cannot silently drop it.

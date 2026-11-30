@@ -398,8 +398,9 @@ if (FEX_RPMALLOC_SOURCE)
   add_executable(fexmac_allocator_test tests/AllocatorHeapReleaseTest.c tests/AllocatorThreadExit.cpp)
   set_target_properties(fexmac_allocator_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
   target_include_directories(fexmac_allocator_test PRIVATE ${PROJECT_SOURCE_DIR}/External/rpmalloc/rpmalloc)
+  # The rpmalloc target's own definitions, so the test's copy cannot drift from the library's.
   target_compile_definitions(fexmac_allocator_test PRIVATE "RPMALLOC_SOURCE=\"${FEX_RPMALLOC_SOURCE}\""
-    ENABLE_OVERRIDE=0 ENABLE_DYNAMIC_LINK=0 ENABLE_STATISTICS=0 ENABLE_DECOMMIT=1 ENABLE_ASSERTS=0)
+    $<TARGET_PROPERTY:rpmalloc,COMPILE_DEFINITIONS>)
   set_property(SOURCE tests/AllocatorHeapReleaseTest.c APPEND PROPERTY OBJECT_DEPENDS "${FEX_RPMALLOC_SOURCE}")
   target_link_libraries(fexmac_allocator_test PRIVATE Threads::Threads)
 endif()

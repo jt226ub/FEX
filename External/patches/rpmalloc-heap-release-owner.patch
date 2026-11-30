@@ -55,7 +55,7 @@
  #endif
  }
  
-@@ -1500,13 +1502,17 @@
+@@ -1500,13 +1502,23 @@
  			global_heap_used->prev = heap;
  		global_heap_used = heap;
  		heap_lock_release();
@@ -64,6 +64,12 @@
  	}
  	return heap;
  }
++
++// The owner 0 that heap_release stores means "no owner" only without first-class heaps; with
++// them it means "any thread owns this heap", and every queued heap would look first-class.
++#if RPMALLOC_FIRST_CLASS_HEAPS
++#error "rpmalloc-heap-release-owner.patch (FEX macOS port) assumes RPMALLOC_FIRST_CLASS_HEAPS is 0"
++#endif
  
  static inline void
  heap_release(heap_t* heap) {
@@ -74,7 +80,7 @@
  	heap_lock_acquire();
  	if (heap->prev)
  		heap->prev->next = heap->next;
-@@ -1719,7 +1725,7 @@
+@@ -1719,7 +1731,7 @@
  		span->page.generic_free = 1;
  		span->page.page_type = PAGE_HUGE;
  		// Keep track of span if first class heap
@@ -83,7 +89,7 @@
  			span->next = heap->span_used[PAGE_HUGE];
  			heap->span_used[PAGE_HUGE] = span;
  		}
-@@ -2324,7 +2330,7 @@
+@@ -2324,7 +2336,7 @@
  	// pristine from the dedicated orphan list can be used.
  	heap_t* heap = heap_allocate(1);
  	rpmalloc_assume(heap != 0);

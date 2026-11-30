@@ -23,7 +23,16 @@
 //     id (none in 256 is a FAILURE, not a skip); that thread must not pass the owner test
 //     for the page of a block A allocated, and its free of the block must take the
 //     deferred path (the page's or heap's atomic list).
-//  3. recycled-id-stress [rounds]: A allocates 4,096 blocks and exits; then D (created
+//  3. free-after-own-finalize: a thread frees one of its own blocks after its heap was
+//     given back (from a thread_local destroyed after the library's): the free must take
+//     the deferred path. No id recycling is needed for this form: the dead heap still
+//     carried the freeing thread's own id.
+//  4. release-racing-adoption: a starting thread takes a heap over the moment it is put
+//     on the queue (it polls the queue under the allocator's lock) while the releasing
+//     thread is still inside rpmalloc_thread_finalize; afterwards the new owner's heap
+//     must carry the new owner's id (a clear made after the heap is queued would overwrite
+//     it with 0). ALLOC_ADOPT_ROUNDS sets the rounds (default 200).
+//  5. recycled-id-stress [rounds]: A allocates 4,096 blocks and exits; then D (created
 //     first, so it gets A's id) frees them while C starts (taking A's heap) and allocates
 //     and frees blocks it fills with a pattern. A crash or a changed pattern is a failure.
 //     ALLOC_STRESS_ROUNDS sets the rounds (default 300). Under ThreadSanitizer, the
@@ -35,6 +44,7 @@
 
 // AllocatorThreadExit.cpp: the library's per-thread allocator state, reproduced.
 void TestInitializeAllocatorForThisThread(void);
+void TestRunAfterFinalize(void (*Fn)(void*), void* Arg);
 
 static int Failures;
 #define CHECK(Cond, ...)               \
@@ -143,6 +153,128 @@ static void TestRecycledIdNotOwner(void) {
   }
 }
 
+typedef struct {
+  void* Keep;  // allocated first, so the page has a live block left after the free
+  void* Block;
+  heap_t* Heap;
+  int Ran;
+  int Queued;
+  int IsOwner;
+  int LocalFreeChanged;
+  int DeferredSeen;
+} FState;
+
+static void FreeAfterFinalize(void* Arg) {
+  FState* F = Arg;
+  F->Ran = 1;
+  F->Queued = HeapIsQueued(F->Heap);
+  page_t* Page = PageOf(F->Block);
+  F->IsOwner = page_is_thread_heap(Page);
+  block_t* LocalBefore = Page->local_free;
+  unsigned long long PageDeferredBefore = atomic_load(&Page->thread_free);
+  uintptr_t HeapDeferredBefore = atomic_load(&F->Heap->thread_free[Page->page_type]);
+  rpfree(F->Block);
+  F->LocalFreeChanged = Page->local_free != LocalBefore;
+  F->DeferredSeen = atomic_load(&Page->thread_free) != PageDeferredBefore ||
+                    atomic_load(&F->Heap->thread_free[Page->page_type]) != HeapDeferredBefore;
+}
+
+static void* ThreadF(void* Arg) {
+  FState* F = Arg;
+  TestRunAfterFinalize(FreeAfterFinalize, F); // constructed first: destroyed last
+  TestInitializeAllocatorForThisThread();
+  F->Keep = rpmalloc(64);
+  F->Block = rpmalloc(64);
+  F->Heap = get_thread_heap();
+  return NULL;
+}
+
+static void TestFreeAfterOwnFinalize(void) {
+  FState F;
+  memset(&F, 0, sizeof F);
+  pthread_t T;
+  pthread_create(&T, NULL, ThreadF, &F);
+  pthread_join(T, NULL);
+  CHECK(F.Ran, "the function after the finalize did not run");
+  CHECK(F.Queued, "the thread's heap was not on the queue when it freed (the finalize did not run first)");
+  CHECK(!F.IsOwner, "after giving its heap back, the thread still passes the owner test for its old page");
+  CHECK(!F.LocalFreeChanged && F.DeferredSeen, "its free took the owner's path (local list changed %d, deferred list changed %d)",
+        F.LocalFreeChanged, F.DeferredSeen);
+  rpfree(F.Keep);
+}
+
+typedef struct {
+  heap_t* Heap;      // A's heap
+  atomic_int Ready;  // A has its heap
+  atomic_int Exited; // A has been joined
+  heap_t* Adopted;   // the heap C got
+  uintptr_t CId;
+  uintptr_t OwnerAfter;
+  int Popped;        // C saw A's heap on the queue and took it at once
+} RState;
+
+static void* ReleaseA(void* Arg) {
+  RState* R = Arg;
+  TestInitializeAllocatorForThisThread();
+  void* P = rpmalloc(64);
+  rpfree(P);
+  R->Heap = get_thread_heap();
+  atomic_store(&R->Ready, 1);
+  return NULL; // the heap is given back here, while C waits for it on the queue
+}
+
+static void* AdoptC(void* Arg) {
+  RState* R = Arg;
+  while (!atomic_load(&R->Ready)) {
+  }
+  for (long Spins = 0; Spins < 200000000L && !R->Popped; ++Spins) {
+    heap_lock_acquire();
+    const int Top = global_heap_queue == R->Heap;
+    heap_lock_release();
+    if (Top) {
+      TestInitializeAllocatorForThisThread(); // pops the queue's top: A's heap
+      R->Popped = 1;
+    }
+  }
+  if (!R->Popped) {
+    return NULL;
+  }
+  R->Adopted = get_thread_heap();
+  R->CId = get_thread_id();
+  while (!atomic_load(&R->Exited)) {
+  }
+  R->OwnerAfter = R->Adopted->owner_thread; // a plain read: atomic in the patched file, not in the original
+  return NULL;
+}
+
+static void TestReleaseRacingAdoption(void) {
+  const char* E = getenv("ALLOC_ADOPT_ROUNDS");
+  const int Rounds = E ? atoi(E) : 200;
+  int Adopted = 0, Wrong = 0;
+  for (int r = 0; r < Rounds; ++r) {
+    RState R;
+    memset(&R, 0, sizeof R);
+    pthread_t A, C;
+    pthread_create(&C, NULL, AdoptC, &R);
+    pthread_create(&A, NULL, ReleaseA, &R);
+    pthread_join(A, NULL);
+    atomic_store(&R.Exited, 1);
+    pthread_join(C, NULL);
+    if (R.Popped && R.Adopted == R.Heap) {
+      ++Adopted;
+      if (R.OwnerAfter != R.CId) {
+        if (++Wrong <= 3) {
+          printf("  round %d: the adopting thread's heap carries %#lx, not its id %#lx\n", r, (unsigned long)R.OwnerAfter,
+                 (unsigned long)R.CId);
+        }
+      }
+    }
+  }
+  printf("  %d rounds, %d took the released heap over at once, %d left with the wrong owner\n", Rounds, Adopted, Wrong);
+  CHECK(Adopted >= Rounds / 2, "too few rounds took the heap over at once (%d of %d): the race was not exercised", Adopted, Rounds);
+  CHECK(Wrong == 0, "an adopted heap lost its new owner's id");
+}
+
 #define STRESS_BLOCKS 4096
 static void* StressBlocks[STRESS_BLOCKS];
 static atomic_int StressGo;
@@ -222,6 +354,8 @@ static const struct {
 } Subtests[] = {
   {"released-heap-owner", TestReleasedHeapOwner},
   {"recycled-id-not-owner", TestRecycledIdNotOwner},
+  {"free-after-own-finalize", TestFreeAfterOwnFinalize},
+  {"release-racing-adoption", TestReleaseRacingAdoption},
   {"recycled-id-stress", TestRecycledIdStress},
 };
 
