@@ -1,4 +1,14 @@
 cmake_minimum_required(VERSION 3.14)
+# macOS port: built for macOS 26.0 and later (round 5 support policy: built first for
+# macOS 27, macOS 26 supported where a feature allows it, nothing older; anything that
+# needs macOS 27 is behind an availability check). Without this the SDK's version (27.2)
+# became every binary's minimum, so nothing would load on macOS 26. Set before project(),
+# where CMake reads it; -DCMAKE_OSX_DEPLOYMENT_TARGET=... or MACOSX_DEPLOYMENT_TARGET
+# overrides it. Other hosts are unaffected.
+if (CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+  # FORCE only replaces an empty value (a build tree configured before this had one).
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version the port's binaries run on" FORCE)
+endif()
 project(FEX C CXX ASM)
 
 include(CheckIncludeFiles)
@@ -106,6 +116,10 @@ if (APPLE)
   endif()
   # This allocator hooks glibc, which macOS does not have.
   set(ENABLE_JEMALLOC_GLIBC_ALLOC FALSE)
+  # A use of an interface newer than the deployment target must be behind an availability
+  # check (__builtin_available), or the build fails.
+  add_compile_options(-Werror=unguarded-availability -Werror=unguarded-availability-new)
+  message(STATUS "macOS: deployment target ${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
 
 ## Compiler Checks ##

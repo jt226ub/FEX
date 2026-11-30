@@ -362,6 +362,9 @@ namespace {
   void WriteState(fexmac_thread* Thread, const fexmac_x86_state* In) {
     auto* CTX = Thread->Context->CTX.get();
     auto& State = Thread->Thread->CurrentFrame->State;
+    // A new state starts no instruction half way: no undo record applies to it (defence in
+    // depth; the undo-fix review of round 5, L1).
+    State.UndoMask = 0;
     memcpy(State.gregs, In->gpr, sizeof(In->gpr));
     State.rip = In->rip;
     // Only what a user-mode sigreturn may set; system and reserved bits are ignored.
@@ -1604,6 +1607,9 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
   auto* Previous = GetCurrentThread();
   SetCurrentThread(thread);
   thread->PendingStop = {};
+  // A top-level run starts at an instruction boundary: no undo record may be left from a
+  // previous stop (defence in depth; nothing leaves one since 35661bc79).
+  thread->Thread->CurrentFrame->State.UndoMask = 0;
   if (Call) {
     if (const auto Result = SetUpCall(thread, Call, false); Result != FEXMAC_OK) {
       SetCurrentThread(Previous);
@@ -2012,6 +2018,32 @@ fexmac_result fexmac_testing_set_hardware_tso(fexmac_context* context, int suppo
     return FEXMAC_ERROR_INVALID_HANDLE;
   }
   context->CTX->SetHardwareTSOSupport(supported != 0);
+  return FEXMAC_OK;
+}
+
+void fexmac_testing_plant_undo_record(fexmac_thread* thread, uint64_t rsp) {
+  auto& State = thread->Thread->CurrentFrame->State;
+  State.UndoRSP = rsp;
+  State.UndoMask = FEXCore::Core::CPUState::UNDO_RSP;
+}
+
+int fexmac_testing_assertions_enabled(void) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size) {
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  // Deliberately without the invalidation lock the core requires: what the core's checks
+  // that the lock is held do when it is not.
+  std::lock_guard ThreadsLock {context->ThreadsMutex};
+  InvalidateLocked(context, address, size);
   return FEXMAC_OK;
 }
 

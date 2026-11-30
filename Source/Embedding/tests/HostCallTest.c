@@ -2678,6 +2678,782 @@ static void TestRefusals(void) {
   fexmac_context_destroy(Context);
 }
 
+/* ---- The registry's read path (round 5) ---- */
+
+static fexmac_host_call_action IndexCountHost(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  __atomic_fetch_add((uint32_t*)UserData + Call->index, 1, __ATOMIC_RELAXED);
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+struct RunArgs {
+  fexmac_thread* Thread;
+  uint64_t Start, StackTop;
+  fexmac_stop Stop;
+};
+static void* RunArgsMain(void* Arg) {
+  struct RunArgs* R = Arg;
+  R->Stop = RunFrom(R->Thread, R->Start, R->StackTop);
+  return NULL;
+}
+
+/* fault-after-iretq: an iretq (which saves an undo record: rsp and flags from before it,
+ * for a fault in its stack reads) that succeeds, then a page fault in a later block, in an
+ * instruction with no undo record of its own: the state at that fault must be the real
+ * one (rsp and flags as iretq left them). The record used to be cleared by code emitted
+ * after iretq's block exit, which never runs (and which an assertion build rejects: "Didn't
+ * have a block exit IR op as its last instruction"), so the stale record replaced rsp and
+ * the flags at the next fault. Round 5 (the second review's assertion build). */
+static void TestFaultAfterIretq(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 cf"); /* iretq */
+  A.At = 0x100;
+  const uint64_t Next = Here(&A);
+  Bytes(&A, "48 8b 03"); /* mov rax, [rbx]: rbx points to inaccessible memory */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_x86_state S = GetState(Thread);
+  const uint64_t Frame = M.StackTop - 0x200;
+  const uint64_t NewRsp = M.StackTop - 0x80;
+  uint64_t* F = (uint64_t*)(uintptr_t)Frame;
+  F[0] = Next;
+  F[1] = S.cs;
+  F[2] = 0x247; /* CF, PF, ZF, IF: different from the flags before the iretq */
+  F[3] = NewRsp;
+  F[4] = S.ss;
+  S.rip = Start;
+  S.gpr[RSP] = Frame;
+  S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+  S.rflags = 0x202;
+  SetState(Thread, &S);
+  const fexmac_stop Stop = Run(Thread);
+  const fexmac_x86_state After = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == Next, "a fault at the load: stop %s, rip 0x%" PRIx64 " (0x%" PRIx64 " wanted)",
+        StopName(Stop.reason), After.rip, Next);
+  Check(After.gpr[RSP] == NewRsp, "rsp at the fault 0x%" PRIx64 ", iretq's 0x%" PRIx64 " wanted (0x%" PRIx64 ": from before the iretq)",
+        After.gpr[RSP], NewRsp, Frame);
+  Check((After.rflags & 0xC5) == 0x45, "flags at the fault 0x%" PRIx64 ": CF, PF, ZF as iretq set them wanted", After.rflags);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ---- The undo record across transfers (round 5; adopted from the undo-fix review, reviewer C,
+ * review-r5-undo/notes/reviewer_tests.c.inc, unchanged apart from this line) ----
+ * A record-setting instruction that leaves its block and whose next stop is a FETCH fault
+ * (the target is not mapped), then the embedder sets a new state and runs code whose load
+ * faults: rsp and the flags at each stop must be the real ones. Option sets: the four
+ * instruction-test modes' (MAXINST/MULTIBLOCK/TSO). */
+static const fexmac_option RvOpts[4][5] = {
+  {{"MAXINST", "1"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "0"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "0"}, {"VECTORTSOENABLED", "0"}, {"MEMCPYSETTSOENABLED", "0"}},
+  {{"MAXINST", "500"}, {"MULTIBLOCK", "1"}, {"TSOENABLED", "1"}, {"VECTORTSOENABLED", "1"}, {"MEMCPYSETTSOENABLED", "1"}},
+};
+/* Kind 0: 32-bit far call to 0x1000; 1: 64-bit far call (FEX reads m16:32 for it too);
+ * 2: iretq to the unmapped hole. */
+static void RvXferThenFault(int Kind) {
+  fexmac_install_fault_handlers();
+  for (int Mode = 0; Mode < 4; ++Mode) {
+    struct Mem M = MapMem();
+    Writable(&M);
+    fexmac_context* Context = CreateContextWithOptions(RvOpts[Mode], 5, NULL, NULL);
+    RegisterMem(Context, &M);
+    struct Asm A = {M.Code, 0};
+    const uint64_t Start = Here(&A);
+    fexmac_thread* Thread = NULL;
+    CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+    fexmac_x86_state S = GetState(Thread);
+    const uint64_t Rsp0 = M.StackTop - 0x200;
+    uint64_t WantRsp = 0, WantRip = 0;
+    if (Kind == 0 || Kind == 1) {
+      if (Kind == 1) Bytes(&A, "48");
+      Bytes(&A, "ff 1f"); /* call far [rdi] */
+      uint32_t Off = 0x1000;
+      uint16_t Sel = (uint16_t)S.cs;
+      memcpy(M.Data, &Off, 4);
+      memcpy(M.Data + 4, &Sel, 2);
+      WantRsp = Rsp0 - (Kind == 1 ? 16 : 8);
+      WantRip = 0x1000;
+      S.gpr[RDI] = (uint64_t)(uintptr_t)M.Data;
+      S.gpr[RSP] = Rsp0;
+    } else {
+      Bytes(&A, "48 cf");
+      uint64_t* F = (uint64_t*)(uintptr_t)Rsp0;
+      F[0] = (uint64_t)(uintptr_t)M.Hole;
+      F[1] = S.cs;
+      F[2] = 0x247;
+      F[3] = M.StackTop - 0x80;
+      F[4] = S.ss;
+      WantRsp = M.StackTop - 0x80;
+      WantRip = (uint64_t)(uintptr_t)M.Hole;
+      S.gpr[RSP] = Rsp0;
+    }
+    A.At = 0x200;
+    const uint64_t Second = Here(&A);
+    Bytes(&A, "48 8b 03"); /* mov rax, [rbx] (rbx: the hole) */
+    Hlt(&A);
+    S.rip = Start;
+    S.rflags = 0x202;
+    SetState(Thread, &S);
+    fexmac_stop Stop = Run(Thread);
+    fexmac_x86_state After = GetState(Thread);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == WantRip, "mode %d kind %d: first stop %s rip 0x%" PRIx64 " (0x%" PRIx64 " wanted)",
+          Mode, Kind, StopName(Stop.reason), After.rip, WantRip);
+    Check(After.gpr[RSP] == WantRsp, "mode %d kind %d: rsp at the fetch fault 0x%" PRIx64 " (0x%" PRIx64 " wanted; 0x%" PRIx64 " before)", Mode,
+          Kind, After.gpr[RSP], WantRsp, Rsp0);
+    if (Kind == 2) {
+      Check((After.rflags & 0xC5) == 0x45, "mode %d kind %d: flags at the fetch fault 0x%" PRIx64, Mode, Kind, After.rflags);
+    }
+    /* The embedder now runs other code: a fault in an instruction without a record. */
+    fexmac_x86_state T = After;
+    T.rip = Second;
+    T.gpr[RSP] = M.StackTop - 0x400;
+    T.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+    T.rflags = 0x2C3; /* CF ZF SF IF */
+    SetState(Thread, &T);
+    Stop = Run(Thread);
+    After = GetState(Thread);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == Second, "mode %d kind %d: second stop %s rip 0x%" PRIx64, Mode, Kind,
+          StopName(Stop.reason), After.rip);
+    Check(After.gpr[RSP] == M.StackTop - 0x400, "mode %d kind %d: rsp at the second fault 0x%" PRIx64 " (0x%" PRIx64 " wanted)", Mode, Kind,
+          After.gpr[RSP], M.StackTop - 0x400);
+    Check((After.rflags & 0xC5) == 0xC1, "mode %d kind %d: flags at the second fault 0x%" PRIx64 " (0x2c3 set)", Mode, Kind, After.rflags);
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+static void TestRvCallf32Xfer(void) { RvXferThenFault(0); }
+static void TestRvCallf64Xfer(void) { RvXferThenFault(1); }
+static void TestRvIretqXfer(void) { RvXferThenFault(2); }
+
+/* iretq, then (same option sets) a fault in the next block; and enter 16,1 followed in the
+ * SAME block by a faulting plain store. */
+static void TestRvSameBlockAndNext(void) {
+  fexmac_install_fault_handlers();
+  for (int Mode = 0; Mode < 4; ++Mode) {
+    for (int Which = 0; Which < 2; ++Which) {
+      struct Mem M = MapMem();
+      Writable(&M);
+      fexmac_context* Context = CreateContextWithOptions(RvOpts[Mode], 5, NULL, NULL);
+      RegisterMem(Context, &M);
+      struct Asm A = {M.Code, 0};
+      const uint64_t Start = Here(&A);
+      fexmac_thread* Thread = NULL;
+      CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+      fexmac_x86_state S = GetState(Thread);
+      const uint64_t Rsp0 = M.StackTop - 0x200;
+      uint64_t WantRsp, WantRbp = 0, FaultRip;
+      if (Which == 0) {
+        Bytes(&A, "c8 10 00 01"); /* enter 16, 1 */
+        FaultRip = Here(&A);
+        Bytes(&A, "48 89 03");    /* mov [rbx], rax: rbx the hole */
+        Hlt(&A);
+        WantRsp = Rsp0 - 16 - 16;
+        WantRbp = Rsp0 - 8;
+        S.gpr[RBP] = (uint64_t)(uintptr_t)M.Data + 0x100;
+      } else {
+        Bytes(&A, "48 cf");
+        A.At = 0x100;
+        FaultRip = Here(&A);
+        Bytes(&A, "48 89 03");
+        Hlt(&A);
+        uint64_t* F = (uint64_t*)(uintptr_t)Rsp0;
+        F[0] = FaultRip;
+        F[1] = S.cs;
+        F[2] = 0x247;
+        F[3] = M.StackTop - 0x80;
+        F[4] = S.ss;
+        WantRsp = M.StackTop - 0x80;
+      }
+      S.rip = Start;
+      S.gpr[RSP] = Rsp0;
+      S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+      S.rflags = 0x202;
+      SetState(Thread, &S);
+      const fexmac_stop Stop = Run(Thread);
+      const fexmac_x86_state After = GetState(Thread);
+      Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.rip == FaultRip, "mode %d %s: stop %s rip 0x%" PRIx64, Mode, Which ? "iretq" : "enter",
+            StopName(Stop.reason), After.rip);
+      Check(After.gpr[RSP] == WantRsp, "mode %d %s: rsp 0x%" PRIx64 " (0x%" PRIx64 " wanted, 0x%" PRIx64 " before)", Mode, Which ? "iretq" : "enter",
+            After.gpr[RSP], WantRsp, Rsp0);
+      if (Which == 0) {
+        Check(After.gpr[RBP] == WantRbp, "mode %d enter: rbp 0x%" PRIx64 " (0x%" PRIx64 " wanted)", Mode, After.gpr[RBP], WantRbp);
+      } else {
+        Check((After.rflags & 0xC5) == 0x45, "mode %d iretq: flags 0x%" PRIx64, Mode, After.rflags);
+      }
+      fexmac_thread_destroy(Thread);
+      fexmac_context_destroy(Context);
+    }
+  }
+}
+
+/* hc-add-from-signal-handler: a signal handler that interrupts a host thread while it runs
+ * guest code (not in a host function or a system call callback) and calls
+ * fexmac_host_call_add or _remove gets FEXMAC_ERROR_BUSY, without taking any lock: the
+ * interrupted thread may hold the locks these calls take (the round 5 review, reviewer B's
+ * ctx-signal probe, hung), as fexmac_context_mark_memory_shared already refuses. */
+static fexmac_context* SigContext;
+static uint64_t SigPoint;
+static volatile fexmac_result SigAdd = (fexmac_result)-1, SigRemove = (fexmac_result)-1;
+static volatile int SigHandled;
+static void AddFromSignal(int Signal) {
+  (void)Signal;
+  uint32_t Dummy = 0;
+  (void)Dummy;
+  SigAdd = fexmac_host_call_add(SigContext, SigPoint, IndexCountHost, NULL);
+  SigRemove = fexmac_host_call_remove(SigContext, SigPoint);
+  __atomic_store_n(&SigHandled, 1, __ATOMIC_RELEASE);
+}
+static void TestAddFromSignalHandler(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  SigContext = CreateContext(NULL, NULL);
+  RegisterMem(SigContext, &M);
+  SigPoint = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  /* A loop that never ends by itself: inc rax; jmp back. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 ff c0");
+  JmpTo(&A, Start);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(SigContext, &R.Thread), FEXMAC_OK, "thread");
+  struct sigaction Act;
+  memset(&Act, 0, sizeof(Act));
+  Act.sa_handler = AddFromSignal;
+  sigaction(SIGUSR1, &Act, NULL);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  usleep(100000);
+  pthread_kill(T, SIGUSR1);
+  for (int i = 0; i < 1000 && !__atomic_load_n(&SigHandled, __ATOMIC_ACQUIRE); ++i) {
+    usleep(10000);
+  }
+  Check(SigHandled, "the handler returned (within 10 s)");
+  if (!SigHandled) {
+    fflush(stdout);
+    _exit(1);
+  }
+  Check(SigAdd == FEXMAC_ERROR_BUSY && SigRemove == FEXMAC_ERROR_BUSY, "from the signal handler: add %d, remove %d (FEXMAC_ERROR_BUSY = %d wanted)",
+        (int)SigAdd, (int)SigRemove, (int)FEXMAC_ERROR_BUSY);
+  fexmac_thread_request_stop(R.Thread);
+  pthread_join(T, NULL);
+  Check(R.Stop.reason == FEXMAC_STOP_REQUESTED, "the thread stopped on request: %s", StopName(R.Stop.reason));
+  signal(SIGUSR1, SIG_DFL);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(SigContext);
+}
+
+/* hc-registry-shared-page: two points on one guest page; removing the first must leave the
+ * second a point for translations made afterwards (the registry's page filter counts the
+ * registrations of each page, it does not forget a page while one is left). The second
+ * point is reached for the first time only after the removal, so its translation asks the
+ * registry then. */
+static void TestRegistrySharedPage(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t P1 = (uint64_t)(uintptr_t)M.Hole + 0x100, P2 = (uint64_t)(uintptr_t)M.Hole + 0x200;
+  uint32_t Counts[2] = {0, 0};
+  CheckResult(fexmac_host_call_add(Context, P1, IndexCountHost, &Counts[0]), FEXMAC_OK, "add P1");
+  CheckResult(fexmac_host_call_add(Context, P2, IndexCountHost, &Counts[1]), FEXMAC_OK, "add P2");
+  struct Asm A = {M.Code, 0};
+  const uint64_t First = Here(&A);
+  CallTo(&A, P1);
+  Hlt(&A);
+  A.At = 0x800;
+  const uint64_t Second = Here(&A);
+  CallTo(&A, P2);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_stop S = RunFrom(Thread, First, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[0] == 1, "P1: stop %s, %u calls", StopName(S.reason), Counts[0]);
+  CheckResult(fexmac_host_call_remove(Context, P1), FEXMAC_OK, "remove P1");
+  S = RunFrom(Thread, Second, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[1] == 1, "P2 after P1's removal: stop %s at 0x%" PRIx64 ", %u calls (1 wanted)",
+        StopName(S.reason), S.instruction_address, Counts[1]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-sites-threads: 8 guest threads, each on its own host thread, call every one of
+ * 4,096 points of one range (stride 16) twice, all at once: every point's first
+ * translation happens while other threads look points up (the registry's table of sites
+ * grows many times meanwhile). Every call must reach the host function exactly once. */
+enum { SitePoints = 4096, SiteThreads = 8, SitePasses = 2 };
+struct SiteWorker {
+  fexmac_context* Context;
+  uint64_t Start, StackTop;
+  volatile int* Go;
+  fexmac_stop Stop;
+};
+static void* SiteWorkerMain(void* Arg) {
+  struct SiteWorker* W = Arg;
+  fexmac_thread* Thread = NULL;
+  if (fexmac_thread_create(W->Context, &Thread) != FEXMAC_OK) {
+    W->Stop.reason = FEXMAC_STOP_NONE;
+    return NULL;
+  }
+  while (!__atomic_load_n(W->Go, __ATOMIC_ACQUIRE)) {
+  }
+  W->Stop = RunFrom(Thread, W->Start, W->StackTop);
+  fexmac_thread_destroy(Thread);
+  return NULL;
+}
+static void TestRegistrySitesThreads(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, SitePoints, IndexCountHost, Counts), FEXMAC_OK, "add range");
+  /* mov r12, passes; outer: mov r11, base; mov rcx, points; inner: push rcx; call r11;
+   * pop rcx; add r11, 16; dec rcx; jnz inner; dec r12; jnz outer; hlt */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  MovImm(&A, R12, SitePasses);
+  const uint64_t Outer = Here(&A);
+  MovImm(&A, R11, Base);
+  MovImm(&A, RCX, SitePoints);
+  const uint64_t Inner = Here(&A);
+  Push(&A, RCX);
+  Push(&A, R11);
+  CallReg(&A, R11);
+  Pop(&A, R11);
+  Pop(&A, RCX);
+  Bytes(&A, "49 83 c3 10"); /* add r11, 16 */
+  LoopRcx(&A, Inner);
+  Bytes(&A, "49 ff cc 0f 85"); /* dec r12; jnz outer */
+  D32(&A, (uint32_t)(Outer - (Here(&A) + 4)));
+  Hlt(&A);
+  volatile int Go = 0;
+  struct SiteWorker W[SiteThreads];
+  pthread_t T[SiteThreads];
+  for (int i = 0; i < SiteThreads; ++i) {
+    W[i].Context = Context;
+    W[i].Start = Start;
+    W[i].StackTop = M.StackTop - (uint64_t)i * 0x4000;
+    W[i].Go = &Go;
+    fexmac_stop_init(&W[i].Stop);
+    pthread_create(&T[i], NULL, SiteWorkerMain, &W[i]);
+  }
+  usleep(20000);
+  __atomic_store_n(&Go, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < SiteThreads; ++i) {
+    pthread_join(T[i], NULL);
+    Check(W[i].Stop.reason == FEXMAC_STOP_HALT, "thread %d: stop %s at 0x%" PRIx64, i, StopName(W[i].Stop.reason),
+          W[i].Stop.instruction_address);
+  }
+  int Wrong = 0;
+  for (int i = 0; i < SitePoints; ++i) {
+    if (Counts[i] != SiteThreads * SitePasses) {
+      if (Wrong++ < 5) {
+        Check(0, "point %d: %u calls, %d wanted", i, Counts[i], SiteThreads * SitePasses);
+      }
+    }
+  }
+  Check(Wrong == 0, "%d of %d points called a wrong number of times", Wrong, SitePoints);
+  fexmac_context_destroy(Context);
+}
+
+#ifdef HOSTCALL_HOOKS
+/* A pause, armed once, for fexmac_testing_set_registry_pause: the first thread to reach it
+ * waits there until the test releases it. */
+static volatile int PauseArmed, PauseReached, PauseRelease;
+static void PauseOnce(void) {
+  if (__atomic_exchange_n(&PauseArmed, 0, __ATOMIC_ACQ_REL)) {
+    __atomic_store_n(&PauseReached, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&PauseRelease, __ATOMIC_ACQUIRE)) {
+    }
+  }
+}
+static int WaitPaused(void) {
+  for (int i = 0; i < 10000 && !__atomic_load_n(&PauseReached, __ATOMIC_ACQUIRE); ++i) {
+    usleep(1000);
+  }
+  return __atomic_load_n(&PauseReached, __ATOMIC_ACQUIRE);
+}
+
+/* hc-registry-binding-kept: a thread in a host call has read its point's binding when
+ * another thread removes the point; the call must complete with that binding (it is kept
+ * until the context is destroyed). The test build unmaps a freed binding, so a binding
+ * freed at removal makes the call fault. */
+static void TestRegistryBindingKept(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(0, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  Check(WaitPaused(), "the guest thread reached the host call");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove while the call holds the binding");
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(0, NULL);
+  Check(R.Stop.reason == FEXMAC_STOP_HALT && Calls[0] == 1, "the call completed: stop %s, %u calls", StopName(R.Stop.reason), Calls[0]);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-removed-while-entering: a thread has entered a point's translation, but not
+ * yet read its binding, when another thread removes the point. Removal must take effect
+ * for it: the host function is not called, and the thread runs what is at the address now
+ * (inaccessible memory here: a fetch fault there). Round 4's mutant M17 (removal keeps the
+ * binding) is caught here since round 5, when translation stopped consulting bindings. */
+static void TestRegistryRemovedWhileEntering(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  struct RunArgs R = {NULL, Start, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(2, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  Check(WaitPaused(), "the guest thread entered the point's translation");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove");
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(2, NULL);
+  Check(Calls[0] == 0, "the removed point's host function was called %u times (0 wanted)", Calls[0]);
+  Check(R.Stop.reason == FEXMAC_STOP_GUEST_FAULT && R.Stop.instruction_address == Point,
+        "the thread ran what is at the address: stop %s at 0x%" PRIx64 " (a fault at 0x%" PRIx64 " wanted)", StopName(R.Stop.reason),
+        R.Stop.instruction_address, Point);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-add-out-of-memory: registrations that run out of memory in the registry (its
+ * filter, a binding) are refused with FEXMAC_ERROR_OUT_OF_MEMORY and change nothing: the
+ * address is not a point (reaching it runs what is there: a fetch fault), and the same
+ * registration made again afterwards works. */
+static void TestRegistryAddOutOfMemory(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  struct Asm A = {M.Code, 0};
+  const uint64_t CallRange = Here(&A);
+  CallTo(&A, Base + 16 * 5);
+  Hlt(&A);
+  A.At = 0x800;
+  const uint64_t CallSingle = Here(&A);
+  CallTo(&A, Base + 0x8000);
+  Hlt(&A);
+  /* A range whose filter cannot be made (the first registration: the filter is empty). */
+  fexmac_testing_fail_registry_allocations(1);
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, 0x400, IndexCountHost, Counts), FEXMAC_ERROR_OUT_OF_MEMORY,
+              "a range with no memory for the filter");
+  fexmac_testing_fail_registry_allocations(0);
+  fexmac_stop S = RunFrom(Thread, CallRange, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && S.instruction_address == Base + 16 * 5 && Counts[5] == 0,
+        "the refused range is not there: stop %s at 0x%" PRIx64 ", %u calls", StopName(S.reason), S.instruction_address, Counts[5]);
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, 0x400, IndexCountHost, Counts), FEXMAC_OK, "the same range again");
+  S = RunFrom(Thread, CallRange, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Counts[5] == 1, "the range works: stop %s, %u calls", StopName(S.reason), Counts[5]);
+  /* A single point whose binding cannot be made. */
+  uint32_t One[1] = {0};
+  fexmac_testing_fail_registry_allocations(1);
+  CheckResult(fexmac_host_call_add(Context, Base + 0x8000, IndexCountHost, One), FEXMAC_ERROR_OUT_OF_MEMORY, "a point with no memory for its binding");
+  fexmac_testing_fail_registry_allocations(0);
+  S = RunFrom(Thread, CallSingle, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && One[0] == 0, "the refused point is not there: stop %s, %u calls", StopName(S.reason), One[0]);
+  CheckResult(fexmac_host_call_add(Context, Base + 0x8000, IndexCountHost, One), FEXMAC_OK, "the same point again");
+  S = RunFrom(Thread, CallSingle, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && One[0] == 1, "the point works: stop %s, %u calls", StopName(S.reason), One[0]);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-assertion-takes-no-lock: the core's checks that the code invalidation lock is held
+ * (InvalidateCodeBuffersCodeRange, InvalidateThreadCachedCodeRange) evaluated try_lock() even
+ * in a release build, where LOGMAN_THROW_A_FMT does nothing else: called without the lock,
+ * they took it and kept it, and the next translation waited for ever (round 5 review). A
+ * release build must not touch the lock in a check: after an invalidation made without the
+ * lock (fexmac_testing_invalidate_without_lock), a new translation must still run. */
+static void TestAssertionTakesNoLock(void) {
+  if (fexmac_testing_assertions_enabled()) {
+    /* There the check fires (and traps) by design: what is tested is the release build. */
+    printf("  skip: an assertions-enabled build (the check fires there, as it should)\n");
+    return;
+  }
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t First = Here(&A);
+  MovImm(&A, RAX, 1);
+  Hlt(&A);
+  A.At = 0x1000;
+  const uint64_t Second = Here(&A);
+  MovImm(&A, RAX, 2);
+  Hlt(&A);
+  struct RunArgs R = {NULL, First, M.StackTop, {0}};
+  CheckResult(fexmac_thread_create(Context, &R.Thread), FEXMAC_OK, "thread");
+  fexmac_stop S = RunFrom(R.Thread, First, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT, "first program: stop %s", StopName(S.reason));
+  CheckResult(fexmac_testing_invalidate_without_lock(Context, (uint64_t)(uintptr_t)M.Code, 0x1000), FEXMAC_OK, "invalidate without the lock");
+  R.Start = Second;
+  R.Stop.reason = FEXMAC_STOP_NONE;
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &R);
+  int Done = 0;
+  for (int i = 0; i < 1000 && !Done; ++i) {
+    usleep(10000);
+    Done = __atomic_load_n((volatile int*)&R.Stop.reason, __ATOMIC_ACQUIRE) == FEXMAC_STOP_HALT;
+  }
+  Check(Done, "a new translation after the unlocked invalidation ran within 10 s (it waits for ever if a check kept the lock)");
+  if (!Done) {
+    fflush(stdout);
+    _exit(1);
+  }
+  pthread_join(T, NULL);
+  fexmac_thread_destroy(R.Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-removal-clears-filter: after the only point on a page is removed, the page
+ * leaves the filter: translating a call to that address makes no exact registry search
+ * (the review's mutant A8, removal that leaves a single point's page in the filter, is
+ * harmless for correctness, since the filter only over-approximates, but makes every
+ * instruction on that page pay an exact search for ever). */
+static void TestRegistryRemovalClearsFilter(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls[1] = {0};
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, Calls), FEXMAC_OK, "add");
+  /* Another registration elsewhere keeps the registry non-empty (so the filter is asked). */
+  CheckResult(fexmac_host_call_add(Context, (uint64_t)(uintptr_t)M.Hole + 0x8000, IndexCountHost, Calls), FEXMAC_OK, "add another");
+  CheckResult(fexmac_host_call_remove(Context, Point), FEXMAC_OK, "remove");
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  uint64_t Exact0, Exact1;
+  fexmac_testing_host_call_registry_counts(NULL, &Exact0);
+  fexmac_stop S = RunFrom(Thread, Start, M.StackTop);
+  fexmac_testing_host_call_registry_counts(NULL, &Exact1);
+  Check(S.reason == FEXMAC_STOP_GUEST_FAULT && Calls[0] == 0, "the removed point is ordinary memory: stop %s, %u calls", StopName(S.reason), Calls[0]);
+  Check(Exact1 - Exact0 == 0, "translating a call to the removed point's page made %" PRIu64 " exact searches (0 wanted: the page is still in the filter)",
+        Exact1 - Exact0);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* hc-registry-old-table-kept: a thread searching the table of sites without a lock has
+ * read the table when another thread makes 200 sites (the table is replaced by larger
+ * copies three times); its search must go on in valid memory and the point must still be
+ * reached. The test build unmaps a freed table, so a replaced table freed at once makes the
+ * search fault. */
+static void TestRegistryOldTableKept(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  const uint64_t Base = (uint64_t)(uintptr_t)M.Hole;
+  static uint32_t Counts[SitePoints];
+  memset(Counts, 0, sizeof(Counts));
+  CheckResult(fexmac_host_call_add_range(Context, Base, 16, SitePoints, IndexCountHost, Counts), FEXMAC_OK, "add range");
+  /* Program at Code+0: call points [rcx_first, rcx_first + n) given in r11 (first) and rcx
+   * (count): push rcx; push r11; call r11; pop r11; pop rcx; add r11, 16; loop; hlt. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Loop = Here(&A);
+  const uint64_t Inner = Here(&A);
+  Push(&A, RCX);
+  Push(&A, R11);
+  CallReg(&A, R11);
+  Pop(&A, R11);
+  Pop(&A, RCX);
+  Bytes(&A, "49 83 c3 10");
+  LoopRcx(&A, Inner);
+  Hlt(&A);
+  fexmac_thread *TA = NULL, *TB = NULL;
+  CheckResult(fexmac_thread_create(Context, &TA), FEXMAC_OK, "thread A");
+  CheckResult(fexmac_thread_create(Context, &TB), FEXMAC_OK, "thread B");
+  /* A makes 10 sites (the first table exists). */
+  fexmac_x86_state S = GetState(TA);
+  S.gpr[R11] = Base;
+  S.gpr[RCX] = 10;
+  SetState(TA, &S);
+  fexmac_stop St = RunFrom(TA, Loop, M.StackTop);
+  Check(St.reason == FEXMAC_STOP_HALT, "A's first 10 points: stop %s", StopName(St.reason));
+  /* A goes on to point 10 and pauses in its first lock-free search there. */
+  S = GetState(TA);
+  S.gpr[R11] = Base + 16 * 10;
+  S.gpr[RCX] = 1;
+  SetState(TA, &S);
+  struct RunArgs RA = {TA, Loop, M.StackTop, {0}};
+  PauseReached = PauseRelease = 0;
+  PauseArmed = 1;
+  fexmac_testing_set_registry_pause(1, PauseOnce);
+  pthread_t T;
+  pthread_create(&T, NULL, RunArgsMain, &RA);
+  Check(WaitPaused(), "thread A paused in a site search");
+  /* Meanwhile B makes 200 sites. */
+  S = GetState(TB);
+  S.gpr[R11] = Base + 16 * 100;
+  S.gpr[RCX] = 200;
+  SetState(TB, &S);
+  St = RunFrom(TB, Loop, M.StackTop - 0x8000);
+  Check(St.reason == FEXMAC_STOP_HALT, "B's 200 points: stop %s", StopName(St.reason));
+  __atomic_store_n(&PauseRelease, 1, __ATOMIC_RELEASE);
+  pthread_join(T, NULL);
+  fexmac_testing_set_registry_pause(1, NULL);
+  Check(RA.Stop.reason == FEXMAC_STOP_HALT && Counts[10] == 1, "A after the tables were replaced: stop %s, point 10 called %u times",
+        StopName(RA.Stop.reason), Counts[10]);
+  int Wrong = 0;
+  for (int i = 0; i < 300; ++i) {
+    Wrong += Counts[i] != ((i < 11 || (i >= 100 && i < 300)) ? 1u : 0u);
+  }
+  Check(Wrong == 0, "%d points called a wrong number of times", Wrong);
+  fexmac_thread_destroy(TA);
+  fexmac_thread_destroy(TB);
+  fexmac_context_destroy(Context);
+}
+#endif
+
+#ifdef HOSTCALL_HOOKS
+/* hc-undo-record-cleared-on-entry: an undo record left set in the thread's state (as before
+ * round 5's fix a far call or iretq left one) must not reach the next fault, whether the
+ * embedder sets a new state first or just runs again: fexmac_thread_set_state and a run's
+ * entry clear it (defence in depth; the undo-fix review, L1). */
+static void UndoPlantedCase(int WithSetState) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  Bytes(&A, "48 8b 03"); /* mov rax, [rbx]: rbx inaccessible */
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = Start;
+  S.gpr[RSP] = M.StackTop - 0x80;
+  S.gpr[RBX] = (uint64_t)(uintptr_t)M.Hole;
+  if (!WithSetState) {
+    SetState(Thread, &S);
+  }
+  fexmac_testing_plant_undo_record(Thread, 0x1234560);
+  if (WithSetState) {
+    SetState(Thread, &S);
+  }
+  const fexmac_stop Stop = Run(Thread);
+  const fexmac_x86_state After = GetState(Thread);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && After.gpr[RSP] == M.StackTop - 0x80,
+        "%s: stop %s, rsp at the fault 0x%" PRIx64 " (0x%" PRIx64 " wanted; 0x1234560 is the planted record)",
+        WithSetState ? "record planted, then set_state" : "record planted after set_state, then run", StopName(Stop.reason), After.gpr[RSP],
+        M.StackTop - 0x80);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+static void TestUndoRecordClearedOnEntry(void) {
+  UndoPlantedCase(1);
+  UndoPlantedCase(0);
+}
+#endif
+
+#ifdef HOSTCALL_HOOKS
+/* hc-registry-no-read-lock: with a point registered (on a page of its own), translating
+ * 600 blocks of ordinary code on other pages makes no registry lock acquisition and no
+ * exact search: the decoder asks about every instruction, and each answer must come from
+ * the registry's lock-free filter (round 5, 1c: the lock serialised translation across
+ * threads). The point itself still works. */
+static void TestRegistryNoReadLock(void) {
+  fexmac_install_fault_handlers();
+  struct Mem M = MapMem();
+  Writable(&M);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  RegisterMem(Context, &M);
+  uint32_t Calls = 0;
+  const uint64_t Point = (uint64_t)(uintptr_t)M.Hole + 0x40;
+  CheckResult(fexmac_host_call_add(Context, Point, IndexCountHost, &Calls), FEXMAC_OK, "add");
+  /* 600 blocks of four `add rax, 1` and a `jmp` to the next, then hlt. */
+  struct Asm A = {M.Code, 0};
+  const uint64_t Start = Here(&A);
+  MovImm(&A, RAX, 0);
+  for (int b = 0; b < 600; ++b) {
+    for (int i = 0; i < 4; ++i) {
+      Bytes(&A, "48 83 c0 01");
+    }
+    JmpTo(&A, Here(&A) + 5);
+  }
+  Hlt(&A);
+  const uint64_t Calling = Here(&A);
+  CallTo(&A, Point);
+  Hlt(&A);
+  fexmac_thread* Thread = NULL;
+  CheckResult(fexmac_thread_create(Context, &Thread), FEXMAC_OK, "thread");
+  uint64_t Locks0, Exact0, Locks1, Exact1;
+  fexmac_testing_host_call_registry_counts(&Locks0, &Exact0);
+  fexmac_stop S = RunFrom(Thread, Start, M.StackTop);
+  fexmac_testing_host_call_registry_counts(&Locks1, &Exact1);
+  const fexmac_x86_state St = GetState(Thread);
+  Check(S.reason == FEXMAC_STOP_HALT && St.gpr[RAX] == 2400, "ordinary code: stop %s, rax %" PRIu64, StopName(S.reason), St.gpr[RAX]);
+  Check(Locks1 - Locks0 == 0, "translating 600 blocks of ordinary code took the registry's lock %" PRIu64 " times (0 wanted)",
+        Locks1 - Locks0);
+  Check(Exact1 - Exact0 == 0, "translating 600 blocks of ordinary code made %" PRIu64 " exact registry searches (0 wanted)",
+        Exact1 - Exact0);
+  S = RunFrom(Thread, Calling, M.StackTop);
+  Check(S.reason == FEXMAC_STOP_HALT && Calls == 1, "the point: stop %s, %u calls", StopName(S.reason), Calls);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+#endif
+
 #ifdef HOSTCALL_HOOKS
 /* ---- The call/return stack after nested calls (test-only build) ---- */
 
@@ -2851,6 +3627,7 @@ static void TestBoundaryBarriers(void) {
   BarrierCase(Deferred, 2, 1, 1, "TSODEFERRED after the switch");
 }
 
+
 static void TestCallRetAfterNesting(void) {
   fexmac_install_fault_handlers();
   struct Mem M = MapMem();
@@ -2884,6 +3661,14 @@ static const struct Subtest Subtests[] = {
   {"hc-abi", TestAbi, 0, NULL, NULL, 0},
   {"hc-loops-options", TestLoops, 0, NULL, NULL, 0},
   {"hc-register-translated", TestRegisterTranslated, 0, NULL, NULL, 0},
+  {"hc-registry-shared-page", TestRegistrySharedPage, 0, NULL, NULL, 0},
+  {"hc-add-from-signal-handler", TestAddFromSignalHandler, 0, NULL, NULL, 0},
+  {"fault-after-iretq", TestFaultAfterIretq, 0, NULL, NULL, 0},
+  {"rv-callf32-xfer-then-fault", TestRvCallf32Xfer, 0, NULL, NULL, 0},
+  {"rv-callf64-xfer-then-fault", TestRvCallf64Xfer, 0, NULL, NULL, 0},
+  {"rv-iretq-xfer-then-fault", TestRvIretqXfer, 0, NULL, NULL, 0},
+  {"rv-same-block-and-next", TestRvSameBlockAndNext, 0, NULL, NULL, 0},
+  {"hc-registry-sites-threads", TestRegistrySitesThreads, 0, NULL, NULL, 0},
   {"hc-multiblock-branch", TestMultiblockBranch, 0, NULL, NULL, 0},
   {"hc-registration-rules", TestRegistrationRules, 0, NULL, NULL, 0},
   {"hc-actions-exact-faults", TestActions, 0, NULL, NULL, 0},
@@ -2918,6 +3703,14 @@ static const struct Subtest Subtests[] = {
   {"nest-code-buffer-switch", TestNestCodeBufferSwitch, 0, NULL, NULL, 0},
   {"hc-stop-callret", TestStopCallRet, 0, NULL, NULL, 0},
   {"hc-boundary-barriers", TestBoundaryBarriers, 0, NULL, NULL, 0},
+  {"hc-registry-no-read-lock", TestRegistryNoReadLock, 0, NULL, NULL, 0},
+  {"hc-undo-record-cleared-on-entry", TestUndoRecordClearedOnEntry, 0, NULL, NULL, 0},
+  {"hc-registry-binding-kept", TestRegistryBindingKept, 0, NULL, NULL, 0},
+  {"hc-registry-add-out-of-memory", TestRegistryAddOutOfMemory, 0, NULL, NULL, 0},
+  {"hc-assertion-takes-no-lock", TestAssertionTakesNoLock, 0, NULL, NULL, 0},
+  {"hc-registry-removal-clears-filter", TestRegistryRemovalClearsFilter, 0, NULL, NULL, 0},
+  {"hc-registry-removed-while-entering", TestRegistryRemovedWhileEntering, 0, NULL, NULL, 0},
+  {"hc-registry-old-table-kept", TestRegistryOldTableKept, 0, NULL, NULL, 0},
 #endif
 };
 

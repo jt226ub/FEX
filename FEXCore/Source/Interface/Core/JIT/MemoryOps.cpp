@@ -1329,7 +1329,13 @@ DEF_OP(VStoreVectorMasked) {
     };
 
     // Prepare yourself adventurer. For a masked store without instructions that implement it.
+#ifdef __APPLE__
+    // Also 64-bit: maskmovq (OpcodeDispatcher, macOS port). The element loop below works
+    // from the operation's own size, so 64 and 128 bits are both handled.
+    LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit || OpSize == IR::OpSize::i64Bit, "Only supports 64- and 128-bit without SVE256");
+#else
     LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Only supports 128-bit without SVE256");
+#endif
     size_t NumElements = IR::NumElements(IROp->Size, IROp->ElementSize);
 
     // Use VTMP1 as the temporary destination

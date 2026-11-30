@@ -55,7 +55,7 @@ static void* WorkerMain(void* Arg) {
   W->Stop = Run(W->Thread);
   return NULL;
 }
-static volatile int ChurnDone;
+static int ChurnDone;
 struct Churner {
   fexmac_context* Context;
   uint64_t Point, Other;
@@ -64,7 +64,7 @@ struct Churner {
 };
 static void* ChurnMain(void* Arg) {
   struct Churner* C = Arg;
-  while (!ChurnDone) {
+  while (!__atomic_load_n(&ChurnDone, __ATOMIC_ACQUIRE)) {
     if (fexmac_host_call_add(C->Context, C->Point, ChurnHost, NULL) != FEXMAC_OK) {
       ++C->Errors;
     }
@@ -123,36 +123,44 @@ static void TestMtChurn(void) {
     W[i].Rsp = (uint64_t)(uintptr_t)Stacks + 0x10000 * (uint64_t)(i + 1) - 0x100;
     W[i].Counters = (uint64_t)(uintptr_t)Data + 0x100 * (uint64_t)i;
   }
+  /* Rounds of the same run until both paths have been taken, at most 50: since translation
+   * stopped taking the registry's lock (round 5) a round can end in about 20 ms, before the
+   * churner's registration has once been seen by a translation. Every round is checked. */
   struct Churner C = {Context, P, P + 0x100, 0, 0};
-  ChurnDone = 0;
-  pthread_t CT;
-  const uint64_t T0 = NowNs();
-  pthread_create(&CT, NULL, ChurnMain, &C);
-  for (int i = 0; i < Workers + Permanent; ++i) {
-    pthread_create(&T[i], NULL, WorkerMain, &W[i]);
-  }
-  for (int i = 0; i < Workers + Permanent; ++i) {
-    pthread_join(T[i], NULL);
-  }
-  ChurnDone = 1;
-  pthread_join(CT, NULL);
-  const uint64_t T1 = NowNs();
-  int Bad = 0;
+  int Bad = 0, Rounds = 0;
   uint64_t GuestSum = 0, HostSum = 0;
-  for (int i = 0; i < Workers + Permanent; ++i) {
-    const uint64_t* Cnt = (const uint64_t*)(uintptr_t)W[i].Counters;
-    if (W[i].Stop.reason != FEXMAC_STOP_HALT || Cnt[0] + Cnt[1] != Iterations) {
-      printf("    worker %d: stop %d at %#" PRIx64 ", guest %" PRIu64 " + host %" PRIu64 "\n", i, W[i].Stop.reason, W[i].Stop.instruction_address, Cnt[0],
-             Cnt[1]);
-      ++Bad;
+  const uint64_t T0 = NowNs();
+  do {
+    memset(Data, 0, 0x2000);
+    __atomic_store_n(&ChurnDone, 0, __ATOMIC_RELEASE);
+    pthread_t CT;
+    pthread_create(&CT, NULL, ChurnMain, &C);
+    for (int i = 0; i < Workers + Permanent; ++i) {
+      pthread_create(&T[i], NULL, WorkerMain, &W[i]);
     }
-    if (i < Workers) {
-      GuestSum += Cnt[0];
-      HostSum += Cnt[1];
+    for (int i = 0; i < Workers + Permanent; ++i) {
+      pthread_join(T[i], NULL);
     }
-  }
-  printf("  %d threads, %" PRIu64 " add/remove cycles meanwhile, %.1f ms; churned address: %" PRIu64 " guest-code runs, %" PRIu64 " host calls\n",
-         Workers + Permanent, C.Cycles, (double)(T1 - T0) / 1e6, GuestSum, HostSum);
+    __atomic_store_n(&ChurnDone, 1, __ATOMIC_RELEASE);
+    pthread_join(CT, NULL);
+    for (int i = 0; i < Workers + Permanent; ++i) {
+      const uint64_t* Cnt = (const uint64_t*)(uintptr_t)W[i].Counters;
+      if (W[i].Stop.reason != FEXMAC_STOP_HALT || Cnt[0] + Cnt[1] != Iterations) {
+        printf("    round %d, worker %d: stop %d at %#" PRIx64 ", guest %" PRIu64 " + host %" PRIu64 "\n", Rounds, i, W[i].Stop.reason,
+               W[i].Stop.instruction_address, Cnt[0], Cnt[1]);
+        ++Bad;
+      }
+      if (i < Workers) {
+        GuestSum += Cnt[0];
+        HostSum += Cnt[1];
+      }
+    }
+    ++Rounds;
+  } while (Rounds < 50 && !(HostSum > 0 && GuestSum > 0 && C.Cycles > 10));
+  const uint64_t T1 = NowNs();
+  printf("  %d threads, %d round(s), %" PRIu64 " add/remove cycles meanwhile, %.1f ms; churned address: %" PRIu64 " guest-code runs, %" PRIu64
+         " host calls\n",
+         Workers + Permanent, Rounds, C.Cycles, (double)(T1 - T0) / 1e6, GuestSum, HostSum);
   Check(Bad == 0 && C.Errors == 0, "every call counted exactly once, every thread halted, no registration error (%d bad, %d errors)", Bad, C.Errors);
   Check(HostSum > 0 && GuestSum > 0 && C.Cycles > 10, "both paths were exercised");
   for (int i = 0; i < Workers + Permanent; ++i) {

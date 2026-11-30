@@ -17,6 +17,12 @@ Related documents:
 
 ## Where it stands
 
+**Supported systems:** built for macOS 26.0 and later; run by the project only on macOS 27
+(no machine with macOS 26). Every binary's minimum is 26.0 (`CMAKE_OSX_DEPLOYMENT_TARGET`,
+checked by `Scripts/macos_check_linkage.sh`); builds with the command line tools' SDK 27.2,
+Xcode 26.5 and Xcode 27.2 compile with no unguarded use of an interface newer than 26.0
+(none is used), and no binary has a weak import (round 5).
+
 Branches: the port is on this fork's `main` and on `macos/v1`, the integration branch for
 further work (`main` is no longer a mirror of upstream; see `CLAUDE.md`). The 1.0 exit
 criteria, criterion by criterion with evidence and limits: "Result" in
@@ -1519,7 +1525,7 @@ not built on Linux.
 | `Scripts/macos_asm_tests.py --cache-dir DIR --cache-passes 2` | The instruction tests cold then warm; fails if a warm result differs, a finished warm run compiled anything, or an entry was rejected | pass (two modes and the jit_1 subset) | pass, all four modes and the jit_1 subset, both |
 | `FEXCoreASMTestRunner` with `Scripts/macos_asm_tests.py`, checked by `Scripts/macos_asm_check.py` against `Scripts/macos_asm_floor.txt` | Upstream's 2,292 assembly instruction tests plus the port's four in `unittests/macOS/ASM`, in four modes | 2,257 pass, 15 expected failures, 14 skips in each mode (the VM lacks CPU features), 0 unexpected | 2,265 pass, 15 expected failures, 6 skips in each mode, 0 unexpected, both; also Xcode leg |
 | `Scripts/macos_asm_tests.py --smc mtrack` on `SelfModifyingCode/` | The self-modifying-code tests with detection by write protection (package D) | pass, 3 of 3 per mode | pass, 3 of 3 per mode, both |
-| `Scripts/macos_fault_diff.py` with `fexmac_fault_diff` | Differential test of guest-fault delivery: 368 programs at 1.0, 709 since the round 4 integration, each also with three flag preludes (1,472, now 2,836 cases), in 4 modes and 4 ways including a get/set-state round trip; the known differences are in `fault_diff_known.txt` (8 since the final review of round 4) | pass | pass, both, 0 failures |
+| `Scripts/macos_fault_diff.py` with `fexmac_fault_diff` | Differential test of guest-fault delivery: 368 programs at 1.0, 709 since the round 4 integration, 745 since round 5, each also with three flag preludes (1,472, 2,836, now 2,980 cases), in 4 modes and 4 ways including a get/set-state round trip; the known differences are in `fault_diff_known.txt` (8 since the final review of round 4) | pass | pass, both, 0 failures |
 | `FEXCoreOrderingTest` | Multi-thread x86 memory-ordering litmus tests and misaligned locked-operation counts, in three emulation modes; see "x86 memory ordering between threads" | pass; with emulation off or scalar, a forbidden outcome that does not appear only warns | pass, both, in each mode, the forbidden outcomes required with emulation off and scalar; 1,000 starts; also Xcode leg. The `--soak` figures in that section were measured by hand. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak). |
 | `FEXCoreMutexWakeTest` | The core's reader-writer lock never loses a wake-up, in six queueing orders | pass | pass, both; also Xcode leg; with the bug restored, two orders hang (by hand) |
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
@@ -1821,6 +1827,33 @@ names.
   in the key. Test: `fexmac_library_test cache-identity-*` (compiled 0 across binaries
   with one identity, everything without one or with another library build; failed
   before).
+## Found in round 5 (macos/wp-r5-checks)
+
+- **Fixed: the state at a fault after a successful `iretq` or far call was wrong** (since
+  round 4's undo records): the record's clear was emitted after the instruction's block
+  exit and never ran, so the next fault in an instruction without a record of its own took
+  rsp and the flags from the stale record. Every block exit now clears a set record first
+  (`fexmac_hostcall_test fault-after-iretq`, which failed before; code-cache port revision
+  13). Found from the second registry review's assertion build, whose IR validation
+  rejected the block. Its reach was wider than "the next fault" (the undo-fix review): on
+  `macos/v1`, after an `iretq` (and after a far call), a store to a page holding translated
+  code, handled by the write-protection path, silently resumed with the wrong rsp and
+  flags, with no fault reported to the embedder (fault differential `u-iretq-then-store-ro`,
+  smc way). Since round 5 the record is also cleared by `fexmac_thread_set_state` and at
+  the entry of a run (`hc-undo-record-cleared-on-entry`), and an assertion build checks
+  that no record is set at a `Break` or `Thunk` exit.
+- **Fixed: an assertions-enabled build (`-DENABLE_ASSERTIONS=ON`) died in the suite** (also
+  on `macos/v1`; release builds were not affected): `and` on memory in byte and word form
+  passed an 8- or 16-bit size to `_And`; the masked store of `maskmovq` (64 bits) hit a
+  128-bit-only assertion; a block that translates no instruction (an unsupported one, a clean
+  stop on macOS) left the decoder's buffer owned. With these, and the undo-record fix, the
+  whole suite passes under assertions (round 5 report, 1c-1d, "Follow-up 3").
+- **Fixed: host-call registry** (the round 5 follow-ups to 1c): translation looks points up
+  without a lock; registrations that run out of memory are refused with
+  `FEXMAC_ERROR_OUT_OF_MEMORY`; changes from a signal handler interrupting guest code are
+  refused with `FEXMAC_ERROR_BUSY`; the core's checks that the invalidation lock is held no
+  longer take it in a release build.
+
 ## Found in round 4 (all fixed in round 4)
 
 - **Fixed: code on a host page with mixed protections could run
@@ -1997,6 +2030,12 @@ the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test lin
   WHAT"). Tests
   `fexmac_memory_test mc-*`, `fexmac_memory_hook_test`, `g0-*`; design
   `docs/macOS-foreign-memory-design.md`.
+
+- **A 64-bit far call (`call far` with REX.W) cannot reach guest code on macOS:** the core
+  reads its operand as m16:32 (a 32-bit offset and the selector at +4) even with REX.W, as
+  upstream does, and guest code is always above 4 GB here (macOS reserves the low 4 GB). A
+  guest that relies on m16:64 far calls jumps to a truncated address (round 5, the undo-fix
+  review).
 
 Every limit of the port at 1.0, in one place, with where it is explained. None of them is
 an unexplained test failure.
@@ -2228,19 +2267,41 @@ From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
   --launches 9`), and anything on a second chip generation.
 - **Physical-Mac runner:** a dedicated non-admin macOS user for the runner (the owner's
   to set up); until then no nightly schedule. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).
-- **Translation does not scale with threads in one process** (found by the round 4
-  review, also on `macos/v1`): 8 threads translate about as many blocks per second as 1
-  (0.8 to 0.9 million), while 8 processes reach about 5.2 million together. Samples show
-  the shared guest-to-host map's lock (taken for writing for every block and its links)
-  and the copy of each block into the shared code buffer. Per-thread code-buffer chunks
-  and a map that does not serialise writers would be the fix (not done). Pre-translation
-  should use several processes meanwhile.
+- **Translation with several threads in one process** (round 4 review; measured for a
+  caller in round 5, 1c, M6, fast cores, load 8 to 20, provisional). A guest whose 8
+  threads each enter 10 MiB of new compiled x86-64 code at once waited 3.7 to 4.1 s with
+  a host-call point registered, as long as one thread translating all 80 MiB: the
+  host-call registry took a `std::shared_mutex` for every decoded instruction. **Fixed in
+  round 5** (the registry answers translations without a lock): 0.62 to 0.96 s, the same as
+  with no point registered, against 0.43 s for one thread and 10 MiB and 0.6 to 0.9 s for 8
+  processes; an empty host call still costs about 50 ns. Still open, all in the core:
+  threads entering the SAME code translate it up to 5 times over (blocks are claimed only
+  after translating; with the fix, 8 threads on one 10 MiB take 0.46 s, as long as one
+  thread alone); the code buffer discards every translation when it grows (16, 32, 64,
+  128 MB) and whenever 128 MB is full, and host code is about 2.3 bytes per byte of guest
+  code run, so a guest that runs 100 MiB of code twice translates all of it twice (451,428
+  translations, 6.1 s and 6.4 s; with the code cache the second pass loads 225,712 blocks
+  from it in 1.1 s); for tiny blocks (round 4's probe, 1.4 us each) the guest-to-host map's
+  lock is the limit (waits for it are 80% of compile time at 8 threads); the copy into the
+  code buffer is 1% of the time with real code and about 8% with tiny blocks (round 4's
+  samples overstated it: on macOS an ITIMER_PROF sample lands after a kernel entry, not
+  where the time is spent). Proposals with costs (one translation per block under races, a
+  buffer that keeps translations, a lock-free map reader, per-thread code-buffer chunks):
+  the round 5 report (1c). Tools: `Scripts/macos_startup_bench.py`, `fexmac_startup_bench`.
 - **Package F:** the cache's Linux build is unverified (Linux is advisory). Its macOS
   out-of-space paths are tested since round 4 (`Scripts/macos_cache_nospace_tests.py`:
   new database, append, rotation, a several-megabyte batch; one defect found and fixed).
 
-- **Instruction tests:** five tests the Mac runner skips for CPU features the guest
-  CPUID does not report pass on Linux and could be run on the Mac too ("Test jobs").
+- **Instruction tests:** the five tests the Mac runner skips for CPU features
+  (`VEX/sha512`, `VEX/vpmadd52luq`, `VEX/vpmadd52huq`, `VEX/avx_vnni_int8`,
+  `VEX/avx_vnni_int16`) cannot run anywhere: the translator implements none of SHA512,
+  AVX-IFMA, AVX-VNNI-INT8 or AVX-VNNI-INT16 (no decoder entries; their CPUID bits are 0 in
+  `CPUID.cpp`), and run without the feature check each stops at its first such
+  instruction with #UD in all four modes (round 5). On Linux they are not run either:
+  upstream's `TestHarnessRunner` returns success for a test whose features are missing
+  (`TestHarnessRunner.cpp` 273). Not a Mac limit: the M6 has FEAT_SHA512, I8MM and
+  DotProd an implementation could use. The sixth skip, `SecondaryModRM/Reg_7_1`, needs
+  Linux system calls.
 - **Repository settings** for the owner ("Repository settings the owner should apply").
 
 Closed in round 4 (`macos/wp-r4-library`): package C's sentence (a sent SIGSEGV or SIGBUS

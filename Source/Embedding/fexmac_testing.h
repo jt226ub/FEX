@@ -195,6 +195,33 @@ FEXMAC_EXPORT void fexmac_testing_break_release(int enable);
  * that holds no translation (not wrong: slower; for measuring). */
 FEXMAC_EXPORT void fexmac_testing_always_move_to_checks(int enable);
 
+/* The host-call registry's read path since the process started (round 5): lock
+ * acquisitions made by a translation's lookups (HLE::SyscallHandler::HostCallAt and
+ * HostCallInRange), and lookups that went past the registry's cheap filters to its exact
+ * search. Either may be NULL. */
+FEXMAC_EXPORT void fexmac_testing_host_call_registry_counts(uint64_t* reader_locks, uint64_t* exact_lookups);
+
+/* Called (NULL to stop) on the thread concerned: where 0, in a host call right after the
+ * point's binding is read; where 1, in the registry's lock-free site search right after it
+ * has read the table; where 2, in a host call right before the binding is read. For tests that change the registry while a reader is there. */
+FEXMAC_EXPORT void fexmac_testing_set_registry_pause(int where, void (*hook)(void));
+
+/* The next `count` allocations of the host-call registry's own memory (its page filter,
+ * table of sites and bindings) fail, as when the process is out of memory. */
+FEXMAC_EXPORT void fexmac_testing_fail_registry_allocations(int count);
+
+/* Discards translations of [address, address + size) WITHOUT the core's code invalidation
+ * lock, which the core requires and checks: for the test that those checks change nothing
+ * in a release build (they used to take the lock and keep it). */
+FEXMAC_EXPORT fexmac_result fexmac_testing_invalidate_without_lock(fexmac_context* context, uint64_t address, uint64_t size);
+
+/* Leaves an undo record (rsp only) set in the thread's state, as a stopped instruction
+ * before round 5's fix could (for the tests that set_state and run entry clear it). */
+FEXMAC_EXPORT void fexmac_testing_plant_undo_record(fexmac_thread* thread, uint64_t rsp);
+
+/* 1 if the library and core were built with assertions (-DENABLE_ASSERTIONS=ON). */
+FEXMAC_EXPORT int fexmac_testing_assertions_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

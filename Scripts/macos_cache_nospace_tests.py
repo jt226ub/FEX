@@ -189,10 +189,24 @@ def main():
     image = os.path.join(work, "nospace.dmg")
     # The mount point is a new private directory under the temporary directory: hdiutil
     # refuses to mount on a directory of another (external) volume ("Permission denied").
-    volume = tempfile.mkdtemp(prefix="fexmac-nospace-")
-    subprocess.run(["hdiutil", "create", "-size", args.size, "-fs", "HFS+", "-volname", "fexnospace", "-ov", image], check=True,
-                   capture_output=True, timeout=120)
-    subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", volume, image], check=True, capture_output=True, timeout=120)
+    # When TMPDIR is on such a volume, the system's temporary directory (on the boot
+    # volume) is used for the mount point instead; the image itself stays under --work.
+    mount_parent = tempfile.gettempdir()
+    if os.stat(mount_parent).st_dev != os.stat("/private/tmp").st_dev:
+        mount_parent = "/private/tmp"
+    volume = tempfile.mkdtemp(prefix="fexmac-nospace-", dir=mount_parent)
+    for cmd in (["hdiutil", "create", "-size", args.size, "-fs", "HFS+", "-volname", "fexnospace", "-ov", image],
+                ["hdiutil", "attach", "-nobrowse", "-mountpoint", volume, image]):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            print("cannot %s the disk image (%s): %s" % (cmd[1], " ".join(cmd), (r.stderr or r.stdout).strip()))
+            if os.path.exists(image):
+                os.unlink(image)
+            if os.path.isdir(volume) and not os.listdir(volume):
+                os.rmdir(volume)
+            print("0 passed, 1 failed")
+            print("FAIL: setup")
+            return 1
     try:
         print("volume %s, %d bytes free" % (volume, free_bytes(volume)))
         # New file: nothing on the volume yet for this cache.

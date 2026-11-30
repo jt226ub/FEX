@@ -69,6 +69,17 @@ set(FEXMAC_BUNDLE_ARCHIVES
   $<TARGET_FILE:cephes_128bit> $<TARGET_FILE:softfloat_3e> $<TARGET_FILE:rpmalloc>)
 set(FEXMAC_BUNDLE_DEPENDS FEXCore Common JemallocLibs FEXCore_Base cpp-optparse tiny-json fmt xxhash cephes_128bit softfloat_3e rpmalloc
   "${FEXMAC_EXPORTS}" "${FEXMAC_NO_HOOKS_CHECK}" "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake")
+# The prelink runs the compiler driver by hand, so it gets the build's SDK and deployment
+# target by hand too: without them it uses xcrun's default SDK, and with another toolchain
+# (an Xcode leg) the bundle's object is made for another macOS than the rest of the build
+# ("object file ... was built for newer 'macOS' version (28.0) than being linked (26.5)").
+set(FEXMAC_PRELINK_FLAGS -arch arm64)
+if (CMAKE_OSX_SYSROOT)
+  list(APPEND FEXMAC_PRELINK_FLAGS -isysroot "${CMAKE_OSX_SYSROOT}")
+endif()
+if (CMAKE_OSX_DEPLOYMENT_TARGET)
+  list(APPEND FEXMAC_PRELINK_FLAGS "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
 function(fexmac_bundle_from Library Bundle Name)
   set(Stage1 "${CMAKE_CURRENT_BINARY_DIR}/${Name}_stage1.o")
   set(IDSource "${CMAKE_CURRENT_BINARY_DIR}/${Name}_build_id.c")
@@ -77,11 +88,11 @@ function(fexmac_bundle_from Library Bundle Name)
   add_custom_command(
     OUTPUT "${Bundle}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Lib"
-    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Stage1}"
+    COMMAND ${CMAKE_CXX_COMPILER} ${FEXMAC_PRELINK_FLAGS} -nostdlib -r -o "${Stage1}"
       -Wl,-force_load,$<TARGET_FILE:${Library}> ${FEXMAC_BUNDLE_ARCHIVES}
     COMMAND ${CMAKE_COMMAND} -DOBJECT=${Stage1} -DOUTPUT=${IDSource} -P "${CMAKE_CURRENT_SOURCE_DIR}/MakeBuildID.cmake"
-    COMMAND ${CMAKE_C_COMPILER} -arch arm64 -c -o "${IDObject}" "${IDSource}"
-    COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -nostdlib -r -o "${Prelinked}" "${Stage1}" "${IDObject}"
+    COMMAND ${CMAKE_C_COMPILER} ${FEXMAC_PRELINK_FLAGS} -c -o "${IDObject}" "${IDSource}"
+    COMMAND ${CMAKE_CXX_COMPILER} ${FEXMAC_PRELINK_FLAGS} -nostdlib -r -o "${Prelinked}" "${Stage1}" "${IDObject}"
       -Wl,-exported_symbols_list,${FEXMAC_EXPORTS}
     COMMAND ${CMAKE_COMMAND} -E rm -f "${Bundle}"
     COMMAND libtool -static -no_warning_for_no_symbols -o "${Bundle}" "${Prelinked}"
@@ -362,3 +373,36 @@ if (FEXMAC_NASM)
   target_link_libraries(fexmac_example_first_embedder PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
   set_property(TARGET fexmac_example_first_embedder APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
 endif()
+
+# What a caller waits for when guest threads enter new code at once (round 5, 1c). A
+# measurement; Scripts/macos_startup_bench.py builds its guest and runs it.
+add_executable(fexmac_startup_bench tests/StartupBench.c)
+set_target_properties(fexmac_startup_bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(fexmac_startup_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(fexmac_startup_bench PRIVATE -Wall -Wextra -Werror)
+add_dependencies(fexmac_startup_bench fexmac_bundle)
+target_link_libraries(fexmac_startup_bench PRIVATE "${FEXMAC_BUNDLE}" c++ Threads::Threads)
+set_property(TARGET fexmac_startup_bench APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+
+# The host-call registry's page filter and table of sites (HostCallTables.h), checked
+# directly against a model (round 5, adopted from the review's white-box harness).
+add_executable(fexmac_registry_tables_test tests/RegistryTablesTest.cpp)
+target_include_directories(fexmac_registry_tables_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(fexmac_registry_tables_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(fexmac_registry_tables_test PRIVATE Threads::Threads)
+
+# Stress and interleaving tests of the host-call registry (round 5, adopted from the review):
+# fexmac_registry_test links the standalone archive, fexmac_registry_hook_test the test-only
+# build (REG_HOOKS: the subtests that pause readers and count the registry's slow paths).
+foreach(RS fexmac_registry_test fexmac_registry_hook_test)
+  add_executable(${RS} tests/RegistryStressTest.c tests/TestSupport.c)
+  set_target_properties(${RS} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+  target_include_directories(${RS} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(${RS} PRIVATE -Wall -Wextra -Wno-unused-function)
+  target_link_libraries(${RS} PRIVATE Threads::Threads)
+endforeach()
+add_dependencies(fexmac_registry_test fexmac_bundle)
+target_link_libraries(fexmac_registry_test PRIVATE "${FEXMAC_BUNDLE}" c++)
+set_property(TARGET fexmac_registry_test APPEND PROPERTY LINK_DEPENDS "${FEXMAC_BUNDLE}")
+target_compile_definitions(fexmac_registry_hook_test PRIVATE REG_HOOKS=1)
+target_link_libraries(fexmac_registry_hook_test PRIVATE fexmac_testing)

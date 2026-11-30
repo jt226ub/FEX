@@ -1018,9 +1018,10 @@ machine (the round 2 report gives the command).
 ### Guest memory faults: what is exact
 
 Checked by `Scripts/macos_fault_diff.py` (the package D review's differential harness,
-kept as a permanent test; tool `fexmac_fault_diff`): 709 programs since the round 4
-integration (368 at 1.0), each also run with three flag preludes inserted right before the
-marked instruction (CF PF AF SF OF set; ZF PF set; all clear), so 2,836 in all, each with
+kept as a permanent test; tool `fexmac_fault_diff`): 745 programs since round 5 (709 at the
+round 4 integration, 368 at 1.0; round 5 added 36 with a fault right after an instruction
+that saves an undo record), each also run with three flag preludes inserted right before the
+marked instruction (CF PF AF SF OF set; ZF PF set; all clear), so 2,980 in all, each with
 one marked
 instruction that faults on a test page, in all four multiblock/TSO combinations, each
 translated with `SMCCHECKS` full and none, comparing the complete guest state (all GPRs,
@@ -1199,8 +1200,19 @@ how it is implemented, why, what it costs and how it is tested.
   continues it (and returns `FEXMAC_STOP_RETURNED` when it returns),
   `fexmac_thread_call_abandon` drops it. A host thread that has never run guest code
   creates a thread, sets `rsp`, and calls.
-- **Registration costs and limits.** A range costs nothing per point until a point is
-  first reached; a single point about 120 bytes and 0.4 µs (the reviewer: 40,000 single
+- **Registration costs and limits.** Register import tables as ranges, on pages that hold
+  no code. A range costs nothing per point until a point is first reached, apart from 32
+  to 64 bytes for each 4K guest page holding one of its points (the registry's page
+  filter, an open-addressed table kept at most half full; for at most 65,536 pages, so up
+  to 4 MiB; a range over more pages is kept as one entry). The filter never shrinks: after
+  400,000 single points on separate pages are removed, about 16 MiB stay until the context
+  is destroyed. A point's site, once reached, costs up to about 128 bytes more in the
+  lock-free table translations search (with its replaced copies). Translations look points
+  up without a lock: code on pages without points pays nothing measurable, but code on the
+  same 4K pages as points (or inside the span of a range over more than 65,536 pages) pays
+  an exact search for every decoded instruction, about +10 ns per instruction with 40,000
+  points registered and +30 ns with 400,000 (about +60% on that code's translation;
+  measured by the round 5 review). A single point about 120 bytes and 0.4 µs (the reviewer: 40,000 single
   points in 16-18 ms and 4.85 MB, 400,000 in 184-351 ms and 44.8 MB; as one range under
   0.1 ms and nothing). Register evenly spaced import tables as ranges. A range has at
   most 2^32 - 1 points; a guest call at most 2^20 stack words. The per-point record of a

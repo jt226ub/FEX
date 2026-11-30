@@ -435,6 +435,51 @@ def _masked_cases():
 
 CASES += _masked_cases()
 
+
+# Round 5, after the undo-record fix (adopted from its review, reviewer C,
+# review-r5-undo/notes/after_record_cases.py): a fault in the instruction right AFTER each
+# instruction that saves an undo record, in the same block and in the next block (iretq).
+# Before the fix the iretq cases failed (rsp and flags from the stale record), also on the
+# write-protection path where no fault reaches the embedder.
+def _after_record_cases():
+    # iretq frame built in the program: rip=label 1, cs, rflags 0x247 (CF PF ZF IF), rsp, ss.
+    IRET_FRAME = ("mov rcx, rsp\nsub rcx, 0x40\nmov eax, ss\npush rax\npush rcx\npush 0x247\nmov eax, cs\npush rax\n"
+                  "lea rax, [rip+1f]\npush rax\n")
+
+    C = []
+    for f, prot, tag in (("mov rax, [r15]", 0, "load-none"), ("mov qword ptr [r15], rax", 1, "store-ro")):
+        # enter with nesting: same block (falls through)
+        C.append(("u-enter1-then-%s" % tag, "lea rbp, [rdi+0x200]\nenter 16, 1\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-enter3-then-%s" % tag, "lea rbp, [rdi+0x200]\nenter 32, 3\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-enter16-2-then-%s" % tag, "lea rbp, [rdi+0x200]\ndata16 enter 16, 2\nFAULT: %s\nhlt" % f, prot))
+        # enter, then a jump: next block without multiblock, an internal branch with it
+        C.append(("u-enter2-jmp-%s" % tag, "lea rbp, [rdi+0x200]\nenter 16, 2\njmp 1f\nint3\n1: FAULT: %s\nhlt" % f, prot))
+        # enter, then a conditional jump: both arms
+        C.append(("u-enter2-jcc-taken-%s" % tag, "lea rbp, [rdi+0x200]\nenter 16, 2\nxor eax, eax\njz 1f\nint3\n1: FAULT: %s\nhlt" % f, prot))
+        C.append(("u-enter2-jcc-not-%s" % tag, "lea rbp, [rdi+0x200]\nenter 16, 2\nxor eax, eax\njnz 1f\nFAULT: %s\n1: hlt" % f, prot))
+        # enter in a loop with a back-edge, the fault after the loop
+        C.append(("u-enter-loop-%s" % tag, "mov ecx, 3\n2: lea rbp, [rdi+0x200]\nenter 16, 1\nleave\ndec ecx\njnz 2b\nFAULT: %s\nhlt" % f, prot))
+        # iretq: always ends its block; the fault is in the next block
+        C.append(("u-iretq-then-%s" % tag, IRET_FRAME + "iretq\n1: FAULT: %s\nhlt" % f, prot))
+        C.append(("u-iretq-twice-then-%s" % tag, IRET_FRAME + "iretq\n1: lea rbx, [rip+2f]\nmov rcx, rsp\nmov eax, ss\npush rax\npush rcx\npush 0x202\nmov eax, cs\npush rax\npush rbx\niretq\n2: FAULT: %s\nhlt" % f, prot))
+        # flag-keeping read-modify-writes on memory (record: flags): same block
+        C.append(("u-rolcl-then-%s" % tag, "mov ecx, 5\nstc\nrol qword ptr [rdi], cl\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-shlcl-then-%s" % tag, "mov ecx, 5\nmov qword ptr [rdi], 3\nshl qword ptr [rdi], cl\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-shlcl0-then-%s" % tag, "xor ecx, ecx\nstc\nshl qword ptr [rdi], cl\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-sarcl-then-%s" % tag, "mov ecx, 2\nmov qword ptr [rdi], -8\nsar qword ptr [rdi], cl\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-shld-then-%s" % tag, "mov ecx, 4\nmov rax, -1\nshld qword ptr [rdi], rax, cl\nFAULT: %s\nhlt" % f, prot))
+        C.append(("u-rcr1-then-%s" % tag, "stc\nrcr qword ptr [rdi], 1\nFAULT: %s\nhlt" % f, prot))
+        # pop to an rsp-based address (record: rsp): same block
+        C.append(("u-poprsp-then-%s" % tag, "push 1\npush 2\npop qword ptr [rsp+8]\nFAULT: %s\nhlt" % f, prot))
+        # several record-setters in a row, then the fault
+        C.append(("u-mixed-then-%s" % tag, "mov ecx, 3\nlea rbp, [rdi+0x200]\nenter 16, 2\nrol qword ptr [rdi], cl\npush 5\npop qword ptr [rsp+8]\nFAULT: %s\nhlt" % f, prot))
+        # record-setter as the last instruction before an unconditional jump back into a block
+        C.append(("u-rol-jmp-%s" % tag, "mov ecx, 1\nrol qword ptr [rdi], cl\njmp 1f\n1: FAULT: %s\nhlt" % f, prot))
+    return C
+
+
+CASES += _after_record_cases()
+
 # Control transfers to an address with no code (round 2 review, item 1): the fetch fault
 # at the target, with the state the transfer leaves (x86: rip the target, a call's return
 # address pushed). The reference ends where the transfer would land. No resume: the

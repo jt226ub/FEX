@@ -202,15 +202,27 @@ public:
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    ClearUndoRecordAtExit();
+#endif
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
                                          uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    ClearUndoRecordAtExit();
+#endif
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    // Only ExitFunction clears a set undo record before leaving; no instruction that saves
+    // one leaves through here today. One that did would leave the record set (round 5,
+    // the undo-fix review, L2): checked in assertion builds.
+    LOGMAN_THROW_A_FMT(!UndoRecordSet, "an undo record is set at a block exit that does not clear it");
+#endif
     if (!RelocatedPC) {
       RelocatedPC = Constant(0);
     }
@@ -218,6 +230,12 @@ public:
   }
   IRPair<IROp_Thunk> Thunk(Ref ArgPtr, SHA256Sum ThunkNameHash) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    // Only ExitFunction clears a set undo record before leaving; no instruction that saves
+    // one leaves through here today. One that did would leave the record set (round 5,
+    // the undo-fix review, L2): checked in assertion builds.
+    LOGMAN_THROW_A_FMT(!UndoRecordSet, "an undo record is set at a block exit that does not clear it");
+#endif
     return _Thunk(ArgPtr, ThunkNameHash);
   }
 
@@ -1291,6 +1309,7 @@ public:
       _StoreContextGPR(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RBP), offsetof(Core::CPUState, UndoRBP));
     }
     _StoreContextGPR(OpSize::i32Bit, Constant(Mask), offsetof(Core::CPUState, UndoMask));
+    UndoRecordSet = true;
   }
   // For flags computed after a store (store-first read-modify-writes): a copy of a
   // non-constant operand, made after the store, so that the register allocator cannot
@@ -1302,6 +1321,27 @@ public:
   }
   void ClearUndoRecord() {
     _StoreContextGPR(OpSize::i32Bit, Constant(0), offsetof(Core::CPUState, UndoMask));
+  }
+  // After the instruction that saved a record: cleared, unless the instruction ended its
+  // block with an exit (BlockSetRIP), where nothing may follow the exit and the exits
+  // cleared it already (ClearUndoRecordAtExit). Before round 5 the clear was emitted after
+  // such an exit (iretq, far call): it never ran, the record stayed set, and the next fault
+  // in an instruction without a record of its own took rsp and the flags from it
+  // (fexmac_hostcall_test fault-after-iretq; an assertion build's IR validation rejected the
+  // block: "Didn't have a block exit IR op as its last instruction").
+  void EndUndoRecord() {
+    if (!BlockSetRIP) {
+      ClearUndoRecord();
+    }
+    UndoRecordSet = false;
+  }
+  // Every exit while a record is set clears it first: the instruction's accesses that can
+  // fault are done when it leaves the block. The flag stays set: a conditional exit may be
+  // followed by more of the instruction in another block.
+  void ClearUndoRecordAtExit() {
+    if (UndoRecordSet) {
+      ClearUndoRecord();
+    }
   }
 #endif
 
@@ -2685,6 +2725,11 @@ private:
 
   void CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks);
   bool BlockSetRIP {false};
+#ifdef __APPLE__
+  // An undo record saved for the instruction being translated (SaveUndoRecord) and not
+  // yet ended (EndUndoRecord).
+  bool UndoRecordSet {false};
+#endif
 
   bool Multiblock {};
   bool Is64BitMode {};
