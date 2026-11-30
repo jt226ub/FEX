@@ -330,6 +330,9 @@ namespace {
   void WriteState(fexmac_thread* Thread, const fexmac_x86_state* In) {
     auto* CTX = Thread->Context->CTX.get();
     auto& State = Thread->Thread->CurrentFrame->State;
+    // A new state starts no instruction half way: no undo record applies to it (defence in
+    // depth; the undo-fix review of round 5, L1).
+    State.UndoMask = 0;
     memcpy(State.gregs, In->gpr, sizeof(In->gpr));
     State.rip = In->rip;
     // Only what a user-mode sigreturn may set; system and reserved bits are ignored.
@@ -1498,6 +1501,9 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
   auto* Previous = GetCurrentThread();
   SetCurrentThread(thread);
   thread->PendingStop = {};
+  // A top-level run starts at an instruction boundary: no undo record may be left from a
+  // previous stop (defence in depth; nothing leaves one since 35661bc79).
+  thread->Thread->CurrentFrame->State.UndoMask = 0;
   if (Call) {
     if (const auto Result = SetUpCall(thread, Call, false); Result != FEXMAC_OK) {
       SetCurrentThread(Previous);

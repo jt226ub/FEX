@@ -217,6 +217,12 @@ public:
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    // Only ExitFunction clears a set undo record before leaving; no instruction that saves
+    // one leaves through here today. One that did would leave the record set (round 5,
+    // the undo-fix review, L2): checked in assertion builds.
+    LOGMAN_THROW_A_FMT(!UndoRecordSet, "an undo record is set at a block exit that does not clear it");
+#endif
     if (!RelocatedPC) {
       RelocatedPC = Constant(0);
     }
@@ -224,6 +230,12 @@ public:
   }
   IRPair<IROp_Thunk> Thunk(Ref ArgPtr, SHA256Sum ThunkNameHash) {
     FlushRegisterCache();
+#ifdef __APPLE__
+    // Only ExitFunction clears a set undo record before leaving; no instruction that saves
+    // one leaves through here today. One that did would leave the record set (round 5,
+    // the undo-fix review, L2): checked in assertion builds.
+    LOGMAN_THROW_A_FMT(!UndoRecordSet, "an undo record is set at a block exit that does not clear it");
+#endif
     return _Thunk(ArgPtr, ThunkNameHash);
   }
 

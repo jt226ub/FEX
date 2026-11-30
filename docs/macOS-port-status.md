@@ -1705,7 +1705,13 @@ names.
   rsp and the flags from the stale record. Every block exit now clears a set record first
   (`fexmac_hostcall_test fault-after-iretq`, which failed before; code-cache port revision
   13). Found from the second registry review's assertion build, whose IR validation
-  rejected the block.
+  rejected the block. Its reach was wider than "the next fault" (the undo-fix review): on
+  `macos/v1`, after an `iretq` (and after a far call), a store to a page holding translated
+  code, handled by the write-protection path, silently resumed with the wrong rsp and
+  flags, with no fault reported to the embedder (fault differential `u-iretq-then-store-ro`,
+  smc way). Since round 5 the record is also cleared by `fexmac_thread_set_state` and at
+  the entry of a run (`hc-undo-record-cleared-on-entry`), and an assertion build checks
+  that no record is set at a `Break` or `Thunk` exit.
 - **Fixed: an assertions-enabled build (`-DENABLE_ASSERTIONS=ON`) died in the suite** (also
   on `macos/v1`; release builds were not affected): `and` on memory in byte and word form
   passed an 8- or 16-bit size to `_And`; the masked store of `maskmovq` (64 bits) hit a
@@ -1767,6 +1773,12 @@ names.
   (`fault_diff_known.txt`, as for other multi-part stores).
 
 ## Known limits
+
+- **A 64-bit far call (`call far` with REX.W) cannot reach guest code on macOS:** the core
+  reads its operand as m16:32 (a 32-bit offset and the selector at +4) even with REX.W, as
+  upstream does, and guest code is always above 4 GB here (macOS reserves the low 4 GB). A
+  guest that relies on m16:64 far calls jumps to a truncated address (round 5, the undo-fix
+  review).
 
 - **Guest memory changed behind the library's back (round 4, G0):** a raw `mprotect`,
   `mmap` or `munmap` of registered memory is not seen. Stale translations run (after the
