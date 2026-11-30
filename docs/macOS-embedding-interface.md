@@ -939,7 +939,15 @@ document, "Headline figures and the self-modifying-code default".
 `mc-limit-no-access-data`, `mc-handlers-chained-three-installed`, `-host-owns`,
 `mc-code-cache` (a cached block for a changed range is not loaded: the cache compares the
 hash of the live guest bytes; unchanged bytes are loaded again), `mc-host-call-in-range`
-(the registration, not the bytes, decides), `mc-mixed-page`, `mc-stress` (4 guest threads
+(the registration, not the bytes, decides), `mc-host-call-byte-checked-page`,
+`-limited-page`, `-unmapped-page` (round 5 integration: a point on a page that moved to byte
+checks, is limited to no access, is announced or unregistered still runs its host function
+and reads nothing there; a point added inside a byte-checked translation is reached, which
+only the registration's discard can do), `mc-undo-iretq-limit`, `-enter-limit`,
+`-far-call-limit`, `-enter-then-store-limit` (round 5 integration: an instruction that saves
+an undo record and whose stack access hits the embedder's limit runs again from the state
+before it, in the four option sets, the access whole or only partly on the limited page;
+the next fault reports its own state), `mc-mixed-page`, `mc-stress` (4 guest threads
 translating and rewriting their code, 2 host threads and signal handlers announcing and
 limiting; `MC_STRESS_OPS`, `MC_STRESS_GUESTS`, `MC_STRESS_NOTIFIERS`, `MC_STRESS_SMC`,
 `MC_STRESS_SHARED_SMC` vary it), and `mc-forgot-*` (no announcement).

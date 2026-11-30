@@ -410,7 +410,8 @@ looping, dominated by that thread's safe point and translating again (0.2 to 5 m
 65,536 pages); a write-watch round trip (guest store, fault, the embedder's handler
 lifting the limit, the store completing) 4.9 us per page, against 5.4 us for the same
 with native code and a raw `mprotect` watch. Generated code is unchanged (no change under
-`FEXCore/Source/Interface/Core/JIT` or `IR`; the cache port revision stays 12): the
+`FEXCore/Source/Interface/Core/JIT` or `IR` by this part; the cache port revision was 12
+then, 14 to 16 for the later core fixes of 1b, 17 after the round 5 integration): the
 default path pays two atomic loads at each run's start, one load in the fault handler
 before the limit check, and at translation a guarded call per guest-code read and a table
 lookup per block, no kernel query (round 5's first version made three region queries per
@@ -1827,33 +1828,6 @@ names.
   in the key. Test: `fexmac_library_test cache-identity-*` (compiled 0 across binaries
   with one identity, everything without one or with another library build; failed
   before).
-## Found in round 5 (macos/wp-r5-checks)
-
-- **Fixed: the state at a fault after a successful `iretq` or far call was wrong** (since
-  round 4's undo records): the record's clear was emitted after the instruction's block
-  exit and never ran, so the next fault in an instruction without a record of its own took
-  rsp and the flags from the stale record. Every block exit now clears a set record first
-  (`fexmac_hostcall_test fault-after-iretq`, which failed before; code-cache port revision
-  13). Found from the second registry review's assertion build, whose IR validation
-  rejected the block. Its reach was wider than "the next fault" (the undo-fix review): on
-  `macos/v1`, after an `iretq` (and after a far call), a store to a page holding translated
-  code, handled by the write-protection path, silently resumed with the wrong rsp and
-  flags, with no fault reported to the embedder (fault differential `u-iretq-then-store-ro`,
-  smc way). Since round 5 the record is also cleared by `fexmac_thread_set_state` and at
-  the entry of a run (`hc-undo-record-cleared-on-entry`), and an assertion build checks
-  that no record is set at a `Break` or `Thunk` exit.
-- **Fixed: an assertions-enabled build (`-DENABLE_ASSERTIONS=ON`) died in the suite** (also
-  on `macos/v1`; release builds were not affected): `and` on memory in byte and word form
-  passed an 8- or 16-bit size to `_And`; the masked store of `maskmovq` (64 bits) hit a
-  128-bit-only assertion; a block that translates no instruction (an unsupported one, a clean
-  stop on macOS) left the decoder's buffer owned. With these, and the undo-record fix, the
-  whole suite passes under assertions (round 5 report, 1c-1d, "Follow-up 3").
-- **Fixed: host-call registry** (the round 5 follow-ups to 1c): translation looks points up
-  without a lock; registrations that run out of memory are refused with
-  `FEXMAC_ERROR_OUT_OF_MEMORY`; changes from a signal handler interrupting guest code are
-  refused with `FEXMAC_ERROR_BUSY`; the core's checks that the invalidation lock is held no
-  longer take it in a release build.
-
 ## Found in round 4 (all fixed in round 4)
 
 - **Fixed: code on a host page with mixed protections could run
@@ -1902,14 +1876,42 @@ names.
   What remains: memory already pushed by `enter` or a far call is written at the fault
   (`fault_diff_known.txt`, as for other multi-part stores).
 
+## Found in round 5: the undo record, the assertion build, the host-call registry (fixed in round 5, branch `macos/wp-r5-checks`)
+
+- **Fixed: the state at a fault after a successful `iretq` or far call was wrong** (since
+  round 4's undo records): the record's clear was emitted after the instruction's block
+  exit and never ran, so the next fault in an instruction without a record of its own took
+  rsp and the flags from the stale record. Every block exit now clears a set record first
+  (`fexmac_hostcall_test fault-after-iretq`, which failed before; code-cache port revision
+  13 on that branch, 17 after the round 5 integration). Found from the second registry review's assertion build, whose IR validation
+  rejected the block. Its reach was wider than "the next fault" (the undo-fix review): on
+  `macos/v1`, after an `iretq` (and after a far call), a store to a page holding translated
+  code, handled by the write-protection path, silently resumed with the wrong rsp and
+  flags, with no fault reported to the embedder (fault differential `u-iretq-then-store-ro`,
+  smc way). Since round 5 the record is also cleared by `fexmac_thread_set_state` and at
+  the entry of a run (`hc-undo-record-cleared-on-entry`), and an assertion build checks
+  that no record is set at a `Break` or `Thunk` exit.
+- **Fixed: an assertions-enabled build (`-DENABLE_ASSERTIONS=ON`) died in the suite** (also
+  on `macos/v1`; release builds were not affected): `and` on memory in byte and word form
+  passed an 8- or 16-bit size to `_And`; the masked store of `maskmovq` (64 bits) hit a
+  128-bit-only assertion; a block that translates no instruction (an unsupported one, a clean
+  stop on macOS) left the decoder's buffer owned. With these, and the undo-record fix, the
+  whole suite passes under assertions (round 5 report, 1c-1d, "Follow-up 3").
+- **Fixed: host-call registry** (the round 5 follow-ups to 1c): translation looks points up
+  without a lock; registrations that run out of memory are refused with
+  `FEXMAC_ERROR_OUT_OF_MEMORY`; changes from a signal handler interrupting guest code are
+  refused with `FEXMAC_ERROR_BUSY`; the core's checks that the invalidation lock is held no
+  longer take it in a release build.
+
 ## Found in round 5 (fixed in round 5, branch `macos/wp-r5-memory`)
 
 - **Self-modifying code by several threads on one 16K host page** (also on `macos/v1`):
   two guest threads each rewriting their own code on the same host page ran stale code
   in up to 19,900 of 20,000 iterations with `SMCCHECKS mtrack` (correct with `full`): the
-  write-protection window made the page writable for every thread. Now, with more than
-  one guest thread, guest-writable code is byte-checked instead of write-protected
-  (`docs/macOS-embedding-interface.md`, "Self-modifying code"). Tests `fexmac_memory_test
+  write-protection window made the page writable for every thread. Now a guest-writable
+  page that is written while it holds code is byte-checked instead of write-protected, for
+  any number of threads (the fifth pass's one rule; `docs/macOS-embedding-interface.md`,
+  "Self-modifying code"). Tests `fexmac_memory_test
   mc-smc-*`, `mc-stress`; all shared-page forms failed on `macos/v1`.
 - **Two core races** reaching a translation another thread had just discarded: a block
   link made after an invalidation that ran between `ExitFunctionLink`'s two lock sections,
@@ -1938,31 +1940,18 @@ byte checks made them writable before discarding their translations (a stale win
 a thread running translated code), and translating a byte-checked block was quadratic in
 its length (0.6 s for 6,000 instructions).
 
-## Found by the fourth and fifth reviews of round 5, item 1b, and by the fifth pass (fixed in round 5)
+## Found by the second review of round 5, item 1b (fixed in round 5)
 
-R4-1: `fexmac_memory_map`, `_protect`, `_unmap` and `_write_begin` waited for every guest
-thread's safe point and deadlocked against a thread in the embedder's fault handler that
-needed a lock the caller held (now: registration changes never wait and keep the page
-write-protected instead; a thread whose fault goes to the embedder is put at a safe point
-first and nothing waits for it); R4-3: a write window decided and opened in two holds of
-the locks; R4-2: an allowed misaligned atomic store reported as a guest fault; R4-5: the
-library's own write to the guest stack raced a first translation from that page. Found by
-the fifth pass, in the core and on `macos/v1` too: a block SPLIT at a branch into its
-middle (backward: a loop with a prologue; forward: a later block jumping into an earlier
-one) lost its byte checks, so on every byte-checked page a store into such a block's own
-later instructions was not seen (3,000 of 3,000 iterations stale; cache port revision 16).
-The one-thread code-write window is gone: one rule for any number of threads. Fifth
-review: an unmatched `fexmac_memory_write_end` returned an error and still discarded
-translations (now it changes nothing); an instruction fetch fault could report the address
-of a byte in the MIDDLE of the instruction when the page became inaccessible between two
-of the translator's reads (about one run in 200 of `mc-smc-checked-fetch-protnone`; now
-x86's address: the first byte of the instruction in the page that could not be fetched
-from). The model, the invariant, every path and what waits for what:
-`docs/macOS-foreign-memory-design.md`. Tests: `fexmac_memory_review4_test`,
-`fexmac_memory_review4_hook_test`, `fexmac_memory_review5_test` (split shapes 0 to 4 on
-mixed and RWX pages, 884 crossing stores into a watched page, registration changes under
-a running thread), `fexmac_memory_review5_hook_test`, `fexmac_memory_ownership_churn_test`,
-and the `mc-hook-*` tests named in the design document.
+E1: memory unregistered and reused for a foreign mapping was made inaccessible by an
+announcement (released pages are now left alone); E2: the stale-fault classification
+livelocked under unrelated changes (page-local now, through a safe point); E3: every
+multi-threaded guest's writable code was byte-checked (then only pages written while
+several threads exist; since the fifth pass, pages written while they hold code, one thread too); E4: a fetch from byte-checked code made inaccessible was a data
+read (now a fetch fault, never the embedder's); E5: the full rule for suspended threads is
+in `fexmac.h`; E6: `fexmac_fault_access` for `clflush` fixed, its other limits stated and
+pinned by tests; E7/E8: test fixes and coverage. The `ExitFunctionLink` fix also closes a
+`macos/v1` defect without any self-modifying code (after `fexmac_invalidate` a thread ran
+the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test linkrace`).
 
 ## Found by the third review of round 5, item 1b (fixed in round 5)
 
@@ -1978,18 +1967,32 @@ Each fix has a deterministic hook test that fails without it (`fexmac_memory_hoo
 mc-hook-f*`, `mc-hook-*-waits-for-safe-points`), and every stress-type subtest ran 200
 consecutive times under induced load, built and hardened (`r5-logs/1b/stress-*`).
 
-## Found by the second review of round 5, item 1b (fixed in round 5)
+## Found by the fourth and fifth reviews of round 5, item 1b, and by the fifth pass (fixed in round 5)
 
-E1: memory unregistered and reused for a foreign mapping was made inaccessible by an
-announcement (released pages are now left alone); E2: the stale-fault classification
-livelocked under unrelated changes (page-local now, through a safe point); E3: every
-multi-threaded guest's writable code was byte-checked (now only pages written while
-several threads exist); E4: a fetch from byte-checked code made inaccessible was a data
-read (now a fetch fault, never the embedder's); E5: the full rule for suspended threads is
-in `fexmac.h`; E6: `fexmac_fault_access` for `clflush` fixed, its other limits stated and
-pinned by tests; E7/E8: test fixes and coverage. The `ExitFunctionLink` fix also closes a
-`macos/v1` defect without any self-modifying code (after `fexmac_invalidate` a thread ran
-the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test linkrace`).
+R4-1: `fexmac_memory_map`, `_protect`, `_unmap` and `_write_begin` waited for every guest
+thread's safe point and deadlocked against a thread in the embedder's fault handler that
+needed a lock the caller held (now: registration changes never wait and keep the page
+write-protected instead; a thread whose fault goes to the embedder is put at a safe point
+first and nothing waits for it); R4-3: a write window decided and opened in two holds of
+the locks; R4-2: an allowed misaligned atomic store reported as a guest fault; R4-5: the
+library's own write to the guest stack raced a first translation from that page. Found by
+the fifth pass, in the core and on `macos/v1` too: a block SPLIT at a branch into its
+middle (backward: a loop with a prologue; forward: a later block jumping into an earlier
+one) lost its byte checks, so on every byte-checked page a store into such a block's own
+later instructions was not seen (3,000 of 3,000 iterations stale; cache port revision 16 on
+that branch, 17 after the round 5 integration).
+The one-thread code-write window is gone: one rule for any number of threads. Fifth
+review: an unmatched `fexmac_memory_write_end` returned an error and still discarded
+translations (now it changes nothing); an instruction fetch fault could report the address
+of a byte in the MIDDLE of the instruction when the page became inaccessible between two
+of the translator's reads (about one run in 200 of `mc-smc-checked-fetch-protnone`; now
+x86's address: the first byte of the instruction in the page that could not be fetched
+from). The model, the invariant, every path and what waits for what:
+`docs/macOS-foreign-memory-design.md`. Tests: `fexmac_memory_review4_test`,
+`fexmac_memory_review4_hook_test`, `fexmac_memory_review5_test` (split shapes 0 to 4 on
+mixed and RWX pages, 884 crossing stores into a watched page, registration changes under
+a running thread), `fexmac_memory_review5_hook_test`, `fexmac_memory_ownership_churn_test`,
+and the `mc-hook-*` tests named in the design document.
 
 ## Known limits
 
@@ -2030,12 +2033,6 @@ the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test lin
   WHAT"). Tests
   `fexmac_memory_test mc-*`, `fexmac_memory_hook_test`, `g0-*`; design
   `docs/macOS-foreign-memory-design.md`.
-
-- **A 64-bit far call (`call far` with REX.W) cannot reach guest code on macOS:** the core
-  reads its operand as m16:32 (a 32-bit offset and the selector at +4) even with REX.W, as
-  upstream does, and guest code is always above 4 GB here (macOS reserves the low 4 GB). A
-  guest that relies on m16:64 far calls jumps to a truncated address (round 5, the undo-fix
-  review).
 
 Every limit of the port at 1.0, in one place, with where it is explained. None of them is
 an unexplained test failure.
@@ -2193,7 +2190,11 @@ supervised runs only (the umbrella's `docs/testing/physical-mac-runner.md`). Soa
 
 Upstream behaviour kept, not changed by the port: far jumps and calls through memory read
 a 32-bit offset also with REX.W (AMD's behaviour under an Intel CPUID), and `o32 iret`
-pops 64-bit values ("Known upstream behaviour, not macOS failures").
+pops 64-bit values ("Known upstream behaviour, not macOS failures"). On macOS the first
+means that **a far jump or call through memory cannot reach guest code at all**, with or
+without REX.W: guest code is always above 4 GB (macOS reserves the low 4 GB), so the 32-bit
+offset truncates the address; a guest that relies on m16:64 far transfers jumps to a
+truncated address (round 5, the undo-fix review).
 
 ## Open items
 
