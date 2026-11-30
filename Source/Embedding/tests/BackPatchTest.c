@@ -1479,12 +1479,17 @@ static int RunCost(int argc, char** argv) {
           State.gpr[RDI] = (uint64_t)(uintptr_t)Data + 0x200000 + (Mis ? (uint64_t)F->DstMis : 0);
         } else {
           State.gpr[RDI] = (uint64_t)(uintptr_t)Data + 0x100 + (Mis ? (uint64_t)F->DstMis : 16);
+          State.gpr[RSI] = (uint64_t)(uintptr_t)Data + 0x1000; /* PLoop's store */
         }
         State.gpr[RCX] = N;
         State.rflags = 0x202;
         SetState(T, &State);
         const double Start = Seconds();
-        (void)Run(T);
+        const fexmac_stop Stop = Run(T);
+        if (Stop.reason != FEXMAC_STOP_HALT) {
+          fprintf(stderr, "cost: %s stopped with reason %d\n", F->Name, Stop.reason);
+          return 1;
+        }
         if (r > 0) {
           V[r - 1] = (Seconds() - Start) * 1e9 / (double)N;
         }
