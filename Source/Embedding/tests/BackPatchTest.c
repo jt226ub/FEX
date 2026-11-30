@@ -1759,6 +1759,333 @@ static void TestStubCopyConcurrent(void) {
   fexmac_context_destroy(Context);
 }
 
+/* ======================================================================================
+ * Round 5 integration: the stubs meet the guest-memory work (macos/wp-r5-memory).
+ * ix-stub-byte-checked: a misaligned ordered access in a block that checks its guest bytes
+ *   (a page moved to byte checks by a guest code write; a mixed 16K page): the stub is made,
+ *   the results are those with ordering off, and a fault INSIDE the stub (the data moved to
+ *   unregistered memory) reports the state the same program reports with ordering off (not
+ *   taken for a byte check's fetch fault).
+ * ix-stub-embedder-limit: the access goes through its stub and hits the embedder's limit
+ *   (a write-watch for stores, no access for loads; and a misaligned atomic): handed to the
+ *   embedder exactly once with the right access kind, the instruction runs again from its
+ *   start, the stub is reused (no new alignment fault, no new stub), the result is right.
+ * ix-stub-after-discard: after fexmac_memory_changed (+ _wait) and after a registration
+ *   change of the code page, the next run takes the alignment fault again in a new
+ *   translation and gets a new stub (the old patched block is not reached), results right,
+ *   the stubs accounted in the code buffer.
+ * ====================================================================================== */
+
+static const int IxForms[] = {0, 5, 8, 9, 12, 18, 21}; /* load64 store64 push pop vector-load64-split rep-movsq rep-stosq */
+
+static void IxRegister(fexmac_context* Context, int Mixed) {
+  if (Mixed) {
+    CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)FormCode, 0x1000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED),
+                FEXMAC_OK, "code: guest page 0 R+X");
+    CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)FormCode + 0x1000, 0x3000,
+                                  FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_ALLOW_UNENFORCED),
+                FEXMAC_OK, "code: guest pages 1 to 3 R+W (a mixed host page)");
+  } else {
+    CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)FormCode, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC),
+                FEXMAC_OK, "code RWX");
+  }
+  CheckResult(fexmac_memory_map(Context, (uint64_t)(uintptr_t)FormData, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE), FEXMAC_OK, "data RW");
+}
+
+static uint8_t* IxHole;
+
+/* The form's program with its data pointers moved to unregistered, inaccessible memory. */
+static fexmac_stop RunFormInHole(fexmac_thread* Thread, const Form* F, fexmac_x86_state* After) {
+  fexmac_x86_state State = GetState(Thread);
+  SetupForm(F, &State);
+  const uint64_t Shift = (uint64_t)(uintptr_t)IxHole - (uint64_t)(uintptr_t)FormData;
+  State.gpr[RDI] += Shift;
+  State.gpr[RSI] += Shift;
+  SetState(Thread, &State);
+  const fexmac_stop Stop = Run(Thread);
+  *After = GetState(Thread);
+  return Stop;
+}
+
+static void TestIxStubByteChecked(void) {
+  InstallStubHandler();
+  PrepareFormMemory();
+  if (!IxHole) {
+    IxHole = mmap(NULL, 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+  for (int Mixed = 0; Mixed < 2; ++Mixed) {
+    for (size_t k = 0; k < sizeof(IxForms) / sizeof(IxForms[0]); ++k) {
+      const Form* F = &Forms[IxForms[k]];
+      LoadForm(F);
+      if (!Mixed) {
+        /* FormCode + 0x200: a guest store into its own code page (an identical byte): the
+         * page holds a translation then, so it moves to byte checks. */
+        static const uint8_t Move[] = {0xC6, 0x05, 0xF9, 0x00, 0x00, 0x00, 0xF4, 0xF4}; /* mov byte [rip+0xF9], 0xF4; hlt -> code+0x300 */
+        memcpy(FormCode + 0x200, Move, sizeof(Move));
+      }
+      fexmac_context* Ref = MakeContext(F->Options, 1);
+      fexmac_thread* RT = CreateThreadAt(Ref, 0, 0);
+      const Outcome Expected = RunForm(RT, F);
+      fexmac_x86_state RefFaultState;
+      const fexmac_stop RefFault = RunFormInHole(RT, F, &RefFaultState);
+      fexmac_thread_destroy(RT);
+      fexmac_context_destroy(Ref);
+
+      fexmac_context* Context = MakeContext(F->Options, 0);
+      IxRegister(Context, Mixed);
+      fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+      if (!Mixed) {
+        Form Aligned = *F;
+        Aligned.Misalign = 0;
+        (void)RunForm(Thread, &Aligned); /* translated, no fault */
+        fexmac_x86_state S = GetState(Thread);
+        S.rip = (uint64_t)(uintptr_t)FormCode + 0x200;
+        SetState(Thread, &S);
+        const fexmac_stop M = Run(Thread);
+        Check(M.reason == FEXMAC_STOP_HALT && fexmac_memory_code_write_count(Context) >= 1, "%s: the code page took a guest code write", F->Name);
+      }
+      const int Checked = fexmac_testing_code_checked(Context, (uint64_t)(uintptr_t)FormCode);
+      fexmac_translation_counters C0;
+      fexmac_translation_counters_init(&C0);
+      fexmac_context_get_counters(Context, &C0);
+      uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+      fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+      ResetFaultPCs();
+      const uint64_t Faults0 = atomic_load(&AlignmentFaults);
+      const Outcome First = RunForm(Thread, F);
+      const uint64_t Faults1 = atomic_load(&AlignmentFaults);
+      fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+      const uint32_t Sites = atomic_load(&FaultPCCount);
+      int Good = 0;
+      for (uint32_t i = 0; i < Sites && i < 64; ++i) {
+        Good += StubShapeAt(Thread, atomic_load(&FaultPCs[i]), NULL);
+      }
+      const Outcome Second = RunForm(Thread, F);
+      const uint64_t Faults2 = atomic_load(&AlignmentFaults);
+      fexmac_translation_counters C1;
+      fexmac_translation_counters_init(&C1);
+      fexmac_context_get_counters(Context, &C1);
+      fexmac_x86_state FaultState;
+      const fexmac_stop Fault = RunFormInHole(Thread, F, &FaultState);
+      const uint64_t Faults3 = atomic_load(&AlignmentFaults);
+      const int Right = SameOutcome(&First, &Expected) && SameOutcome(&Second, &Expected);
+      const int Stubbed = Sites >= 1 && Good == (int)Sites && Made1 - Made0 == Sites && Emulated1 == Emulated0 && Faults2 == Faults1 && Faults1 > Faults0;
+      const int SameFault = Fault.reason == RefFault.reason && Fault.reason == FEXMAC_STOP_GUEST_FAULT && Fault.access == RefFault.access &&
+                            Fault.fault_address == RefFault.fault_address && FaultState.rip == RefFaultState.rip &&
+                            !memcmp(FaultState.gpr, RefFaultState.gpr, sizeof(FaultState.gpr)) && Fault.access != FEXMAC_ACCESS_EXECUTE &&
+                            Faults3 == Faults2;
+      Check(Checked == 1 && C1.blocks_byte_checked > C0.blocks_byte_checked,
+            "%s, %s: the block checks its guest bytes (query %d, %llu byte-checked blocks made)", F->Name, Mixed ? "mixed page" : "moved page",
+            Checked, (unsigned long long)(C1.blocks_byte_checked - C0.blocks_byte_checked));
+      Check(Right && Stubbed, "%s, %s: result as with ordering off (%s), %u sites, %d with the stub shape, %llu stubs, second run no fault", F->Name,
+            Mixed ? "mixed page" : "moved page", Right ? "yes" : "NO", Sites, Good, (unsigned long long)(Made1 - Made0));
+      Check(SameFault, "%s, %s: a fault inside the stub reports what ordering off reports (stop %d/%d, access %u/%u, address %#llx/%#llx, rip %#llx/%#llx)",
+            F->Name, Mixed ? "mixed page" : "moved page", Fault.reason, RefFault.reason, Fault.access, RefFault.access,
+            (unsigned long long)Fault.fault_address, (unsigned long long)RefFault.fault_address, (unsigned long long)FaultState.rip,
+            (unsigned long long)RefFaultState.rip);
+      fexmac_thread_destroy(Thread);
+      fexmac_context_destroy(Context);
+    }
+  }
+}
+
+static fexmac_context* IxLimitContext;
+static uint64_t IxLimitPage;
+static _Atomic int IxLimitHits;
+static _Atomic int IxLimitAccess;
+static void IxLimitHandler(int Signal, siginfo_t* Info, void* RawContext) {
+  ucontext_t* Context = (ucontext_t*)RawContext;
+  const uint32_t ESR = Context->uc_mcontext->__es.__esr;
+  const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+  if (fexmac_handle_fault(Signal, Info, RawContext)) {
+    if ((ESR & 0x3F) == 0x21) {
+      AlignmentHook(PC);
+      atomic_fetch_add(&AlignmentFaults, 1);
+    }
+    return;
+  }
+  const uint64_t Address = (uint64_t)(uintptr_t)Info->si_addr;
+  if (IxLimitPage && Address >= IxLimitPage && Address < IxLimitPage + 0x4000) {
+    atomic_store(&IxLimitAccess, fexmac_fault_access(Signal, Info, RawContext));
+    atomic_fetch_add(&IxLimitHits, 1);
+    fexmac_memory_limit(IxLimitContext, IxLimitPage, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+
+static const uint8_t PLockAdd[] = {0xF0, 0x48, 0x01, 0x07, 0xF4}; /* lock add [rdi], rax; hlt */
+static const Form IxAtomic = FORM("lock-add-misaligned", PLockAdd, OPT_SCALAR, 12, 0);
+
+/* Way 1: the library's handlers are installed over this one and chain to it. */
+static void IxLimitHandlerChained(int Signal, siginfo_t* Info, void* RawContext) {
+  const uint64_t Address = (uint64_t)(uintptr_t)Info->si_addr;
+  if (IxLimitPage && Address >= IxLimitPage && Address < IxLimitPage + 0x4000) {
+    atomic_store(&IxLimitAccess, fexmac_fault_access(Signal, Info, RawContext));
+    atomic_fetch_add(&IxLimitHits, 1);
+    fexmac_memory_limit(IxLimitContext, IxLimitPage, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+    return;
+  }
+  signal(Signal, SIG_DFL);
+}
+
+static void IxStubEmbedderLimit(int Way);
+static void TestIxStubEmbedderLimit(void) {
+  IxStubEmbedderLimit(2);
+}
+static void TestIxStubEmbedderLimitChained(void) {
+  IxStubEmbedderLimit(1);
+}
+static void IxStubEmbedderLimit(int Way) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = Way == 2 ? IxLimitHandler : IxLimitHandlerChained;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&Action.sa_mask);
+  sigaction(SIGBUS, &Action, NULL);
+  sigaction(SIGSEGV, &Action, NULL);
+  if (Way == 1) {
+    fexmac_install_fault_handlers();
+  }
+  PrepareFormMemory();
+  for (size_t k = 0; k <= sizeof(IxForms) / sizeof(IxForms[0]); ++k) {
+    const Form* F = k < sizeof(IxForms) / sizeof(IxForms[0]) ? &Forms[IxForms[k]] : &IxAtomic;
+    const int StoreForm = F->Code == PSt64 || F->Code == PPush || F->Code == PMovsq || F->Code == PStosq || F->Code == PLockAdd;
+    LoadForm(F);
+    fexmac_context* Ref = MakeContext(F->Options, 1);
+    fexmac_thread* RT = CreateThreadAt(Ref, 0, 0);
+    const Outcome Expected = RunForm(RT, F);
+    fexmac_thread_destroy(RT);
+    fexmac_context_destroy(Ref);
+
+    fexmac_context* Context = MakeContext(F->Options, 0);
+    IxRegister(Context, 0);
+    IxLimitContext = Context;
+    fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+    uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1, Made2, Reused2, Emulated2;
+    fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+    const Outcome First = RunForm(Thread, F); /* the stub is made (or, the atomic, emulated) */
+    fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+    /* Second and third runs: the data limited by the embedder (a write-watch for stores, no
+     * access for loads), set after the host wrote the data. Twice on the same thread: a
+     * thread left marked as in the embedder's handler after the first would show in the
+     * second. */
+    fexmac_x86_state State;
+    fexmac_stop Stop;
+    int Hits = 0, Access = -1, HitsFirst = 0;
+    uint64_t Faults0 = 0, Faults1 = 0;
+    for (int Round = 0; Round < 2; ++Round) {
+      State = GetState(Thread);
+      SetupForm(F, &State);
+      SetState(Thread, &State);
+      atomic_store(&IxLimitHits, 0);
+      atomic_store(&IxLimitAccess, -1);
+      IxLimitPage = (uint64_t)(uintptr_t)FormData;
+      CheckResult(fexmac_memory_limit(Context, IxLimitPage, 0x4000, StoreForm ? FEXMAC_PROT_READ : FEXMAC_PROT_NONE), FEXMAC_OK, "limit the data");
+      if (Round == 0) {
+        Faults0 = atomic_load(&AlignmentFaults);
+      }
+      Stop = Run(Thread);
+      if (Round == 0) {
+        Faults1 = atomic_load(&AlignmentFaults);
+        HitsFirst = atomic_load(&IxLimitHits);
+      }
+      Hits = atomic_load(&IxLimitHits);
+      Access = atomic_load(&IxLimitAccess);
+      IxLimitPage = 0;
+      fexmac_memory_limit(Context, (uint64_t)(uintptr_t)FormData, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      if (Stop.reason != FEXMAC_STOP_HALT) {
+        break;
+      }
+    }
+    Hits = Hits == 1 && HitsFirst == 1 ? 1 : Hits + 100 * HitsFirst;
+    (void)Access;
+    fexmac_testing_backpatch_counts(&Made2, &Reused2, &Emulated2);
+    Outcome Second;
+    memset(&Second, 0, sizeof(Second));
+    Second.Reason = Stop.reason;
+    State = GetState(Thread);
+    memcpy(Second.Gpr, State.gpr, sizeof(Second.Gpr));
+    memcpy(Second.Memory, FormData, sizeof(Second.Memory));
+    const int WantAccess = StoreForm ? FEXMAC_ACCESS_WRITE : FEXMAC_ACCESS_READ;
+    const int Atomic = F == &IxAtomic;
+    Check(SameOutcome(&First, &Expected) && SameOutcome(&Second, &Expected),
+          "%s: results as with ordering off, without and with the embedder's limit (%s, %s)", F->Name, SameOutcome(&First, &Expected) ? "yes" : "NO",
+          SameOutcome(&Second, &Expected) ? "yes" : "NO");
+    Check(Hits == 1 && Access == WantAccess, "%s: the limited access reached the embedder exactly once in each of two runs (%d: 100 x first + second when not), as a %s (%d)", F->Name, Hits,
+          StoreForm ? "write" : "read", Access);
+    if (!Atomic) {
+      /* The access is the block's first instruction in the load, store, vector and string
+       * forms: the instruction runs again from there and reaches the stub it already has.
+       * In push and pop it follows `mov rsp, rdi`: running it again from its own start is a
+       * new block entry, translated anew (unpatched), so its first run there takes the
+       * alignment fault once more and gets its own stub; nothing is emulated either way. */
+      const int MidBlock = F->Code == PPush || F->Code == PPop;
+      const int Ok = Made1 > Made0 && Emulated2 == Emulated0 &&
+                     (MidBlock ? (Made2 - Made1 <= 1 && (Way == 1 || Made2 - Made1 == Faults1 - Faults0)) : (Made2 == Made1 && Faults1 == Faults0));
+      /* (Way 1: alignment faults are not counted here; the library's handler claims them.) */
+      Check(Ok, "%s: through its stub: %llu made first; after the embedder's fault %llu made, %llu alignment faults (%s)", F->Name,
+            (unsigned long long)(Made1 - Made0), (unsigned long long)(Made2 - Made1), (unsigned long long)(Faults1 - Faults0),
+            MidBlock ? "a new block entry: at most one more" : "the same stub");
+    } else {
+      (void)Reused2;
+    }
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+}
+
+static void TestIxStubAfterDiscard(void) {
+  InstallStubHandler();
+  PrepareFormMemory();
+  for (size_t k = 0; k < sizeof(IxForms) / sizeof(IxForms[0]); ++k) {
+    const Form* F = &Forms[IxForms[k]];
+    LoadForm(F);
+    fexmac_context* Ref = MakeContext(F->Options, 1);
+    fexmac_thread* RT = CreateThreadAt(Ref, 0, 0);
+    const Outcome Expected = RunForm(RT, F);
+    fexmac_thread_destroy(RT);
+    fexmac_context_destroy(Ref);
+
+    fexmac_context* Context = MakeContext(F->Options, 0);
+    IxRegister(Context, 0);
+    fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+    int Right = 1, Again = 1;
+    uint64_t Stubs = 0, Used0 = 0, Used1 = 0, Usable = 0;
+    fexmac_testing_code_buffer_use(Thread, &Used0, &Usable);
+    for (int Step = 0; Step < 3; ++Step) {
+      if (Step == 1) {
+        mprotect(FormCode, 0x4000, PROT_READ | PROT_WRITE); /* the embedder rewrote it (same bytes) */
+        fexmac_memory_changed(Context, (uint64_t)(uintptr_t)FormCode, 0x4000);
+        fexmac_memory_changed_wait(Context);
+      } else if (Step == 2) {
+        fexmac_memory_protect(Context, (uint64_t)(uintptr_t)FormCode, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC);
+        fexmac_memory_protect(Context, (uint64_t)(uintptr_t)FormCode, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC);
+      }
+      uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+      fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+      const uint64_t Faults0 = atomic_load(&AlignmentFaults);
+      const Outcome O = RunForm(Thread, F);
+      const uint64_t Faults1 = atomic_load(&AlignmentFaults);
+      fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+      Right &= SameOutcome(&O, &Expected);
+      Again &= Faults1 > Faults0 && Made1 - Made0 == Faults1 - Faults0 && Emulated1 == Emulated0;
+      Stubs += Made1 - Made0;
+    }
+    fexmac_testing_code_buffer_use(Thread, &Used1, &Usable);
+    Check(Right, "%s: results as with ordering off after each discard", F->Name);
+    Check(Again, "%s: after fexmac_memory_changed and after a registration change, a new translation took the alignment fault again and got a new "
+                 "stub (%llu stubs in 3 runs)",
+          F->Name, (unsigned long long)Stubs);
+    Check(Used1 >= Used0 + 16 * Stubs, "%s: the stubs are in the code buffer (%llu bytes used since the start)", F->Name,
+          (unsigned long long)(Used1 - Used0));
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -1770,6 +2097,10 @@ static const struct Subtest Subtests[] = {
   {"stub-fused-store-fault", TestStubFusedStoreFault, 0, NULL, NULL, 0},
   {"stub-fused-match", TestStubFusedMatch, 0, NULL, NULL, 0},
   {"stub-copy-concurrent", TestStubCopyConcurrent, 0, NULL, NULL, 0},
+  {"ix-stub-byte-checked", TestIxStubByteChecked, 0, NULL, NULL, 0},
+  {"ix-stub-embedder-limit", TestIxStubEmbedderLimit, 0, NULL, NULL, 0},
+  {"ix-stub-embedder-limit-chained", TestIxStubEmbedderLimitChained, 0, NULL, NULL, 0},
+  {"ix-stub-after-discard", TestIxStubAfterDiscard, 0, NULL, NULL, 0},
 };
 
 int main(int argc, char** argv) {

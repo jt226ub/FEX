@@ -388,6 +388,54 @@ static void* OneLife(void* Arg) {
   fexmac_thread_destroy(T);
   return NULL;
 }
+/* Round 5 integration (R1B_CHURN=1): the lifetimes run beside three host threads that use
+ * the paths the other round 5 branches added on the same context: the guest memory is
+ * registered; one thread limits a page to no access and lifts it and announces changes of
+ * it (fexmac_memory_limit, fexmac_memory_changed: both walk the context's threads from a
+ * path that may run in a signal handler), one announces changes of the code page and waits
+ * for them (every thread's safe point), one adds and removes a host-call point (the
+ * registry's sites are kept until the context is destroyed). Thread creation and
+ * destruction race all three; the virtual size must stay flat as without them. */
+typedef struct {
+  fexmac_context* Context;
+  uint64_t Code, Extra, Point2;
+  _Atomic int Stop;
+  _Atomic uint64_t Limits, Announcements, Waits, Registry, Errors;
+} Churners;
+static void* LimitChurn(void* Arg) {
+  Churners* C = Arg;
+  while (!atomic_load(&C->Stop)) {
+    if (fexmac_memory_limit(C->Context, C->Extra, 0x4000, FEXMAC_PROT_NONE) != FEXMAC_OK ||
+        fexmac_memory_limit(C->Context, C->Extra, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) != FEXMAC_OK ||
+        fexmac_memory_changed(C->Context, C->Extra, 0x4000) != FEXMAC_OK) {
+      atomic_fetch_add(&C->Errors, 1);
+    }
+    atomic_fetch_add(&C->Limits, 1);
+  }
+  return NULL;
+}
+static void* AnnounceChurn(void* Arg) {
+  Churners* C = Arg;
+  while (!atomic_load(&C->Stop)) {
+    if (fexmac_memory_changed(C->Context, C->Code, 0x4000) != FEXMAC_OK || fexmac_memory_changed_wait(C->Context) != FEXMAC_OK) {
+      atomic_fetch_add(&C->Errors, 1);
+    }
+    atomic_fetch_add(&C->Waits, 1);
+    usleep(200);
+  }
+  return NULL;
+}
+static void* RegistryChurn(void* Arg) {
+  Churners* C = Arg;
+  while (!atomic_load(&C->Stop)) {
+    if (fexmac_host_call_add(C->Context, C->Point2, HostFn, NULL) != FEXMAC_OK || fexmac_host_call_remove(C->Context, C->Point2) != FEXMAC_OK) {
+      atomic_fetch_add(&C->Errors, 1);
+    }
+    atomic_fetch_add(&C->Registry, 1);
+  }
+  return NULL;
+}
+
 static int RunLifetimes(int Total) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   InstallHandler();
@@ -398,6 +446,28 @@ static int RunLifetimes(int Total) {
   mprotect(Hole, 0x4000, PROT_NONE);
   const uint64_t Point = (uint64_t)(uintptr_t)Code + 0x2000;
   if (fexmac_host_call_add(Context, Point, HostFn, NULL) != FEXMAC_OK) { printf("host_call_add failed\n"); return 2; }
+  const char* ChurnEnv = getenv("R1B_CHURN");
+  const int Churn = ChurnEnv && atoi(ChurnEnv);
+  Churners Ch;
+  memset(&Ch, 0, sizeof(Ch));
+  pthread_t ChurnThreads[3];
+  if (Churn) {
+    uint8_t* Extra = MapGuestMemory(0x4000);
+    Ch.Context = Context;
+    Ch.Code = (uint64_t)(uintptr_t)Code;
+    Ch.Extra = (uint64_t)(uintptr_t)Extra;
+    Ch.Point2 = (uint64_t)(uintptr_t)Code + 0x3000;
+    if (fexmac_memory_map(Context, Ch.Code, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC) != FEXMAC_OK ||
+        fexmac_memory_map(Context, (uint64_t)(uintptr_t)Data, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) != FEXMAC_OK ||
+        fexmac_memory_map(Context, Ch.Extra, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) != FEXMAC_OK) {
+      printf("memory_map failed\n");
+      return 2;
+    }
+    pthread_create(&ChurnThreads[0], NULL, LimitChurn, &Ch);
+    pthread_create(&ChurnThreads[1], NULL, AnnounceChurn, &Ch);
+    pthread_create(&ChurnThreads[2], NULL, RegistryChurn, &Ch);
+    printf("churners: limits and announcements on a page, announcements of the code page with waits, a host-call point added and removed\n");
+  }
   size_t N = 0;
   N = B(Code, N, "48 8B 06 48 89 07");          /* mov rax,[rsi]; mov [rdi],rax */
   N = B(Code, N, "BF 07 00 00 00");             /* mov edi, 7 */
@@ -425,6 +495,18 @@ static int RunLifetimes(int Total) {
       fexmac_testing_backpatch_counts(&Made, &Re, &Em);
       printf("%d lifetimes (%d right): virtual %.2f GB resident %.1f MB footprint %.1f MB mapped %.2f GB; host calls %llu stubs %llu reused %llu\n", i, Ok,
              V / 1e9, R / 1e6, F / 1e6, M / 1e9, (unsigned long long)atomic_load(&HostCalls), (unsigned long long)Made, (unsigned long long)Re);
+    }
+  }
+  if (Churn) {
+    atomic_store(&Ch.Stop, 1);
+    for (int i = 0; i < 3; ++i) {
+      pthread_join(ChurnThreads[i], NULL);
+    }
+    printf("churners: %llu limit rounds, %llu announce-and-wait rounds, %llu registry add/remove pairs, %llu errors\n",
+           (unsigned long long)atomic_load(&Ch.Limits), (unsigned long long)atomic_load(&Ch.Waits), (unsigned long long)atomic_load(&Ch.Registry),
+           (unsigned long long)atomic_load(&Ch.Errors));
+    if (atomic_load(&Ch.Errors)) {
+      Ok = -1;
     }
   }
   fexmac_context_destroy(Context);
