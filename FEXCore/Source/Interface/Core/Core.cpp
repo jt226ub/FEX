@@ -763,6 +763,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           MayFault = (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) || IsMemory(DecodedInfo->Dest) ||
                      IsMemory(DecodedInfo->Src[0]) || IsMemory(DecodedInfo->Src[1]) || IsMemory(DecodedInfo->Src[2]) || ImplicitStack();
         }
+        // An instruction whose block checks its guest bytes (below) can fault in that check:
+        // a fetch fault at it (the library: Faults.cpp, IsCodeCheckRead). The state there must
+        // be the state before it, exactly as for its own memory accesses: the register cache
+        // flushed, the flags live, and the guest rip recorded before the check (round 5,
+        // third review of 1b, F3: the rip was the last instruction with a side effect, with
+        // the later ones' effects applied).
+        const bool ChecksCode = TableInfo && TableInfo->OpcodeDispatcher.OpDispatch &&
+                                (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection);
+        MayFault |= ChecksCode;
         // Instructions that change guest state before their last access that can fault
         // save it first (CPUState::UndoMask), so the fault path can give the state
         // before the instruction and running it again computes the same result.
@@ -856,7 +865,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         Thread->OpDispatcher->FlushRegisterCache(true);
 #endif
 
-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)
+#ifdef __APPLE__
+            || ChecksCode
+#endif
+        ) {
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
