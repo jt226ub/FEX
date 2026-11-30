@@ -399,6 +399,7 @@ static void* OneLife(void* Arg) {
 typedef struct {
   fexmac_context* Context;
   uint64_t Code, Extra, Point2;
+  unsigned PauseUs; /* R1B_CHURN_PAUSE_US: the registry churner's pause between changes */
   _Atomic int Stop;
   _Atomic uint64_t Limits, Announcements, Waits, Registry, Errors;
 } Churners;
@@ -432,6 +433,9 @@ static void* RegistryChurn(void* Arg) {
       atomic_fetch_add(&C->Errors, 1);
     }
     atomic_fetch_add(&C->Registry, 1);
+    if (C->PauseUs) {
+      usleep(C->PauseUs);
+    }
   }
   return NULL;
 }
@@ -447,7 +451,7 @@ static int RunLifetimes(int Total) {
   const uint64_t Point = (uint64_t)(uintptr_t)Code + 0x2000;
   if (fexmac_host_call_add(Context, Point, HostFn, NULL) != FEXMAC_OK) { printf("host_call_add failed\n"); return 2; }
   const char* ChurnEnv = getenv("R1B_CHURN");
-  const int Churn = ChurnEnv && atoi(ChurnEnv);
+  const int Churn = ChurnEnv ? atoi(ChurnEnv) : 0; /* 1 (or any odd mask) the limit churner, 2 the announcer, 4 the registry churner; 7 all */
   Churners Ch;
   memset(&Ch, 0, sizeof(Ch));
   pthread_t ChurnThreads[3];
@@ -457,15 +461,20 @@ static int RunLifetimes(int Total) {
     Ch.Code = (uint64_t)(uintptr_t)Code;
     Ch.Extra = (uint64_t)(uintptr_t)Extra;
     Ch.Point2 = (uint64_t)(uintptr_t)Code + 0x3000;
+    Ch.PauseUs = getenv("R1B_CHURN_PAUSE_US") ? (unsigned)atoi(getenv("R1B_CHURN_PAUSE_US")) : 0;
     if (fexmac_memory_map(Context, Ch.Code, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC) != FEXMAC_OK ||
         fexmac_memory_map(Context, (uint64_t)(uintptr_t)Data, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) != FEXMAC_OK ||
         fexmac_memory_map(Context, Ch.Extra, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE) != FEXMAC_OK) {
       printf("memory_map failed\n");
       return 2;
     }
-    pthread_create(&ChurnThreads[0], NULL, LimitChurn, &Ch);
-    pthread_create(&ChurnThreads[1], NULL, AnnounceChurn, &Ch);
-    pthread_create(&ChurnThreads[2], NULL, RegistryChurn, &Ch);
+    /* R1B_CHURN is a mask: 1 the limit churner, 2 the announcer, 4 the registry churner. */
+    void* (*Mains[3])(void*) = {LimitChurn, AnnounceChurn, RegistryChurn};
+    for (int i = 0; i < 3; ++i) {
+      if (!(Churn & (1 << i)) || pthread_create(&ChurnThreads[i], NULL, Mains[i], &Ch) != 0) {
+        ChurnThreads[i] = NULL;
+      }
+    }
     printf("churners: limits and announcements on a page, announcements of the code page with waits, a host-call point added and removed\n");
   }
   size_t N = 0;
@@ -500,7 +509,9 @@ static int RunLifetimes(int Total) {
   if (Churn) {
     atomic_store(&Ch.Stop, 1);
     for (int i = 0; i < 3; ++i) {
-      pthread_join(ChurnThreads[i], NULL);
+      if (ChurnThreads[i]) {
+        pthread_join(ChurnThreads[i], NULL);
+      }
     }
     printf("churners: %llu limit rounds, %llu announce-and-wait rounds, %llu registry add/remove pairs, %llu errors\n",
            (unsigned long long)atomic_load(&Ch.Limits), (unsigned long long)atomic_load(&Ch.Waits), (unsigned long long)atomic_load(&Ch.Registry),
