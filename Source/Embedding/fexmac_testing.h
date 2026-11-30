@@ -27,6 +27,10 @@ FEXMAC_EXPORT void fexmac_testing_log_from_fault_handler(int enable);
  * misaligned access (and may take its patch or split-lock lock), with the signal mask that
  * handling runs with. */
 FEXMAC_EXPORT void fexmac_testing_set_misaligned_hook(void (*hook)(void));
+/* Called (NULL to stop) in the misaligned-atomic path after its look at the library's code
+ * write protection and before the host is asked whether it allows the access (in the signal
+ * handler, the emulation count held). */
+FEXMAC_EXPORT void fexmac_testing_set_misaligned_early_hook(void (*hook)(void));
 
 /* Called inside fexmac_invalidate while the core's invalidation lock is held (NULL to
  * stop), to observe the signal mask there. */

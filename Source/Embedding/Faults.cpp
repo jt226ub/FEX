@@ -480,6 +480,7 @@ namespace {
   // Called in HandleMisalignedAtomic with the core's handling about to start (package E's
   // test of the signal blocking), after the asynchronous signals are blocked.
   std::atomic<void (*)()> TestMisalignedHook {};
+  std::atomic<void (*)()> TestMisalignedEarlyHook {};
 #endif
 
   bool LeftToEmbedder(fexmac_thread* Current, const Classification& Kind, siginfo_t* Info, ucontext_t* Context);
@@ -559,6 +560,12 @@ namespace {
         }
       }
     }
+#ifdef FEXMAC_TESTING
+    // After the code-protection look, before the host is asked (round 5, fourth review).
+    if (auto Hook = TestMisalignedEarlyHook.load()) {
+      Hook();
+    }
+#endif
     // The bytes the access touches. A single access: the size is in bits 31:30. CASP and
     // LDXP/STXP: two registers of 4 << bit 30 bytes each (CASP has bit 31 clear: the final
     // review of round 4 found cmpxchg8b checked as 2 bytes and cmpxchg16b as 4, so a
@@ -1603,6 +1610,10 @@ void fexmac_testing_fault_inside_handler(int enable, volatile uint32_t* fired) {
 
 void fexmac_testing_protect_before_emulation(void* page) {
   fexmac::TestProtectBeforeEmulation.store(page);
+}
+
+void fexmac_testing_set_misaligned_early_hook(void (*hook)(void)) {
+  fexmac::TestMisalignedEarlyHook.store(hook);
 }
 
 void fexmac_testing_set_misaligned_hook(void (*hook)(void)) {
