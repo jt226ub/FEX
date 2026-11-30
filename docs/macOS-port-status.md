@@ -1068,35 +1068,67 @@ Now the only modification is one NOP becoming a B:
   the lookup mapping), so cached code is never patched; a loaded copy is patched again
   at its first fault. Code-cache port revision 13.
 
-Tests: `fexmac_backpatch_test` (every patchable form leaves the stub shape and the
-ordering-off result; a full code buffer emulates without rewriting; the order of the
+- The copy form (`rep movs` element loop, MemCpy: `nop; ldapr Rt; nop; stlr Rt`) gets one
+  fused stub when its load faults: `ldur; dmb ish; stur; b site+12` (first review of round
+  5, D1: half the taken branches of two separate stubs). A fault on its store is mapped
+  to the store's site.
+
+Tests: `fexmac_backpatch_test` (8 subtests: every patchable form leaves the stub shape and
+the ordering-off result; a full code buffer emulates without rewriting; the order of the
 steps; eight threads on fresh translations; stop requests and signals in a stub; the
-sent-signal decoder at a stub; code-cache copies; 6 of the 7 fail with the patch path of
-`macos/v1`), `macos_fault_diff.py` `stub-*` (18 programs that fault inside a stub; 140
-cases fail when the pc mapping is removed), and `fexmac_backpatch_test gap`, the
+sent-signal decoder at a stub; code-cache copies; a fault on the fused stub's store; 6 of
+the first 7 fail with the patch path of `macos/v1`), `macos_fault_diff.py` `stub-*` and
+`rvw1a-*` (34 programs that fault inside a stub, including the fused stub's load and
+store; 140 cases fail when the pc mapping is removed), and `fexmac_backpatch_test gap`, the
 translator-level form of `XModProbe`'s straddle layout: a patcher thread makes the core
 patch a loop that a writer and three readers are running, in every round a fresh
-translation, with the pair placed across a 128-byte line (a test-only placement hook).
-On `macos/v1`'s patch path (the same test built at `28095fb22`), 30 minutes per run on the
-M6 under load (load average 12 to 35): load side on Efficiency cores **32 forbidden outcomes
-in 1,516,474** patch events with the pair across a line; store side at user-interactive QoS
-**18 in 8,693,039**; 0 in the other two (725,559 and 11,471,660); with the pair at its
-natural offset (not across a line) 0 in 5,412,932. With the stub: **0 in each of the four**
-(7,419,118; 1,543,481; 34,006,575; 21,355,195). Controls: a build whose in-place patch omits
-the barrier shows hundreds of thousands to millions per 20 s; ordering off, billions.
-Deliberately broken builds (`round1-work/r5-logs/1a/mutants/`): a stub without its barrier
-fails the gap test, the split litmus tests and the stub tests; the old rewrite as fallback,
-a stub that returns to the access, no pc mapping: each fails a stub test or the fault
-differential; patching the slot before the stub's cache is synchronised is caught only by
-the step trace (no run can show it).
+translation, with the pair across a 128-byte line (a test-only placement hook), for every
+stub family (`--form scalar|movq|split16|split32|stack|rep`, `--best`); exit status 4
+(INCONCLUSIVE) when its threads are starved instead of a failure.
 
-Cost: no difference measurable on the fast cores (headline and `rep_movs`, scalar,
-everything on and best full, within the A/A spread of about 3% at that load). One patch
-event about 3 to 5 microseconds either way. **On Efficiency cores a loop through a stub is
-slower:** a `rep movsd` element loop with misaligned elements, 1.21 to 2.65 ns per element
-(2.2 times: four more taken branches per element, a load stub and a store stub), a plain
-load loop 1.06 times; the benchmark's `rep_movs` 1.24 times with best full (1.15 to 1.45), 1.07 with everything on or string ordering alone (intervals include 1).
-See the umbrella's round 5 report, 1a.
+On `macos/v1`'s patch path (the same test with the patch path disabled), 15 minutes per
+run, the pair across the line on both sides (the first review found that the store side
+of round 5's first runs never straddled: the pair was taken from the slot after the
+handler had patched it): store side at user-interactive QoS **68,688 forbidden outcomes in
+6,938,623** patch events, on Efficiency cores **15 in 419,096**; load side
+user-interactive 0 in 2,872,418, Efficiency cores **9 in 2,545,740**. With the stub, 0 in each:
+store 1,052,814 and 704,799, load 2,532,508 and 4,057,883 (and 0 in four earlier
+30-minute runs of 1.5 to 34 million). Earlier, 30-minute runs: the load side on Efficiency
+cores 32 in 1,516,474; with the pair at its natural offset (not across a line) 0 in
+5,412,932. Every stub family's form shows 0 on the branch and breaks with a deliberately
+barrier-less stub (`round1-work/r5-logs/1a/forms-summary.txt`: from 15 to 338 million
+forbidden per 20 s; the split loads weakly, 26 and 33), and the first review's mutant that
+drops the barrier only for the vector-split and string temporaries is now caught by the
+`movq`, split and `rep` forms. Other deliberately broken builds: the old rewrite as
+fallback, a stub that returns to the access, no pc mapping: each fails a stub test or the
+fault differential; patching the slot before the stub's cache is synchronised is caught
+only by the step trace (no run can show it).
+
+**Cost (it is not nothing for misaligned-heavy code).** Code with no misaligned ordered
+access is unchanged (the same instructions; one NOP moves). One patch event is 3 to 5
+microseconds either way. A patched access runs two taken branches more than the old
+in-place form; in a tight loop (per access, `fexmac_backpatch_test cost`, alternating with
+the `macos/v1` patch path, load average about 13)::
+
+| Form (ns per access, patched: `macos/v1` → branch) | fast cores | Efficiency cores |
+|---|---|---|
+| 8-byte load loop | 1.47 → 1.44 | 1.44 → 1.53 |
+| 8-byte store loop | 1.53 → 1.56 | 1.61 → 1.59 |
+| push + pop (both patched) | 1.74 → 2.21 (1.27x) | 1.55 → 1.97 (1.27x) |
+| `movq` load (`VECTORTSOSPLIT=3`) | 0.77 → 1.16 (1.51x) | 0.79 → 1.19 (1.51x) |
+| `movq` store | 1.24 → 1.31 | 1.19 → 1.22 |
+| `rep movsd`, source and destination misaligned (fused stub) | 0.70 → 0.75 | 0.64 → 0.78 (1.22x) |
+| `rep movsd`, only the destination misaligned | 0.44 → 0.77 (1.76x) | 0.46 → 0.89 (1.95x) |
+| `rep movsd`, only the source misaligned (fused stub) | 0.41 → 0.75 (1.83x) | 0.45 → 0.93 (2.09x) |
+| `rep stosd` | 0.42 → 0.75 (1.77x) | 0.45 → 0.77 (1.72x) |
+| `rep movsd`, best full, both misaligned | 0.68 → 0.76 | 0.68 → 0.77 |
+
+(The load-loop row is from an earlier run of the same tool, before the copy stub was
+fused.) About 0.3 ns more per patched access on both core types, so up to twice as slow
+where an element loop did little else. Misaligned accesses are common in real x86 code
+(packed structures, unaligned string operations), so this matters beyond the benchmark.
+The benchmark: see the umbrella's round 5 report, 1a (headline and `rep_movs`, scalar,
+everything on and best full, fast and Efficiency cores, with an A/A control).
 
 ## Guest program and benchmark (criteria 7 and 8)
 
@@ -1416,7 +1448,7 @@ not built on Linux.
 | `fexmac_hostcall_test`, `fexmac_hostcall_hook_test`, `fexmac_review_test` | Round 4, task B (fexmac 2.3): host-call points, guest calls, nesting, unwinding detection, and the G0 subtests recording what host `mprotect`/`mmap`/`munmap` on registered memory does today (listed in `docs/macOS-embedding-interface.md`, "Host calls and guest calls"); 40 mutants each caught (`r4-logs/B/mutants` in the round 4 working directory); `fexmac_review_test`, the independent reviewer's 21 subtests | not run | M6 (round 4): 42 of 42, 46 of 46 and 21 of 21, both; at the round 4 integration (`hc-misaligned-stack` added) 41, 45 and 21, both |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
-| `fexmac_backpatch_test` (round 5, 1a) | With the test hooks: the misaligned back-patch through a stub. Subtests (each in a child): every patchable form (scalar 2/4/8-byte loads and stores, sign-extending loads, push/pop/call/ret, `VECTORTSOSPLIT`, `rep movs`/`stos` elements, `MEMCPYSETTSOWIDE`, best full) leaves the stub shape with the ordering-off result; a full code buffer emulates without rewriting; the order of the steps of making a stub; eight threads on fresh translations; stop requests and signals in a stub; the sent-signal decoder at a stub; code-cache copies patched anew. `gap --side load\|store [--qos background]`: the translator-level straddle test (a writer, three readers and a patcher; must show 0 forbidden with ordering on). `cost`: one patch event and a loop through the stub | not run there | 7 of 7 and the gap test (120 s per side) pass, both, on the M6; not yet in the job |
+| `fexmac_backpatch_test` (round 5, 1a) | With the test hooks: the misaligned back-patch through a stub. Subtests (each in a child): every patchable form (scalar 2/4/8-byte loads and stores, sign-extending loads, push/pop/call/ret, `VECTORTSOSPLIT`, `rep movs`/`stos` elements, `MEMCPYSETTSOWIDE`, best full) leaves the stub shape with the ordering-off result; a full code buffer emulates without rewriting; the order of the steps of making a stub; eight threads on fresh translations; stop requests and signals in a stub; the sent-signal decoder at a stub; code-cache copies patched anew; a fault on the fused copy stub's store. `gap --side load\|store [--form ...] [--best] [--qos background]`: the translator-level straddle test (a writer, three readers and a patcher; must show 0 forbidden with ordering on; exit 4 when starved). `cost`: one patch event and each form's loop through the stub | not run there | 8 of 8 and the gap test (120 s per side) pass, both, on the M6; not yet in the job |
 | `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
 | `FEXCoreBench` with `Scripts/macos_bench.py --quick` | The freestanding x86-64 benchmark, as built and hardened: the literal mode (no system call but exit) natively and under FEX; the loader's contract (9 cases of a guest breaking it); the timed mode (18 kernels, 4 guest threads) in four translator configurations, every checksum matching the recorded value and the native arm64 build (and Rosetta 2's where present), with the stated exceptions for ordering off and reduced x87 precision. Asserts no timing | pass, both | pass, both, after `--check-docs` |
 | `Scripts/macos_bench_mutations.py` | 58 mutations of the benchmark kernels, each of which must change its kernel's checksum (native arm64; x86-64-only ones under Rosetta 2) | 58 of 58 caught | 58 of 58 caught |
@@ -1758,6 +1790,21 @@ names.
   What remains: memory already pushed by `enter` or a far call is written at the fault
   (`fault_diff_known.txt`, as for other multi-part stores).
 
+## Found in round 5 (fixed in round 5)
+
+- **Fixed: every host thread that used the library leaked its allocator heap** (about 1 GB
+  of reserved address space per host thread, measured 1,073,758,208 bytes per thread
+  lifetime), and after some 128,000 host threads the next `fexmac_thread_create` crashed
+  writing address 0x18 in the lookup cache's constructor, whose allocation was never
+  checked (first review of round 5, D4; on `macos/v1` too). The core allocator's own
+  per-thread destructor runs after macOS has torn down the thread's thread-local
+  variables and releases nothing; the library now releases the heap from a C++
+  thread_local destructor, and a lookup cache that cannot be allocated makes thread
+  creation return `FEXMAC_ERROR_OUT_OF_MEMORY`. Tests: `fexmac_hook_test
+  thread-lifetimes-flat` (200,000 lifetimes, each on its own host thread: 0.54 GB growth
+  in all) and `thread-create-lookup-cache-fails` (both failed before). The other
+  allocations a thread creation makes in the core were not audited for the same omission.
+
 ## Known limits
 
 - **Guest memory changed behind the library's back (round 4, G0):** a raw `mprotect`,
@@ -1871,10 +1918,12 @@ Of memory ordering (criterion 5):
   makes for every block it publishes and links while other threads run, not one the Arm
   ARM states for this case. When no stub can be made (the code buffer is full) the access
   is emulated in the handler on each execution until the code is translated again. And
-  the cost on Efficiency cores: a patched access runs through two taken branches more than
-  the old in-place form, which a tight loop of misaligned accesses there pays (a misaligned
-  `rep movsd` element loop 2.2 times slower; the benchmark's `rep_movs` with best full 1.24
-  times, about +1.4% of that configuration's headline); nothing measurable on the fast cores.
+  the cost: a patched access runs through two more taken branches than the old in-place
+  form, about 0.3 ns per access on both core types of the M6, so a tight loop of
+  misaligned accesses can run up to twice as slowly as on `macos/v1` (a `rep movsd` whose
+  source or destination alone is misaligned, 1.8 to 2.1 times; a copy with both misaligned
+  goes through one fused stub, 1.07 to 1.22 times); see "The misaligned back-patch" for the
+  table and the benchmark.
 - **`rep movs` through aliased mappings.** The copy paths judge overlap from the addresses;
   a destination that reaches the source's memory through a second mapping 1 to 64 bytes
   ahead of it in the copy's direction gives a result x86 does not: with string ordering
