@@ -274,5 +274,7 @@ static const struct Subtest Subtests[] = {
   {"window-race", TestWindowRace, 0, NULL, NULL, 0},
 };
 int main(int argc, char** argv) {
-  return RunSubtests(argc, argv, Subtests, sizeof(Subtests) / sizeof(Subtests[0]), 60);
+  /* 300 s: window-race runs 3,000,000 byte-checked iterations, 45 s as built at load 9 and 65 s in an
+   * assertions-enabled build (round 5 integration: 60 s killed it there). */
+  return RunSubtests(argc, argv, Subtests, sizeof(Subtests) / sizeof(Subtests[0]), 300);
 }
