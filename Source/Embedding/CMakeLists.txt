@@ -391,6 +391,19 @@ target_include_directories(fexmac_registry_tables_test PRIVATE ${CMAKE_CURRENT_S
 target_compile_options(fexmac_registry_tables_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(fexmac_registry_tables_test PRIVATE Threads::Threads)
 
+# The core allocator (rpmalloc) as the build compiles it, white box: a heap given back at
+# thread exit must not keep the dead thread's id (round 5 gate, tsan-allocator). The
+# allocator's source is part of the test's translation unit, with FEX's definitions.
+if (FEX_RPMALLOC_SOURCE)
+  add_executable(fexmac_allocator_test tests/AllocatorHeapReleaseTest.c tests/AllocatorThreadExit.cpp)
+  set_target_properties(fexmac_allocator_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+  target_include_directories(fexmac_allocator_test PRIVATE ${PROJECT_SOURCE_DIR}/External/rpmalloc/rpmalloc)
+  target_compile_definitions(fexmac_allocator_test PRIVATE "RPMALLOC_SOURCE=\"${FEX_RPMALLOC_SOURCE}\""
+    ENABLE_OVERRIDE=0 ENABLE_DYNAMIC_LINK=0 ENABLE_STATISTICS=0 ENABLE_DECOMMIT=1 ENABLE_ASSERTS=0)
+  set_property(SOURCE tests/AllocatorHeapReleaseTest.c APPEND PROPERTY OBJECT_DEPENDS "${FEX_RPMALLOC_SOURCE}")
+  target_link_libraries(fexmac_allocator_test PRIVATE Threads::Threads)
+endif()
+
 # Stress and interleaving tests of the host-call registry (round 5, adopted from the review):
 # fexmac_registry_test links the standalone archive, fexmac_registry_hook_test the test-only
 # build (REG_HOOKS: the subtests that pause readers and count the registry's slow paths).

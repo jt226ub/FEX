@@ -410,6 +410,9 @@ endif()
 if (ENABLE_FEX_ALLOCATOR)
   # The rpmalloc subproject that all FEXCore fextl objects allocate through.
   add_subdirectory(External/rpmalloc/)
+  # The allocator's source file as the rpmalloc target compiles it (fexmac_allocator_test
+  # includes it to look inside).
+  set(FEX_RPMALLOC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c")
 elseif (NOT MINGW)
   message (STATUS
     " FEX allocator is disabled!\n"
