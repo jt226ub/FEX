@@ -212,12 +212,22 @@ static const uint8_t RMovq[] = {0xF3, 0x0F, 0x7E, 0x0E, 0x66, 0x48, 0x0F, 0x7E, 
 static const uint8_t RSplit16[] = {0xF3, 0x0F, 0x6F, 0x0E, 0x66, 0x48, 0x0F, 0x7E, 0xC8};     /* movdqu xmm1, [rsi]; movq rax, xmm1 */
 static const uint8_t RSplit32[] = {0xC5, 0xFE, 0x6F, 0x0E, 0xC4, 0xE1, 0xF9, 0x7E, 0xC8};     /* vmovdqu ymm1, [rsi]; vmovq rax, xmm1 */
 static const uint8_t RPop[] = {0x48, 0x89, 0xF4, 0x58};                                         /* mov rsp, rsi; pop rax */
-/* mov r11, rdi; lea rdi, [r9+64]; mov ecx, 1; rep movsq; mov rdi, r11; mov rax, [r9+64] */
-static const uint8_t RRep[] = {0x49, 0x89, 0xFB, 0x49, 0x8D, 0x79, 0x40, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xA5, 0x4C, 0x89, 0xDF, 0x49, 0x8B, 0x41, 0x40};
+/* mov r11, rdi; lea rdi, [r9+64]; mov ecx, 1; rep movsq; mov rdi, r11; mov rbx, [rdi]; mov rax, [r9+64]:
+ * the data is loaded before the copied flag is read back, or the copy's own dependency
+ * (load, store, reload) would order it (a barrier-less copy stub then showed nothing). */
+static const uint8_t RRep[] = {0x49, 0x89, 0xFB, 0x49, 0x8D, 0x79, 0x40, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xA5,
+                               0x4C, 0x89, 0xDF, 0x48, 0x8B, 0x1F, 0x49, 0x8B, 0x41, 0x40};
 static const uint8_t WScalar[] = {0x4C, 0x89, 0x06};             /* mov [rsi], r8 */
 static const uint8_t WMovq[] = {0x66, 0x0F, 0xD6, 0x06};         /* movq [rsi], xmm0 */
-static const uint8_t WSplit16[] = {0xF3, 0x0F, 0x7F, 0x06};      /* movdqu [rsi], xmm0 */
-static const uint8_t WSplit32[] = {0xC5, 0xFE, 0x7F, 0x06};      /* vmovdqu [rsi], ymm0 */
+/* The split stores write their halves highest first, and only one 8-byte half of a 16-byte
+ * store can cross 16 bytes: the flag is the half stored first after the data (qword 1 of
+ * the 16 bytes, qword 3 of the 32), so that no release store stands between the data and
+ * the flag (a barrier-less stub was not seen otherwise). rsi is the flag minus 8 (24). */
+static const uint8_t WSplit16[] = {0x66, 0x0F, 0x73, 0xF8, 0x08, 0xF3, 0x0F, 0x7F, 0x06}; /* pslldq xmm0, 8; movdqu [rsi], xmm0 */
+/* pslldq xmm0, 8; vinserti128 ymm0, ymm0, xmm0, 1; vmovdqu [rsi], ymm0 */
+static const uint8_t WSplit32[] = {0x66, 0x0F, 0x73, 0xF8, 0x08, 0xC4, 0xE3, 0x7D, 0x38, 0xC0, 0x01, 0xC5, 0xFE, 0x7F, 0x06};
+/* Where the writer's flag pointer is, below the flag. */
+static const int WriterFlagOffset[FORM_COUNT] = {0, 0, 8, 24, 0, 0};
 static const uint8_t WPush[] = {0x48, 0x8D, 0x66, 0x08, 0x41, 0x50}; /* lea rsp, [rsi+8]; push r8 */
 /* mov r11, rdi; mov rdi, rsi; mov rax, r8; mov ecx, 1; rep stosq; mov rdi, r11 */
 static const uint8_t WRep[] = {0x49, 0x89, 0xFB, 0x48, 0x89, 0xF7, 0x4C, 0x89, 0xC0, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xAB, 0x4C, 0x89, 0xDF};
@@ -244,7 +254,9 @@ static void WriteSlot(uint8_t* Slot, int Pad) {
     LeaInc(&C, RDX);
   }
   Put(&C, ReaderFlag[GapFormIndex]); /* the flag: the access patched on the load side */
-  Load(&C, RBX, RDI, 0);
+  if (GapFormIndex != FORM_REP) {
+    Load(&C, RBX, RDI, 0);
+  }
   Cmp(&C, RBX, RAX);
   const size_t Ok = JccShort(&C, CC_AE);
   AddMem1(&C, R9, CELL_FORBIDDEN);
@@ -503,7 +515,7 @@ static int RunGap(int argc, char** argv) {
     T[i].Qos = Qos;
     T[i].Cell = (volatile uint64_t*)(Data + 0x1000 + (size_t)i * CELL_SIZE);
     const int Writer = i == 0 || (i == Count - 1 && StoreSide);
-    T[i].Cell[CELL_FLAG / 8] = i == Count - 1 ? Dummy : Flag;
+    T[i].Cell[CELL_FLAG / 8] = (i == Count - 1 ? Dummy : Flag) - (Writer ? (uint64_t)WriterFlagOffset[GapFormIndex] : 0);
     T[i].Cell[CELL_DATA / 8] = i == Count - 1 ? DummyData : DataWord;
     T[i].RIP = (uint64_t)(uintptr_t)CodeBase + (Writer ? WRITER : 0);
     T[i].Regs[R9] = (uint64_t)(uintptr_t)T[i].Cell;
@@ -539,7 +551,8 @@ static int RunGap(int argc, char** argv) {
     WriteSlot(SlotCode, Pad);
     fexmac_invalidate(Context, (uint64_t)(uintptr_t)SlotCode, SLOT);
     /* The patcher first: it translates the round's copy with its access aligned. */
-    Patcher->Cell[CELL_FLAG / 8] = Dummy;
+    const uint64_t PatcherOffset = StoreSide ? (uint64_t)WriterFlagOffset[GapFormIndex] : 0;
+    Patcher->Cell[CELL_FLAG / 8] = Dummy - PatcherOffset;
     Patcher->Cell[CELL_ROUND / 8] = Round;
     if (!WaitCells(&Patcher, 1, CELL_ACK, Round, 60) || !WaitAdvance(&Patcher, 1, 64, 60)) {
       fprintf(stderr, "gap: patcher did not enter round %llu (starved?)\n", (unsigned long long)Round);
@@ -564,7 +577,7 @@ static int RunGap(int argc, char** argv) {
       (void)WaitAdvance(Others, Count - 1, 256, 1);
       continue;
     }
-    Patcher->Cell[CELL_FLAG / 8] = Dummy + 12;
+    Patcher->Cell[CELL_FLAG / 8] = Dummy + 12 - PatcherOffset;
     const double FaultDeadline = Now() + (TsoOn ? 2 : 0.001);
     while (atomic_load(&AlignmentFaults) == Faults && Now() < FaultDeadline) {
     }
