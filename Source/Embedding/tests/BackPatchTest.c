@@ -1394,6 +1394,34 @@ static double Median(double* V, int N) {
   return V[N / 2];
 }
 
+/* The cost per access of each patched form against the same loop aligned (never patched),
+ * one row per form: ns per access (per element for rep). */
+static const uint8_t CStore[] = {0x48, 0x89, 0x1F, 0x48, 0xFF, 0xC3, 0x48, 0xFF, 0xC9, 0x75, 0xF5, 0xF4}; /* 1: mov [rdi], rbx; inc rbx; dec rcx; jnz 1b; hlt */
+static const uint8_t CMovqLoad[] = {0xF3, 0x0F, 0x7E, 0x07, 0x66, 0x0F, 0xD4, 0xC8, 0x48, 0xFF, 0xC9, 0x75, 0xF3, 0xF4}; /* 1: movq xmm0, [rdi]; paddq xmm1, xmm0; dec rcx; jnz 1b */
+static const uint8_t CMovqStore[] = {0x66, 0x0F, 0xD6, 0x0F, 0x66, 0x0F, 0xD4, 0xCA, 0x48, 0xFF, 0xC9, 0x75, 0xF3, 0xF4}; /* 1: movq [rdi], xmm1; paddq xmm1, xmm2; dec rcx; jnz 1b */
+static const uint8_t CPushPop[] = {0x48, 0x8D, 0x67, 0x08, 0x53, 0x58, 0x48, 0xFF, 0xC9, 0x75, 0xF5, 0xF4}; /* 1: lea rsp, [rdi+8]; push rbx; pop rax; dec rcx; jnz 1b */
+static const uint8_t CRepStosd[] = {0xF3, 0xAB, 0xF4}; /* rep stosd */
+typedef struct {
+  const char* Name;
+  const uint8_t* Code;
+  size_t Length;
+  int Options;
+  int Rep;         /* 1: rcx elements of a rep instruction, rsi/rdi set */
+  int SrcMis, DstMis; /* offsets that make the access cross 16 bytes (0: aligned only) */
+} CostForm;
+static const CostForm CostForms[] = {
+  {"8-byte load loop", PLoop, sizeof(PLoop), OPT_SCALAR, 0, 0, 12},
+  {"8-byte store loop", CStore, sizeof(CStore), OPT_SCALAR, 0, 0, 12},
+  {"push+pop loop (both patched)", CPushPop, sizeof(CPushPop), OPT_SCALAR, 0, 0, 12},
+  {"movq load loop, VECTORTSOSPLIT=3", CMovqLoad, sizeof(CMovqLoad), OPT_VECTOR, 0, 0, 12},
+  {"movq store loop, VECTORTSOSPLIT=3", CMovqStore, sizeof(CMovqStore), OPT_VECTOR, 0, 0, 12},
+  {"rep movsd, source and destination misaligned (fused copy stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 2, 2},
+  {"rep movsd, destination misaligned (store stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 0, 2},
+  {"rep movsd, source misaligned (fused copy stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 2, 0},
+  {"rep stosd, destination misaligned (store stub)", CRepStosd, sizeof(CRepStosd), OPT_STRING, 1, 0, 2},
+  {"rep movsd best full, both misaligned", PMovsd, sizeof(PMovsd), OPT_BEST, 1, 2, 2},
+};
+
 static int RunCost(int argc, char** argv) {
   qos_class_t Qos = QOS_CLASS_USER_INTERACTIVE;
   for (int i = 2; i < argc; ++i) {
@@ -1407,7 +1435,7 @@ static int RunCost(int argc, char** argv) {
   enum { Events = 400 };
   fexmac_context* Context = MakeContext(OPT_SCALAR, 0);
   uint8_t* Code = MapGuestMemory((size_t)Events * 0x100 + 0x4000);
-  uint8_t* Data = MapGuestMemory(0x100000);
+  uint8_t* Data = MapGuestMemory(0x400000);
   fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
   double Patch[Events];
   const uint64_t Faults0 = atomic_load(&AlignmentFaults);
@@ -1426,63 +1454,51 @@ static int RunCost(int argc, char** argv) {
     }
     Patch[e] = (T[1] - T[2]) * 1e6;
   }
-  const uint64_t PatchFaults = atomic_load(&AlignmentFaults) - Faults0;
   printf("patch event (first misaligned run minus the next): median %.2f us over %d fresh translations (%llu alignment faults)\n",
-         Median(Patch, Events), Events, (unsigned long long)PatchFaults);
-
-  uint8_t* L = Code + (size_t)Events * 0x100;
-  memcpy(L, PLoop, sizeof(PLoop));
-  const uint64_t N = 20000000;
-  for (int Mis = 0; Mis < 2; ++Mis) {
-    double V[7];
-    for (int r = 0; r < 8; ++r) {
-      fexmac_x86_state State = GetState(Thread);
-      State.rip = (uint64_t)(uintptr_t)L;
-      State.gpr[RDI] = (uint64_t)(uintptr_t)Data + (Mis ? 12 : 16);
-      State.gpr[RSI] = (uint64_t)(uintptr_t)Data + 0x1000;
-      State.gpr[RCX] = N;
-      SetState(Thread, &State);
-      const double Start = Seconds();
-      (void)Run(Thread);
-      if (r > 0) {
-        V[r - 1] = (Seconds() - Start) * 1e9 / (double)N;
-      }
-    }
-    printf("load loop, %s: median %.3f ns per iteration (7 runs)\n", Mis ? "misaligned (patched)" : "aligned (not patched)", Median(V, 7));
-  }
+         Median(Patch, Events), Events, (unsigned long long)(atomic_load(&AlignmentFaults) - Faults0));
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);
 
-  fexmac_context* SContext = MakeContext(OPT_STRING, 0);
-  fexmac_thread* SThread = CreateThreadAt(SContext, 0, 0);
-  memcpy(L, PMovsd, sizeof(PMovsd));
-  const uint64_t Elements = 1000000;
-  uint8_t* Src = MapGuestMemory(Elements * 4 + 0x1000);
-  uint8_t* Dst = MapGuestMemory(Elements * 4 + 0x1000);
-  for (int Mis = 0; Mis < 2; ++Mis) {
-    double V[7];
-    for (int r = 0; r < 8; ++r) {
-      fexmac_x86_state State = GetState(SThread);
-      State.rip = (uint64_t)(uintptr_t)L;
-      State.gpr[RSI] = (uint64_t)(uintptr_t)Src + (Mis ? 2 : 0);
-      State.gpr[RDI] = (uint64_t)(uintptr_t)Dst + (Mis ? 2 : 0);
-      State.gpr[RCX] = Elements;
-      SetState(SThread, &State);
-      const double Start = Seconds();
-      (void)Run(SThread);
-      if (r > 0) {
-        V[r - 1] = (Seconds() - Start) * 1e9 / (double)Elements;
+  uint8_t* L = Code + (size_t)Events * 0x100;
+  for (size_t f = 0; f < sizeof(CostForms) / sizeof(CostForms[0]); ++f) {
+    const CostForm* F = &CostForms[f];
+    double Result[2];
+    for (int Mis = 0; Mis < 2; ++Mis) {
+      /* A fresh context each time: the aligned run is never patched. */
+      fexmac_context* C = MakeContext(F->Options, 0);
+      fexmac_thread* T = CreateThreadAt(C, 0, 0);
+      memset(L, 0xF4, 0x100);
+      memcpy(L, F->Code, F->Length);
+      const uint64_t N = F->Rep ? 1000000 : 20000000;
+      double V[7];
+      for (int r = 0; r < 8; ++r) {
+        fexmac_x86_state State = GetState(T);
+        State.rip = (uint64_t)(uintptr_t)L;
+        if (F->Rep) {
+          State.gpr[RSI] = (uint64_t)(uintptr_t)Data + 0x1000 + (Mis ? (uint64_t)F->SrcMis : 0);
+          State.gpr[RDI] = (uint64_t)(uintptr_t)Data + 0x200000 + (Mis ? (uint64_t)F->DstMis : 0);
+        } else {
+          State.gpr[RDI] = (uint64_t)(uintptr_t)Data + 0x100 + (Mis ? (uint64_t)F->DstMis : 16);
+        }
+        State.gpr[RCX] = N;
+        State.rflags = 0x202;
+        SetState(T, &State);
+        const double Start = Seconds();
+        (void)Run(T);
+        if (r > 0) {
+          V[r - 1] = (Seconds() - Start) * 1e9 / (double)N;
+        }
       }
+      Result[Mis] = Median(V, 7);
+      fexmac_thread_destroy(T);
+      fexmac_context_destroy(C);
     }
-    printf("rep movsd, string ordering, %s: median %.3f ns per element (7 runs of %llu)\n",
-           Mis ? "elements at 2 mod 4 (one in four crosses 16 bytes: patched)" : "aligned elements", Median(V, 7),
-           (unsigned long long)Elements);
+    printf("cost: %-64s aligned %.3f ns, misaligned (patched) %.3f ns per %s (median of 7)\n", F->Name, Result[0], Result[1],
+           F->Rep ? "element" : "iteration");
   }
   size_t Cpu = 0;
   pthread_cpu_number_np(&Cpu);
   printf("ran on CPU %zu at the end (%s)\n", Cpu, Qos == QOS_CLASS_BACKGROUND ? "background" : "user-interactive");
-  fexmac_thread_destroy(SThread);
-  fexmac_context_destroy(SContext);
   return 0;
 }
 
@@ -1603,6 +1619,45 @@ static int RunThreadsVM(int argc, char** argv) {
   return 0;
 }
 
+/* A fault on the fused copy stub's store is the store's: rep movsq with string ordering,
+ * source and destination both misaligned (the first element patches the fused stub), the
+ * third element's destination across into a read-only page: the stop reports a write, at
+ * the first byte of that page, with the registers of x86 (two elements done). The fault
+ * differential does not compare the access kind; this does. */
+static void TestStubFusedStoreFault(void) {
+  InstallStubHandler();
+  fexmac_context* Context = MakeContext(OPT_STRING, 0);
+  uint8_t* Code = MapGuestMemory(0x4000);
+  memcpy(Code, PMovsq, sizeof(PMovsq));
+  const size_t Page = (size_t)getpagesize();
+  uint8_t* Data = MapGuestMemory(4 * Page);
+  uint8_t* ReadOnly = Data + 2 * Page;
+  mprotect(ReadOnly, Page, PROT_READ);
+  int Right = 0, Runs = 0;
+  for (int Twice = 0; Twice < 2; ++Twice) {
+    fexmac_thread* Thread = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+    fexmac_x86_state State = GetState(Thread);
+    State.gpr[RDI] = (uint64_t)(uintptr_t)ReadOnly - 20;          /* 12 mod 16: elements 1 and 2 cross 16 bytes, 3 crosses the page */
+    State.gpr[RSI] = (uint64_t)(uintptr_t)Data + Page - 20;       /* the same misalignment */
+    State.gpr[RCX] = 3;
+    State.rflags = 0x202;
+    SetState(Thread, &State);
+    const fexmac_stop Stop = Run(Thread);
+    State = GetState(Thread);
+    const int Ok = Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.access == FEXMAC_ACCESS_WRITE &&
+                   Stop.fault_address == (uint64_t)(uintptr_t)ReadOnly && State.gpr[RCX] == 1 &&
+                   State.gpr[RDI] == (uint64_t)(uintptr_t)ReadOnly - 4 && State.rip == (uint64_t)(uintptr_t)Code;
+    printf("    run %d: reason %d access %u address 0x%llx (page 0x%llx) rcx %llu rdi 0x%llx\n", Twice, Stop.reason, Stop.access,
+           (unsigned long long)Stop.fault_address, (unsigned long long)(uintptr_t)ReadOnly, (unsigned long long)State.gpr[RCX],
+           (unsigned long long)State.gpr[RDI]);
+    Right += Ok;
+    ++Runs;
+    fexmac_thread_destroy(Thread);
+  }
+  Check(Right == Runs, "the fused stub's store fault reported as x86's write fault at the page, two elements done (%d of %d)", Right, Runs);
+  fexmac_context_destroy(Context);
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -1611,6 +1666,7 @@ static const struct Subtest Subtests[] = {
   {"stub-stop-and-signals", TestStubStopAndSignals, 0, NULL, NULL, 0},
   {"stub-sent-signal-decode", TestStubSentSignalDecode, 0, NULL, NULL, 0},
   {"stub-code-cache", TestStubCodeCache, 0, NULL, NULL, 0},
+  {"stub-fused-store-fault", TestStubFusedStoreFault, 0, NULL, NULL, 0},
 };
 
 int main(int argc, char** argv) {
