@@ -327,9 +327,32 @@ held shared (a translation), M = `GuestMemory::Mutex`, P = the page's lock word 
 
 ### What waits for what
 
-Lock order: the ordering-switch lock, the registry lock, T, X/S, M, the core's own cache
-locks; P is taken last, for one computation and one `mprotect`, with asynchronous signals
-blocked, and nothing is waited for while it is held.
+Lock order (the whole library, as integrated in round 5 with the lock-free host-call
+registry): the ordering-switch lock (`OrderingSwitchMutex`), the library's registry of
+contexts and threads (`RegistryMutex`, "the registry lock" in the tables above), T, X/S,
+then EITHER M (and under it the core's own cache locks; P last, for one computation and one
+`mprotect`, with asynchronous signals blocked, nothing waited for while it is held) OR the
+host-call registry's `SiteMutex`. `SiteMutex` and M are never held together, and
+`SiteMutex` is a leaf: nothing but the allocator is taken under it. Who takes it: a
+host-call registration change (`ChangeHostCalls`: T, X, then `SiteMutex` inside
+`HostCallRegistry::Add`/`Remove`, released before the discard, which runs under T+X as
+every discard does) and a translation that reaches a point for the first time (S, then
+`SiteMutex` in `MakeSite`). Translation's lookups of points take no lock at all
+(`TokenAt`, `AnyInRange`; the code cache's check of a cached block uses the latter under
+its own lock). The two branches' statements agree: the memory design's "T, X/S, M" and
+the registry review's "T, X, `SiteMutex`" (`registry-review-1.md`, `-2.md`) are both
+prefixes of this order. Shown to hang when T and X are taken the other way round in
+`ChangeHostCalls`: `fexmac_registry_test rs-churn` and `rs-memory-churn` (the registry
+churned beside every kind of guest memory change on the same pages) both hang under that
+mutant and pass without it.
+
+Asynchronous signals while X is held: `WithCodeLocked` blocks them on every thread; the
+other holders of X (`ChangeHostCalls`, `Invalidate`, the ordering switch) block them on a
+thread that runs no guest code and only DEFER them (the core's count) on a guest thread,
+for instance inside a host function. An embedder's asynchronous handler that interrupts a
+host function inside `fexmac_host_call_add`/`_remove` or `fexmac_invalidate` and then
+blocks keeps X held meanwhile, stalling every translation (`fexmac.h` states these calls
+are not async-signal-safe there; round 4 behaviour, not changed in round 5).
 
 | who | waits for | never waits for |
 |---|---|---|
