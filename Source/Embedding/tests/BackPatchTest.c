@@ -1498,11 +1498,24 @@ static size_t ListRegions(Region* Out, size_t Max) {
   }
   return N;
 }
+typedef struct {
+  fexmac_context* Context;
+  uint64_t RIP;
+} LifetimeArgs;
+static void* OneLifetime(void* Arg) {
+  LifetimeArgs* A = Arg;
+  fexmac_thread* T = CreateThreadAt(A->Context, A->RIP, 0);
+  (void)Run(T);
+  fexmac_thread_destroy(T);
+  return NULL;
+}
 static int RunThreadsVM(int argc, char** argv) {
-  int Cycles = 2000;
-  for (int i = 2; i + 1 < argc; ++i) {
-    if (!strcmp(argv[i], "--cycles")) {
+  int Cycles = 2000, OwnHostThread = 0;
+  for (int i = 2; i < argc; ++i) {
+    if (!strcmp(argv[i], "--cycles") && i + 1 < argc) {
       Cycles = atoi(argv[i + 1]);
+    } else if (!strcmp(argv[i], "--pthread")) {
+      OwnHostThread = 1; /* each lifetime on a new host thread, as an embedder's threads */
     }
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1521,9 +1534,14 @@ static int RunThreadsVM(int argc, char** argv) {
   Region* After = calloc(Max, sizeof(Region));
   const size_t NB = ListRegions(Before, Max);
   for (int i = 0; i < Cycles; ++i) {
-    fexmac_thread* T = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
-    (void)Run(T);
-    fexmac_thread_destroy(T);
+    LifetimeArgs A = {Context, (uint64_t)(uintptr_t)Code};
+    if (OwnHostThread) {
+      pthread_t H;
+      pthread_create(&H, NULL, OneLifetime, &A);
+      pthread_join(H, NULL);
+    } else {
+      OneLifetime(&A);
+    }
   }
   const size_t NA = ListRegions(After, Max);
   uint64_t SB = 0, SA = 0;
