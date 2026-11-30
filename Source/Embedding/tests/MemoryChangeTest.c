@@ -1184,6 +1184,229 @@ static void TestHostCallInRange(void) {
   Teardown(&G);
 }
 
+/* ======================================================================================
+ * Round 5 integration: host-call points (the lock-free registry, macos/wp-r5-checks) on
+ * pages whose memory the embedder or the guest changes (macos/wp-r5-memory). Layout: two
+ * host pages of RWX code; page E calls, page C holds code that runs on into a point:
+ *   C+0x7F0  add rbx, 1        (the immediate at C+0x7F3)
+ *   C+0x7F4  12 x nop          (a second point is registered at C+0x7F4 in one phase)
+ *   C+0x800  the point; its bytes are guest code `mov rax, 7; ret`, run only once the
+ *            point is removed
+ * ====================================================================================== */
+
+static volatile int HostCalls2;
+static fexmac_host_call_action CountingHost2(fexmac_thread* Thread, fexmac_host_call* Call, void* UserData) {
+  (void)Thread;
+  (void)UserData;
+  ++HostCalls2;
+  Call->rax = 43;
+  return FEXMAC_HOST_CALL_RETURN;
+}
+
+/* E+Offset: `call Target; hlt`. */
+static void CallThenHlt(uint8_t* Page, size_t Offset, uint64_t Target) {
+  uint8_t* P = Page + Offset;
+  *P++ = 0xE8;
+  Put32(&P, (uint32_t)(Target - (A(P) + 4)));
+  Put(&P, "f4");
+}
+
+static void PointPage(uint8_t* C) {
+  memset(C, 0xCC, P16K);
+  uint8_t* P = C + 0x7F0;
+  Put(&P, "48 83 c3 01");
+  memset(P, 0x90, 12);
+  P = C + 0x800;
+  Put(&P, "48 c7 c0 07 00 00 00 c3"); /* mov rax, 7; ret: the point's bytes */
+}
+
+static fexmac_stop RunCall(struct Guest* G, size_t EntryOffset, uint64_t Rbx) {
+  fexmac_x86_state S = GetState(G->Thread);
+  S.rip = A(G->Code) + EntryOffset;
+  S.gpr[RSP] = G->StackTop;
+  S.gpr[RBX] = Rbx;
+  S.gpr[RAX] = 0;
+  SetState(G->Thread, &S);
+  return Run(G->Thread);
+}
+
+/* mc-host-call-byte-checked-page: the point's page moves to byte checks (a guest store into
+ * the code that runs on into the point); the point stays the host function and the new code
+ * before it runs. Then a point is ADDED in the middle of a byte-checked translation that ran
+ * through that address: the registration must discard the byte-checked translation too (its
+ * checks compare bytes, which did not change; only the registry's discard can make the new
+ * point take effect), and the removal likewise. */
+static void TestHostCallByteCheckedPage(void) {
+  struct Guest G;
+  SetupGuest(&G, 2 * P16K, NULL, 0);
+  uint8_t* E = G.Code;
+  uint8_t* C = G.Code + P16K;
+  const uint64_t Point = A(C) + 0x800, Fall = A(C) + 0x7F0, Mid = A(C) + 0x7F4;
+  PointPage(C);
+  /* E+0: call Fall; mov rcx, C+0x7F3; mov byte [rcx], 2; call Fall; hlt */
+  uint8_t* P = E;
+  *P++ = 0xE8;
+  Put32(&P, (uint32_t)(Fall - (A(P) + 4)));
+  MovImm(&P, RCX, A(C) + 0x7F3);
+  Put(&P, "c6 01 02");
+  *P++ = 0xE8;
+  Put32(&P, (uint32_t)(Fall - (A(P) + 4)));
+  Put(&P, "f4");
+  CallThenHlt(E, 0x100, Fall); /* E+0x100: call Fall; hlt */
+  RegisterGuest(&G);
+  CheckResult(fexmac_host_call_add(G.Context, Point, CountingHost, NULL), FEXMAC_OK, "a point at C+0x800");
+  fexmac_thread_create(G.Context, &G.Thread);
+  HostCalls = 0;
+  fexmac_stop Stop = RunCall(&G, 0, 0);
+  fexmac_translation_counters C1;
+  fexmac_translation_counters_init(&C1);
+  fexmac_context_get_counters(G.Context, &C1);
+  PrintStop("run with a code write before the point", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 3 && GetState(G.Thread).gpr[RAX] == 42 && HostCalls == 2,
+        "the code before the point was rewritten (rbx %" PRIu64 ", 3 wanted) and the point ran the host function twice (%d)",
+        GetState(G.Thread).gpr[RBX], HostCalls);
+  Check(fexmac_memory_code_write_count(G.Context) >= 1, "the store was a code write (%" PRIu64 ")", fexmac_memory_code_write_count(G.Context));
+  /* Again, translated byte-checked this time. */
+  HostCalls = 0;
+  Stop = RunCall(&G, 0x100, 10);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 12 && HostCalls == 1, "byte-checked code runs on into the point (rbx %" PRIu64 ", %d calls)",
+        GetState(G.Thread).gpr[RBX], HostCalls);
+  fexmac_translation_counters C2;
+  fexmac_translation_counters_init(&C2);
+  fexmac_context_get_counters(G.Context, &C2);
+  Check(C1.blocks_byte_checked >= 1 && C2.blocks_byte_checked >= C1.blocks_byte_checked,
+        "the point's page moved to byte checks: byte-checked blocks were made (%" PRIu64 " after the code write)", C1.blocks_byte_checked);
+  /* A point inside the byte-checked translation that just ran through it. */
+  HostCalls = HostCalls2 = 0;
+  CheckResult(fexmac_host_call_add(G.Context, Mid, CountingHost2, NULL), FEXMAC_OK, "a point added at C+0x7F4, inside that translation");
+  Stop = RunCall(&G, 0x100, 20);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 22 && GetState(G.Thread).gpr[RAX] == 43 && HostCalls2 == 1 &&
+          HostCalls == 0,
+        "the new point is reached and the old one is not (rax %" PRIu64 ", new %d, old %d): the registration discarded the byte-checked translation",
+        GetState(G.Thread).gpr[RAX], HostCalls2, HostCalls);
+  CheckResult(fexmac_host_call_remove(G.Context, Mid), FEXMAC_OK, "removed");
+  HostCalls = HostCalls2 = 0;
+  Stop = RunCall(&G, 0x100, 30);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 42 && HostCalls == 1 && HostCalls2 == 0,
+        "after the removal the code runs on to the first point again (rax %" PRIu64 ")", GetState(G.Thread).gpr[RAX]);
+  /* The point removed: its own bytes are guest code now (byte-checked like the page). */
+  CheckResult(fexmac_host_call_remove(G.Context, Point), FEXMAC_OK, "the first point removed");
+  HostCalls = 0;
+  Stop = RunCall(&G, 0x100, 40);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 7 && HostCalls == 0, "its bytes run as guest code (rax %" PRIu64 ")",
+        GetState(G.Thread).gpr[RAX]);
+  Teardown(&G);
+}
+
+/* mc-host-call-limited-page: the embedder limits the point's page to no access. A call to
+ * the point reads nothing there: the host function runs and the embedder's handler is not
+ * called; guest code on the page is a guest fetch fault flagged host-refused (as fexmac.h
+ * says for any fetch from a limited page) and runs once the limit is lifted. Then the same
+ * with the page announced as changed (raw rewrite of the code before it). */
+static void TestHostCallLimitedPage(void) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = LimitHandler;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &Action, NULL);
+  sigaction(SIGBUS, &Action, NULL);
+  struct Guest G;
+  SetupGuest(&G, 2 * P16K, NULL, 0);
+  uint8_t* E = G.Code;
+  uint8_t* C = G.Code + P16K;
+  const uint64_t Point = A(C) + 0x800, Fall = A(C) + 0x7F0;
+  LimitContext = G.Context;
+  LimitPage = C;
+  PointPage(C);
+  CallThenHlt(E, 0, Point);
+  CallThenHlt(E, 0x100, Fall);
+  RegisterGuest(&G);
+  CheckResult(fexmac_host_call_add(G.Context, Point, CountingHost, NULL), FEXMAC_OK, "a point at C+0x800");
+  fexmac_thread_create(G.Context, &G.Thread);
+  HostCalls = 0;
+  fexmac_stop Stop = RunCall(&G, 0x100, 0);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 1 && HostCalls == 1, "unlimited: runs on into the point");
+  for (int Round = 0; Round < 2; ++Round) {
+    CheckResult(fexmac_memory_limit(G.Context, A(C), P16K, FEXMAC_PROT_NONE), FEXMAC_OK, "limit the point's page to no access");
+    Check(HostProt(C) == 0, "no access on the host (%s)", ProtName(HostProt(C)));
+    LimitHits = 0;
+    HostCalls = 0;
+    Stop = RunCall(&G, 0, 0);
+    PrintStop("direct call of the point on the limited page", &Stop);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 42 && HostCalls == 1 && LimitHits == 0,
+          "round %d: the point runs the host function without touching its page (%d calls, %d embedder faults)", Round, HostCalls, LimitHits);
+    Stop = RunCall(&G, 0x100, 100);
+    PrintStop("call of the code before the point on the limited page", &Stop);
+    Check(IsHostRefusedFetch(&Stop, Fall) && LimitHits == 0 && HostCalls == 1,
+          "round %d: the code before it is a guest fetch fault flagged host-refused (fexmac.h: fetches from a limited page never reach the "
+          "embedder's handler; %d embedder faults)",
+          Round, LimitHits);
+    CheckResult(fexmac_memory_limit(G.Context, A(C), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK, "lifted");
+    Stop = RunCall(&G, 0x100, 100);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 101 && HostCalls == 2,
+          "round %d: lifted, the code runs on into the point (rbx %" PRIu64 ")", Round, GetState(G.Thread).gpr[RBX]);
+    /* Round 1: the page rewritten raw and announced while the point is registered. */
+    mprotect(C, P16K, PROT_READ | PROT_WRITE);
+    C[0x7F3] = 2;
+    CheckResult(fexmac_memory_changed(G.Context, A(C), P16K), FEXMAC_OK, "the rewrite announced");
+    HostCalls = 0;
+    Stop = RunCall(&G, 0x100, 200);
+    Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 202 && HostCalls == 1,
+          "round %d: after the announcement the new code runs on into the point (rbx %" PRIu64 ")", Round, GetState(G.Thread).gpr[RBX]);
+    mprotect(C, P16K, PROT_READ | PROT_WRITE); /* translated again since: the library protected it */
+    C[0x7F3] = 1;
+    fexmac_memory_changed(G.Context, A(C), P16K);
+  }
+  Teardown(&G);
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+}
+
+/* mc-host-call-unmapped-page: the point's page is unregistered (fexmac_memory_unmap) and
+ * registered again. The point stays the host function throughout; code on the page is a
+ * guest fetch fault while it is unregistered; the point is removable, and after the removal
+ * a call there is a fetch fault until the page is registered again. */
+static void TestHostCallUnmappedPage(void) {
+  struct Guest G;
+  SetupGuest(&G, 2 * P16K, NULL, 0);
+  uint8_t* E = G.Code;
+  uint8_t* C = G.Code + P16K;
+  const uint64_t Point = A(C) + 0x800, Fall = A(C) + 0x7F0;
+  PointPage(C);
+  CallThenHlt(E, 0, Point);
+  CallThenHlt(E, 0x100, Fall);
+  RegisterGuest(&G);
+  CheckResult(fexmac_host_call_add(G.Context, Point, CountingHost, NULL), FEXMAC_OK, "a point at C+0x800");
+  fexmac_thread_create(G.Context, &G.Thread);
+  HostCalls = 0;
+  fexmac_stop Stop = RunCall(&G, 0x100, 0);
+  Check(Stop.reason == FEXMAC_STOP_HALT && HostCalls == 1, "registered: runs on into the point");
+  CheckResult(fexmac_memory_unmap(G.Context, A(C), P16K), FEXMAC_OK, "the point's page unregistered");
+  HostCalls = 0;
+  Stop = RunCall(&G, 0, 0);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 42 && HostCalls == 1, "the point still runs the host function (%d)",
+        HostCalls);
+  Stop = RunCall(&G, 0x100, 0);
+  PrintStop("code on the unregistered page", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.access == FEXMAC_ACCESS_EXECUTE && Stop.fault_address == Fall,
+        "code on the unregistered page: a guest fetch fault at it");
+  CheckResult(fexmac_host_call_remove(G.Context, Point), FEXMAC_OK, "the point removed while its page is unregistered");
+  HostCalls = 0;
+  Stop = RunCall(&G, 0, 0);
+  PrintStop("call of the removed point", &Stop);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.access == FEXMAC_ACCESS_EXECUTE && Stop.fault_address == Point && HostCalls == 0,
+        "the removed point: a guest fetch fault at it, no host call");
+  CheckResult(fexmac_host_call_add(G.Context, Point, CountingHost, NULL), FEXMAC_OK, "the point added again");
+  CheckResult(fexmac_memory_map(G.Context, A(C), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC), FEXMAC_OK,
+              "the page registered again (RWX)");
+  Stop = RunCall(&G, 0x100, 5);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RBX] == 6 && HostCalls == 1, "registered again: runs on into the point");
+  CheckResult(fexmac_host_call_remove(G.Context, Point), FEXMAC_OK, "removed");
+  Stop = RunCall(&G, 0, 0);
+  Check(Stop.reason == FEXMAC_STOP_HALT && GetState(G.Thread).gpr[RAX] == 7, "the point's bytes run as guest code");
+  Teardown(&G);
+}
+
 /* Round 4's mixed host page: guest page P0 R+X code, P1..P3 R+W data on one 16K host
  * page (FEXMAC_PROT_ALLOW_UNENFORCED). */
 static void TestMixedPage(void) {
@@ -1967,6 +2190,9 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-handlers-chained-three-host-owns", TestChain3HostOwns, 0, NULL, NULL, 0},
   {"mc-code-cache", TestCodeCache, 0, NULL, NULL, 0},
   {"mc-host-call-in-range", TestHostCallInRange, 0, NULL, NULL, 0},
+  {"mc-host-call-byte-checked-page", TestHostCallByteCheckedPage, 0, NULL, NULL, 0},
+  {"mc-host-call-limited-page", TestHostCallLimitedPage, 0, NULL, NULL, 0},
+  {"mc-host-call-unmapped-page", TestHostCallUnmappedPage, 0, NULL, NULL, 0},
   {"mc-mixed-page", TestMixedPage, 0, NULL, NULL, 0},
   {"mc-stress", TestStress, 0, NULL, NULL, 0},
   {"mc-smc-shared-page", TestSMCSharedPage, 0, NULL, NULL, 0},
