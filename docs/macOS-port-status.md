@@ -375,6 +375,135 @@ the current always-on check), not done. With multiblock the
 loop's own back-edge check is the cost (+18 to 31%) and is what makes the loop stoppable.
 `SMCCHECKS full` costs 2 to 6 times `none` on the same loops (as on `macos/v1`).
 
+## Guest memory changed outside the library (round 5, fexmac 2.4)
+
+Item 1b of round 5 (branch `macos/wp-r5-memory`): `fexmac_memory_changed`,
+`fexmac_memory_changed_wait` and `fexmac_memory_limit`, with one owner of `mprotect` for
+guest pages (a per-page lock word) and announced changes processed at each thread's
+safe point (the interrupt-page check at block entries and back-edges, which also covers
+linked branches and predicted returns). Interface: `docs/macOS-embedding-interface.md`,
+"Guest memory changed outside the library"; design as built, with what each case did on
+`macos/v1`: `docs/macOS-foreign-memory-design.md`.
+
+Fixed on the way (each with a test that failed on `macos/v1`): a `hlt` on translated code
+the host made `PROT_NONE` ended the process (now a guest fetch fault, flagged
+`FEXMAC_FAULT_HOST_REFUSED`); a jump into registered code the host made `PROT_NONE`
+ended the process (the translator read it; also when the page was next to code just
+translated, which the frontend's remembered range covered); a stale `rep stos` on such a
+page faulting on data ended the process (the handler read its bytes); the message for a
+host read of such a page said "wrote".
+
+Cost (M6, user-interactive QoS, load average about 18 on 12 cores from other workers;
+`build/Bin/fexmac_memory_bench 31`; medians, mean +- 95% interval in
+`r5-logs/1b/bench-run2.log`): `fexmac_memory_changed` 0.07 us (no guest thread running) and
+1.2 us (one looping, whose interrupt page it protects); `fexmac_memory_changed` then
+`_wait` 0.6 us for one page and 134 us for 1GB with no thread running; with a thread
+looping, dominated by that thread's safe point and translating again (0.2 to 5 ms here);
+`fexmac_memory_limit` 0.6 us for one page (a raw `mprotect` 0.3 us) and 0.65 ms for 1GB
+(a raw `mprotect` 0.7 us: the kernel does not touch untouched pages, the library computes
+65,536 pages); a write-watch round trip (guest store, fault, the embedder's handler
+lifting the limit, the store completing) 4.9 us per page, against 5.4 us for the same
+with native code and a raw `mprotect` watch. Generated code is unchanged (no change under
+`FEXCore/Source/Interface/Core/JIT` or `IR`; the cache port revision stays 12): the
+default path pays two atomic loads at each run's start, one load in the fault handler
+before the limit check, and at translation a guarded call per guest-code read and a table
+lookup per block, no kernel query (round 5's first version made three region queries per
+translation; with one block per translation that cost 2 to 4 times the translation time,
+review of 1b, D2). With one translation per block (the review's `TrBench.c`,
+`TR_INDIRECT=1`, alternated, load 7 to 13): one thread, ratio to `macos/v1` 1.007 on
+registered and 1.024 on unregistered memory (`trbench-review-tool-epoch.log`); after the
+second review's redesign, RWX code, four rounds: one thread 1.08 wall and 1.05 CPU (one
+noisy round of four), eight threads 0.99 wall and 1.01 CPU (`trbench-rwx-redesign.log`;
+before the redesign 1.35 to 1.40 CPU there). Self-modifying workload (a function
+rewritten and called 20,000 times, `smc-bench-redesign.log`): one thread 35.2/32.0/36.9 us
+per iteration on `macos/v1` against 34.9/35.2/38.1; two threads 34.0/34.8/38.2 (and wrong)
+against 15.4/20.2/21.9 (and right). The instruction tests' SMC cases under `mtrack` 0.99
+to 1.03 (`asm-smc-mtrack-cost.log`).
+
+**Headline figures and the self-modifying-code default.** Every headline figure in this
+document before round 5's second review of 1b was taken with `SMCCHECKS none`:
+`FEXCoreBench` states it unless told otherwise, because the benchmark never writes its
+code. Embedders get the library's default, `mtrack` (write protection of translated code
+with registered memory). `Scripts/macos_bench.py` now has `tso_scalar_mtrack` (the
+default, code registered as the benchmark registers it: read-execute, its 4K segments
+sharing 16K host pages with data), `tso_scalar_mtrack_rwx` (code registered RWX,
+`--code-rwx`) and `tso_scalar_mtrack_rwx2` (RWX and a second guest thread handle that
+never runs, `--extra-thread`). Headline (15 kernels, scalar ordering), this branch against
+`macos/v1`, 6 rounds x 3 launches, order alternated per round, load 6.5 to 10.5, geometric
+mean of per-launch ratios with 95% intervals (`r5-logs/1b/headline-default2/
+comparison.txt`):
+
+| configuration | this branch / `macos/v1` |
+|---|---|
+| `SMCCHECKS none` (what the gate measured so far) | 1.016 +- 0.017 |
+| library default `mtrack`, code R+X (the benchmark's layout) | 1.028 +- 0.045 |
+| `mtrack`, code RWX | 1.028 +- 0.034 |
+| `mtrack`, code RWX, idle second thread | 1.332 +- 0.041 |
+
+| within one build | this branch | `macos/v1` |
+|---|---|---|
+| `mtrack` R+X against `none` | 1.542 +- 0.052 | 1.529 +- 0.041 |
+| `mtrack` RWX against `mtrack` R+X | 0.762 +- 0.013 | 0.760 +- 0.014 |
+| `mtrack` RWX, idle second thread, against RWX one thread | 1.296 +- 0.020 | 1.000 +- 0.012 |
+
+What the figures mean for an embedder:
+- At the library default the benchmark runs 1.54 times its `SMCCHECKS none` time on both
+  builds (interp 2.7, fft 8.1, calls 3.9): its R+X code shares 16K host pages with its
+  data, and code on such MIXED pages checks its bytes before every instruction (round 4,
+  A6: a guest store to data there would change the code unseen otherwise). Registered RWX
+  the same code is write-protected instead, 0.76 of that (a data store to such a page is a
+  code write: a fault and a re-translation; the benchmark makes 184 in a run).
+- (As measured before the fifth pass of round 5, which made this the rule for one guest
+  thread too and fixed the core defect that left some byte-checked loops unchecked: the
+  factors of this section are too low by about 8% on the headline, 1.44 to 1.51 → 1.55 to
+  1.61 for the default in a short set; to be measured again by the gate.)
+  With a second guest thread, RWX code on a host page that the guest WRITES (here: data
+  sharing the hot code's 16K page) moves to byte checks at that page's first write
+  (one write in the benchmark), and costs 1.30 against one thread. `macos/v1` shows 1.00
+  there because it keeps the write-protection window with several threads, which runs
+  stale code when a thread writes its own code (the defect this round fixed); write
+  protection with several threads cannot tell a data store from a code store on the same
+  host page (protection is per 16K page and per process), and completing the store needs
+  the page writable for every thread.
+
+**A well-laid-out guest: 16K-aligned segments** (`--guest-align 16k`, the same kernels
+and checksums; `FEXCoreBench` reports 0 code writes and 0 byte-checked translations in
+every configuration, and the script fails the run otherwise). This branch, headline (15
+kernels, scalar ordering) relative to Rosetta 2 and relative to `SMCCHECKS none` in the
+same launches, 95% intervals over the launches (`r5-logs/1b/align2/comparison.txt`; load
+average 17 to 20 throughout, not an idle machine; Efficiency-core rows from one run each):
+
+| guest, cores | configuration | / Rosetta 2 | / `none` |
+|---|---|---|---|
+| 16K, fast cores (10 launches) | `SMCCHECKS none`, code R+X | 0.933 +- 0.044 | 1 |
+| | library default `mtrack`, code R+X | 0.932 +- 0.040 | 1.003 +- 0.055 |
+| | `mtrack`, code RWX | 0.920 +- 0.055 | 0.991 +- 0.070 |
+| | `mtrack`, code RWX, idle second thread | 0.949 +- 0.062 | 1.021 +- 0.072 |
+| 4K, fast cores (10 launches) | `SMCCHECKS none`, code R+X | 0.928 +- 0.015 | 1 |
+| | library default `mtrack`, code R+X | 1.470 +- 0.041 | 1.585 +- 0.034 |
+| | `mtrack`, code RWX | 1.065 +- 0.040 | 1.148 +- 0.032 |
+| | `mtrack`, code RWX, idle second thread | 1.459 +- 0.061 | 1.573 +- 0.058 |
+| 16K, Efficiency cores (5 launches) | `SMCCHECKS none`, code R+X | 0.818 +- 0.080 | 1 |
+| | library default `mtrack`, code R+X | 0.800 +- 0.057 | 0.981 +- 0.052 |
+| | `mtrack`, code RWX | 0.805 +- 0.067 | 0.986 +- 0.051 |
+| | `mtrack`, code RWX, idle second thread | 0.830 +- 0.065 | 1.018 +- 0.055 |
+| 4K, Efficiency cores (5 launches) | `SMCCHECKS none`, code R+X | 0.988 +- 0.426 | 1 |
+| | library default `mtrack`, code R+X | 2.107 +- 1.326 | 2.014 +- 0.421 |
+| | `mtrack`, code RWX | 0.933 +- 0.033 | 1.071 +- 0.283 |
+| | `mtrack`, code RWX, idle second thread | 1.324 +- 0.102 | 1.520 +- 0.424 |
+
+So for a 16K-aligned guest the library's default costs nothing measurable against
+detection off, with code R+X or RWX and with a second thread (a first, noisier set at a
+rising load of 10 to 23 showed 1.12 +- 0.15 for the default; the paired set above, with
+more launches, 1.003 +- 0.055). The thread kernels (in no mean) run with their second
+threads in every configuration; their spread is large, as always (`r5-logs/1b/align2/
+comparison.txt` lists them). For a 4K-aligned guest the default costs about 1.5 to 1.6
+times on fast cores, from the mixed host page (R+X) or from its conversion once a second
+thread exists (RWX).
+- So: put code on 16K host pages of its own (16K-aligned segments, or at least no data on
+  a code segment's host pages). Then R+X code is neither write-protected nor checked, and
+  RWX code is write-protected and never moved unless the guest really writes its code.
+
 ## x86 memory ordering between threads
 
 **Stack-relative accesses are ordered since round 4.** In 1.0 and round 3, accesses with
@@ -1134,7 +1263,7 @@ Rosetta 2 and as an arm64 program. `FEXCoreBench` (`Source/Tools/CoreBench/`,
 
 **FINAL** measurement of `FEX-2611-448-gb28e824c6`, 2026-11-29T08:43:00-05:00: other processes kept 0.2 cores busy on average (at most 1.04) of the machine's 12; load average 1.61.
 
-- **Headline** (15 single-threaded integer, memory and floating-point kernels), geometric mean of the time relative to Rosetta 2: all ordering on (`tso_on`), like for like with Rosetta 2's hardware TSO **2.22**; scalar ordering only (`tso_scalar`, FEX's defaults) **0.94**; scalar and vector ordering (`tso_vector`) **1.86**; scalar and string-instruction ordering (`tso_memcpy`) **1.13**; all on, multiblock off **2.59**; all on, reduced x87 precision **2.26**; all on, code cache cold **2.30**; all on, code cache warm **2.31**; all on, deferred while single-threaded (`tso_on_deferred`, exact only because these kernels run before the program's second thread) **0.86**; native arm64 0.72; ordering off 0.87 (an upper bound only: not correct for multi-threaded guests).
+- **Headline** (15 single-threaded integer, memory and floating-point kernels; SMCCHECKS none (stated by FEXCoreBench before round 5); guest segments 4K-aligned (the code segment's last 16K host page also holds data: the code there runs byte-checked under mtrack), as every run before round 5), geometric mean of the time relative to Rosetta 2: all ordering on (`tso_on`), like for like with Rosetta 2's hardware TSO **2.22**; scalar ordering only (`tso_scalar`, FEX's defaults) **0.94**; scalar and vector ordering (`tso_vector`) **1.86**; scalar and string-instruction ordering (`tso_memcpy`) **1.13**; all on, multiblock off **2.59**; all on, reduced x87 precision **2.26**; all on, code cache cold **2.30**; all on, code cache warm **2.31**; all on, deferred while single-threaded (`tso_on_deferred`, exact only because these kernels run before the program's second thread) **0.86**; native arm64 0.72; ordering off 0.87 (an upper bound only: not correct for multi-threaded guests).
 - **Slowest against Rosetta 2 with all ordering on** (ratio; in brackets the same kernel with scalar ordering only and with ordering off): `copy_loop` 38.64 (tso_scalar 1.24, tso_off 1.27); `matmul_f32x4` 7.93 (tso_scalar 1.06, tso_off 1.06); `fft` 7.92 (tso_scalar 1.45, tso_off 1.12); `nbody` 4.95 (tso_scalar 1.00, tso_off 1.00); `matmul_f64` 3.33 (tso_scalar 0.93, tso_off 0.92); `rep_movs` 2.65 (tso_scalar 0.17, tso_off 0.18).
 - **Vector ordering** (`tso_vector` against `tso_scalar`, ratios to Rosetta 2), kernels it slows by half or more: `copy_loop` 38.46 against 1.24; `matmul_f64` 3.42 against 0.93; `matmul_f32x4` 7.93 against 1.06; `nbody` 4.95 against 1.00; `fft` 7.92 against 1.45.
 - **String-instruction ordering** (`tso_memcpy` against `tso_scalar`), kernels it slows by half or more: `rep_movs` 2.55 against 0.17.
@@ -1396,6 +1525,7 @@ not built on Linux.
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
 | `fexmac_hook_test` | The same library built with test hooks (the separate `fexmac_testing` build, never in production artefacts), 24 subtests: asynchronous signals held off while the core handles a misaligned access, translations overflowing the scratch buffer 0 to 5 times run correctly, translations moving through three code buffers (also from the code cache), a block ending exactly on a code buffer's last byte, 5,014 random-size blocks across six buffers, a first code buffer that cannot be made fails thread creation cleanly and a later one ends the process with an accurate message, a guest store into a code buffer's guard page is a guest fault, a block that never fits stops cleanly at its start and the thread stays usable, each code buffer ends in an inaccessible page, a write past the end of a code buffer dies with a message (also with a host handler chained), guest and callback accesses to guard pages are not claimed, the scratch-buffer guard is disarmed after each translation, a log callback cannot re-enter the library, a fault inside the handler crashes with a message instead of hanging, the log callback is never called from a signal handler, a failed create leaves no log hook, invalidation leaves fault signals unblocked. Round 2 adds `host-features-rcpc`, `vector-split16-testing-only` and 10 `deferred-*` subtests (the core's effective ordering flags, acknowledgement counts, a deliberately broken switch; 36 in all after the integration: 36 of 36 in 5 runs as built and 5 hardened on the M4) | 24 of 24, both | 24 of 24, both; also Xcode leg |
 | `fexmac_hostcall_test`, `fexmac_hostcall_hook_test`, `fexmac_review_test` | Round 4, task B (fexmac 2.3): host-call points, guest calls, nesting, unwinding detection, and the G0 subtests recording what host `mprotect`/`mmap`/`munmap` on registered memory does today (listed in `docs/macOS-embedding-interface.md`, "Host calls and guest calls"); 40 mutants each caught (`r4-logs/B/mutants` in the round 4 working directory); `fexmac_review_test`, the independent reviewer's 21 subtests | not run | M6 (round 4): 42 of 42, 46 of 46 and 21 of 21, both; at the round 4 integration (`hc-misaligned-stack` added) 41, 45 and 21, both |
+| `fexmac_memory_test`, `fexmac_memory_hook_test` (round 5, 1b: fexmac 2.4) | Guest memory changed outside the library: announced changes (`fexmac_memory_changed`, `_wait`) from the same thread, another thread and a signal handler, with and without MULTIBLOCK and with `TSODEFERRED`; an embedder's write-watch (`fexmac_memory_limit`) seeing every kind of guest write once, with both handler arrangements and three handlers chained; the limit honoured by every protection change of the library; the code cache, host-call points and a mixed page under a change; a stress of guest threads rewriting code while host threads and signal handlers announce and limit; the cases without an announcement; the protection-ownership race made deterministic with the test hooks (listed in `docs/macOS-embedding-interface.md`, "Guest memory changed outside the library"). 22 mutants: 21 caught (two of them only in some stress runs: 1 and 5 of 10), one not by design (the cache's lookup key alone ignoring the bytes; its full-bytes hash still rejects the entry) (round 5 working directory, `r5-logs/1b/mutants/final`) | not run | M6 (round 5): 35 of 35, 10 of 10 and 23 of 23 (`fexmac_memory_review_test`, the first review's probes), both; all 25 of the first set failed on `macos/v1` with the 2.4 calls stubbed, and 8 of the 10 self-modifying-code subtests added later (the other two are controls that pass there); each review finding's test failed before its fix (`r5-logs/1b/before`, the review's logs, and the mutants in `r5-logs/1b/mutants/final3`, `final4`) (`r5-logs/1b/before`); under ThreadSanitizer 0 reports (three subtests cannot run under it: a fixed mapping in its shadow range, a death it intercepts, a signal it defers) |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
 | `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
@@ -1739,17 +1869,134 @@ names.
   What remains: memory already pushed by `enter` or a far call is written at the fault
   (`fault_diff_known.txt`, as for other multi-part stores).
 
+## Found in round 5 (fixed in round 5, branch `macos/wp-r5-memory`)
+
+- **Self-modifying code by several threads on one 16K host page** (also on `macos/v1`):
+  two guest threads each rewriting their own code on the same host page ran stale code
+  in up to 19,900 of 20,000 iterations with `SMCCHECKS mtrack` (correct with `full`): the
+  write-protection window made the page writable for every thread. Now, with more than
+  one guest thread, guest-writable code is byte-checked instead of write-protected
+  (`docs/macOS-embedding-interface.md`, "Self-modifying code"). Tests `fexmac_memory_test
+  mc-smc-*`, `mc-stress`; all shared-page forms failed on `macos/v1`.
+- **Two core races** reaching a translation another thread had just discarded: a block
+  link made after an invalidation that ran between `ExitFunctionLink`'s two lock sections,
+  and the dynamic L1 cache's growth after the map's lock was released.
+- **A request lost when the interrupt page was made writable again** after a code write
+  (`FexmacFinishCodeWriteResume` read the flags first, then set the protection): a stop
+  request or a resync made in between went unanswered. (That path, the one-thread
+  code-write window, and its test `mc-hook-request-during-code-write-finish` were removed
+  in the fifth pass of round 5; the same order is kept wherever the interrupt page is made
+  writable again, `UnprotectInterruptPageUnlessRequested`.)
+
+## Found by the first review of round 5, item 1b (fixed in round 5)
+
+All with a test that failed first (`docs/macOS-embedding-interface.md`, "Guest memory
+changed outside the library"): an allowed guest store reported as a guest fault once a
+per-thread retry budget ran out (D0); `fexmac_memory_limit(NONE)` on code a thread was
+translating ended the process (D1: the translator's reads are guarded now); three kernel
+region queries per translation (D2); a read past the end of a mapped file retried 100,000
+times (D3); a limit over a hole left the mapped pages writable (D4); a limit lost when the
+embedder remapped the page, announced (D5); a lane store counted as 64 bytes reported a
+fault on an untouched page (D6); the signal-safe calls documented as taking no lock
+(D7: they wait, briefly; fork child reset; `thread_suspend` stated); lifting a limit on
+unregistered memory made it writable (D8: refused); a misaligned-atomic emulation blocked
+signals after its access check (D9). Also found while fixing: converting code pages to
+byte checks made them writable before discarding their translations (a stale window for
+a thread running translated code), and translating a byte-checked block was quadratic in
+its length (0.6 s for 6,000 instructions).
+
+## Found by the fourth and fifth reviews of round 5, item 1b, and by the fifth pass (fixed in round 5)
+
+R4-1: `fexmac_memory_map`, `_protect`, `_unmap` and `_write_begin` waited for every guest
+thread's safe point and deadlocked against a thread in the embedder's fault handler that
+needed a lock the caller held (now: registration changes never wait and keep the page
+write-protected instead; a thread whose fault goes to the embedder is put at a safe point
+first and nothing waits for it); R4-3: a write window decided and opened in two holds of
+the locks; R4-2: an allowed misaligned atomic store reported as a guest fault; R4-5: the
+library's own write to the guest stack raced a first translation from that page. Found by
+the fifth pass, in the core and on `macos/v1` too: a block SPLIT at a branch into its
+middle (backward: a loop with a prologue; forward: a later block jumping into an earlier
+one) lost its byte checks, so on every byte-checked page a store into such a block's own
+later instructions was not seen (3,000 of 3,000 iterations stale; cache port revision 16).
+The one-thread code-write window is gone: one rule for any number of threads. Fifth
+review: an unmatched `fexmac_memory_write_end` returned an error and still discarded
+translations (now it changes nothing); an instruction fetch fault could report the address
+of a byte in the MIDDLE of the instruction when the page became inaccessible between two
+of the translator's reads (about one run in 200 of `mc-smc-checked-fetch-protnone`; now
+x86's address: the first byte of the instruction in the page that could not be fetched
+from). The model, the invariant, every path and what waits for what:
+`docs/macOS-foreign-memory-design.md`. Tests: `fexmac_memory_review4_test`,
+`fexmac_memory_review4_hook_test`, `fexmac_memory_review5_test` (split shapes 0 to 4 on
+mixed and RWX pages, 884 crossing stores into a watched page, registration changes under
+a running thread), `fexmac_memory_review5_hook_test`, `fexmac_memory_ownership_churn_test`,
+and the `mc-hook-*` tests named in the design document.
+
+## Found by the third review of round 5, item 1b (fixed in round 5)
+
+F1: with several threads a guest-writable page was write-protected only after its first
+translation had read it (a store in between unseen for good; also on `macos/v1`); F6: an
+allowed store under an embedder's write-watch reported as a guest fault (a store refused by
+code protection set during its classification); F2: a data read just after an instruction
+taken for a byte check; F7: the one-thread window decided and opened under two holds of the
+thread lock; F4: an embedder write window hid a guest thread's own code writes (one thread
+too); F3: a byte-check fetch fault mid-block was not exact; F5 documented. The invariant
+the mechanism keeps and every path checked against it: `docs/macOS-foreign-memory-design.md`.
+Each fix has a deterministic hook test that fails without it (`fexmac_memory_hook_test
+mc-hook-f*`, `mc-hook-*-waits-for-safe-points`), and every stress-type subtest ran 200
+consecutive times under induced load, built and hardened (`r5-logs/1b/stress-*`).
+
+## Found by the second review of round 5, item 1b (fixed in round 5)
+
+E1: memory unregistered and reused for a foreign mapping was made inaccessible by an
+announcement (released pages are now left alone); E2: the stale-fault classification
+livelocked under unrelated changes (page-local now, through a safe point); E3: every
+multi-threaded guest's writable code was byte-checked (now only pages written while
+several threads exist); E4: a fetch from byte-checked code made inaccessible was a data
+read (now a fetch fault, never the embedder's); E5: the full rule for suspended threads is
+in `fexmac.h`; E6: `fexmac_fault_access` for `clflush` fixed, its other limits stated and
+pinned by tests; E7/E8: test fixes and coverage. The `ExitFunctionLink` fix also closes a
+`macos/v1` defect without any self-modifying code (after `fexmac_invalidate` a thread ran
+the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test linkrace`).
+
 ## Known limits
 
-- **Guest memory changed behind the library's back (round 4, G0):** a raw `mprotect`,
-  `mmap` or `munmap` of registered memory is not seen. Stale translations run (after the
-  host rewrites, unmaps or replaces code, and after it makes translated code writable,
-  which also hides the guest's own writes); a guest access the host refused is reported
-  as `SIGBUS`/`BUS_ADRERR` every time; a guest write to a page an embedder watches with
-  its own fault handler is claimed by the library and never reaches that handler (on a
-  code page the library also removes the watch); a `hlt` on a translated page the host
-  made `PROT_NONE` kills the process with a message that calls the library's read a host
-  write. Tests `g0-*`; the design for round 5 is `docs/macOS-foreign-memory-design.md`.
+- **What gives a guest full speed, and what self-modifying guests pay (round 5).** Full
+  speed needs three things of the guest's layout and behaviour: (1) segments aligned to 16K
+  host pages, so that no host page holds both code and memory the guest writes; (2) code
+  registered read-execute wherever the guest does not write it; (3) no store to a host page
+  while it holds translated code. Check it with `fexmac_context_get_counters`
+  (`blocks_byte_checked`) and `fexmac_memory_code_write_count`: both zero means nothing is
+  paid. Otherwise: code on a host page shared with guest-writable memory, and code on a
+  page that was written while it held code, is checked byte by byte before every
+  instruction, 1.4 to 6 times slower (tight loops most; measured 2.2 to 2.5 times on hot
+  loops), for as long as the guest may write the page; the store that moves a page there
+  costs one fault and, with other guest threads running, a wait for their next safe point.
+  A guest that makes code read-write WITHOUT execute, rewrites it and makes it read-execute
+  again pays nothing; one that makes it read-write-execute pays about 60 µs per change
+  while other threads run. See "Open items" for the remedy not yet built.
+
+- **Guest memory changed behind the library's back (round 4, G0; round 5, fexmac 2.4):**
+  an embedder that changes registered memory itself announces it
+  (`fexmac_memory_changed`, `fexmac_memory_limit`; "Guest memory changed outside the
+  library" in `docs/macOS-embedding-interface.md`). What stays a limit: a change that is
+  NOT announced is not seen (stale translations run; a raw `mprotect` can undo the code
+  write protection, hiding later guest writes; a guest access the host refuses is a
+  guest fault flagged `FEXMAC_FAULT_HOST_REFUSED`, every time); a page made inaccessible
+  while a thread is translating code from it is a guest fetch fault (round 5); a limit is
+  per 16K host page; a guest thread suspended by the embedder inside a protection change
+  makes limit calls on that page wait until it is resumed.
+  A guest-writable page that is written while it holds translated code runs as
+  byte-checked code from then on, with any number of guest threads (1.4 to 6 times on
+  those pages, tight loops most; one thread wrote through a 35 us window per store before
+  round 5's fifth pass, and until that pass a loop entered through a split block ran
+  without its checks, so this round's earlier figures for byte-checked code are too low:
+  `docs/macOS-foreign-memory-design.md`, "The model"). A guest thread's first store to such a page, `fexmac_memory_write_begin` on one
+  and `fexmac_memory_changed_wait` wait for the other threads that are executing
+  translated code; nothing else waits for a safe point, and a thread in the embedder's
+  callbacks or limit-fault handler is never waited for (`fexmac.h`, "WHAT CAN WAIT FOR
+  WHAT"). Tests
+  `fexmac_memory_test mc-*`, `fexmac_memory_hook_test`, `g0-*`; design
+  `docs/macOS-foreign-memory-design.md`.
 
 Every limit of the port at 1.0, in one place, with where it is explained. None of them is
 an unexplained test failure.
@@ -1910,6 +2157,60 @@ a 32-bit offset also with REX.W (AMD's behaviour under an Intel CPUID), and `o32
 pops 64-bit values ("Known upstream behaviour, not macOS failures").
 
 ## Open items
+
+Round 5, item 1b (figures from the fifth review, M6 at load 11 to 20, and the fifth pass at
+load 2 to 4; none of these is a correctness defect):
+
+- **A code page written once stays byte-checked while the guest can still write it.** A
+  guest store to a page that holds translated code moves that 16K host page to byte checks
+  (the only sound answer with several threads, and since the fifth pass the rule for one
+  thread too), and nothing moves it back short of the guest making the page non-writable.
+  Hot loops on such a page run 2.2 to 2.5 times slower than on `macos/v1`: a loop on a page
+  patched once (a relocation) 1.35 ns per iteration → 3.2 to 3.4 ns (`fexmac_memory_review5_test
+  patchonce 20000000 1`); long-running generated code 177 to 197 ms → 424 to 442 ms with one
+  thread or two (`fexmac_memory_review4_test jitsim 1 2000 100 1000`). The earlier tip of
+  this round looked cheaper only because of the split-block defect (112 to 118 ms: unsound).
+  Who pays: packed or self-relocating images, managed-code JITs that keep code read-write-
+  execute, hot-patching. PROPOSED REMEDY (not built): move a checked page BACK to write
+  protection after a quiet period.
+  - *Why it is sound at any time:* it only narrows the page's protection. Setting the
+    protection mark and applying it (as the translator does before it reads a page) is
+    allowed in any state; translations that check their bytes stay valid under write
+    protection; the next store to the page faults and moves it to byte checks again by the
+    existing path. `ReleaseCodeProtection`'s rule is not involved (that rule is for taking
+    protection OFF).
+  - *What "quiet" is measured by:* per host page, a count of translations made from the
+    page (and of safe points the translating thread passes) since the page's last byte-check
+    MISMATCH (the core reports one through `InvalidateGuestCodeRange`, the only sign of a
+    write to a checked page that actually changed code) and since its last move to byte
+    checks; a store to DATA on the page is invisible while it is checked, so the first
+    return to write protection is also the test of whether the page is still written: if a
+    store faults soon after, the page's threshold doubles (bounded), so a page that is
+    written all the time stays checked and one written once gets its speed back.
+  - *What happens to its checked translations:* they keep running (correct, slow). To give
+    the speed back they must be discarded, which needs the invalidation lock exclusively:
+    do it at the same moment as the return to protection, from a safe point of the thread
+    that noticed the page is quiet (as announced changes are processed), not from inside a
+    translation, which holds the lock shared. A hot loop that never leaves its block still
+    passes the back-edge check, so a request to resync reaches it.
+  - *What must be decided:* the thresholds (N translations, the doubling bound), and whether
+    a page with an open write window or a limit is ever returned (no).
+- **A real guest fault can be reported late under unrelated announcements.** With 8 host
+  threads announcing changes (`fexmac_memory_changed`) to an UNRELATED page, a guest fault
+  that must be reported (a raw `PROT_NONE`, a read past the end of a mapped file) was
+  reported up to about 2.7 s late (3.2 s on the earlier tip; often under 1 s; the review's
+  `livelock <0|1> 2` with `REV_CHURNERS=8`): each announcement allows the faulting
+  instruction two more runs. Unrelated LIMIT churn delays it by at most 21 ms. Churn of the
+  faulting page's own limit delays the report for as long as it lasts, by design
+  (documented in the interface document).
+- **Translation is 2 to 3% slower than `macos/v1` with one thread** (one block per
+  translation, guest-writable code registered: 0.903 → 0.933 µs per block at load 2 to 4;
+  2% with eight threads; within noise with nothing registered), and nobody has located it.
+  The fifth pass removed the lock from the range query without effect on a quiet machine.
+- **Cost figures for byte-checked configurations** in this document and the benchmark
+  document predate the split-block fix and are too low (a short set: the 4K-aligned guest
+  at the library default 1.44 to 1.51 → 1.55 to 1.61 against detection off). To be measured
+  again by the gate; the 16K-aligned guest is not affected.
 
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:

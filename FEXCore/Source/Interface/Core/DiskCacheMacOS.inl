@@ -62,7 +62,15 @@ namespace {
   //    store in x86's order; the 80-bit x87 store writes its upper 2 bytes first;
   //    maskmovq/maskmovdqu store only their selected bytes; maskmov* and emms/femms count as
   //    faulting or x87 for the register-cache flush; no undo record for enter N,0.
-  constexpr uint32_t PortCacheRevision = 12;
+  // 13: (the back-patch work, another branch).
+  // 14: round 5, 1b: an instruction whose block checks its guest bytes counts as faulting
+  //    for the register-cache flush and records its rip before the check (exact state at a
+  //    fetch fault in the check).
+  // 15: round 5, 1b: a block entry more than 1 MB from its block's header records the
+  //    header address PC-relatively (the far form was wrong once the block was copied).
+  // 16: round 5, 1b, fifth pass: a block split off at a backward branch keeps the byte checks
+  //    of the block it came from (code of byte-checked blocks only).
+  constexpr uint32_t PortCacheRevision = 16;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

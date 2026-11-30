@@ -253,6 +253,14 @@ struct DecodedInst {
   uint8_t SIB;
   uint8_t InstSize;
   int8_t REXIndex;
+#ifdef __APPLE__
+  // For a block that checks its guest bytes before each instruction: the checksum of the
+  // bytes this instruction was decoded from, taken as the decoder read them (another
+  // thread may change them before the block is emitted; the check must compare against
+  // what was translated). HasCodeCRC is false when the decoder did not take it.
+  bool HasCodeCRC;
+  uint32_t CodeCRC;
+#endif
 };
 
 union ModRMDecoded {

@@ -289,6 +289,9 @@ namespace {
     auto& Level = Thread->Levels.back();
     if (Thread->StopRequested.exchange(0)) {
       ProtectInterruptPage(Thread, false);
+      if (Thread->StopRequested.load() || Thread->ResyncRequested.load()) {
+        ProtectInterruptPage(Thread, true);
+      }
       return MakeStop(FEXMAC_STOP_REQUESTED, Frame->State.rip);
     }
     const uint64_t HostMode = ReadFPCR();
@@ -311,7 +314,6 @@ namespace {
     if (ReadFPCR() != HostMode) {
       WriteFPCR(HostMode);
     }
-    FinishCodeWrite(Thread);
 
     EnterHostState(Thread);
     // The level is the innermost one still: host functions it ran have returned or been
@@ -342,29 +344,39 @@ namespace {
   }
 
   // Writes Size bytes at guest Address for a guest call (its arguments and return
-  // address): memory the guest may write, through the write window if it may hold
-  // translated code.
+  // address): memory the guest may write. The copy is guarded (FEXCore::Utils::GuardedCopy:
+  // a fault in it is undone by the library's fault handling and reported as a failure
+  // here), so whether the page is write-protected for translated code is not asked
+  // beforehand (the fourth review, R4-5: another thread's first translation from the stack's
+  // host page could protect it between the question and the copy, and the write then
+  // faulted in library code). A copy that fails is done again inside a write window, which
+  // deals with translated code on the page as for any embedder write; if the embedder's
+  // limit refuses it there, the fault is the embedder's, as fexmac.h says.
   bool WriteGuestStack(fexmac_context* Context, uint64_t Address, const void* Data, size_t Size) {
     auto& Memory = Context->Memory;
-    if (Memory.Tracking()) {
-      bool Protected = false;
-      for (uint64_t Page = Address & ~(GuestMemory::GuestPage - 1); Page < Address + Size; Page += GuestMemory::GuestPage) {
-        const uint8_t Info = Memory.Page(Page);
-        if (!(Info & GuestMemory::Mapped) || !(Info & FEXMAC_PROT_WRITE)) {
-          return false;
-        }
-        Protected |= Memory.CodeProtected(Page);
-      }
-      if (Protected) {
-        if (WriteBegin(Context, Address, Size, true) != FEXMAC_OK) {
-          return false;
-        }
-        memcpy(reinterpret_cast<void*>(Address), Data, Size);
-        WriteBegin(Context, Address, Size, false);
-        return true;
+    if (!Memory.Tracking()) {
+      memcpy(reinterpret_cast<void*>(Address), Data, Size);
+      return true;
+    }
+    for (uint64_t Page = Address & ~(GuestMemory::GuestPage - 1); Page < Address + Size; Page += GuestMemory::GuestPage) {
+      const uint8_t Info = Memory.Page(Page);
+      if (!(Info & GuestMemory::Mapped) || !(Info & FEXMAC_PROT_WRITE)) {
+        return false;
       }
     }
+#ifdef FEXMAC_TESTING
+    if (auto Hook = TestWriteGuestStackHook.load()) {
+      Hook(Address);
+    }
+#endif
+    if (FEXCore::Utils::GuardedCopy(reinterpret_cast<void*>(Address), Data, Size)) {
+      return true;
+    }
+    if (WriteBegin(Context, Address, Size, true) != FEXMAC_OK) {
+      return false;
+    }
     memcpy(reinterpret_cast<void*>(Address), Data, Size);
+    WriteBegin(Context, Address, Size, false);
     return true;
   }
 

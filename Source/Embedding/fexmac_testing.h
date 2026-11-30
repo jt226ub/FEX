@@ -27,6 +27,10 @@ FEXMAC_EXPORT void fexmac_testing_log_from_fault_handler(int enable);
  * misaligned access (and may take its patch or split-lock lock), with the signal mask that
  * handling runs with. */
 FEXMAC_EXPORT void fexmac_testing_set_misaligned_hook(void (*hook)(void));
+/* Called (NULL to stop) in the misaligned-atomic path after its look at the library's code
+ * write protection and before the host is asked whether it allows the access (in the signal
+ * handler, the emulation count held). */
+FEXMAC_EXPORT void fexmac_testing_set_misaligned_early_hook(void (*hook)(void));
 
 /* Called inside fexmac_invalidate while the core's invalidation lock is held (NULL to
  * stop), to observe the signal mask there. */
@@ -119,6 +123,77 @@ FEXMAC_EXPORT uint64_t fexmac_testing_callret_sp(fexmac_thread* thread);
 /* Barriers executed at the guest/host boundary (into host code, into guest code) since
  * the process started: only while ordering emulation is in effect. */
 FEXMAC_EXPORT void fexmac_testing_boundary_barriers(uint64_t* into_host, uint64_t* into_guest);
+
+/* 2.4, protection ownership: called (NULL to stop) inside the library's one function
+ * that applies a host page's protection, after it computed the protection and before its
+ * mprotect, holding the page's lock with asynchronous signals blocked: the moment a
+ * concurrent change would make the computed protection stale. The hook must not call
+ * fexmac_memory_limit on the same page itself (that would wait for its own lock); it may
+ * have another thread make the call. */
+FEXMAC_EXPORT void fexmac_testing_set_apply_hook(void (*hook)(uint64_t host_page, void* user_data), void* user_data);
+/* A deliberately broken protocol, to show the ownership test can fail: the page lock is
+ * not taken (the computation and the mprotect of two appliers may interleave). */
+FEXMAC_EXPORT void fexmac_testing_apply_without_page_lock(int enable);
+/* Called inside fexmac_memory_changed's announcement (Memory.cpp, PostChange) before the
+ * range is stored and the count that publishes it is raised; may call the library
+ * (fexmac_memory_changed_wait, say). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_post_change_hook(void (*hook)(fexmac_context* context));
+
+/* Called inside fexmac_handle_fault after its first look at the embedder's limit found
+ * the fault not the embedder's, before the library's own handling (in the signal
+ * handler: async-signal-safe calls only). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address));
+
+/* Called inside fexmac_handle_fault's guest-fault path after the classification found an
+ * allowed access's fault not stale, before the final checks (in the signal handler:
+ * async-signal-safe calls only). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_classify_hook(void (*hook)(void* fault_address));
+
+/* Called inside fexmac_handle_fault when a guest store on a guest-writable page faulted
+ * and the page was not write-protected for code when the library looked (in the signal
+ * handler). NULL removes it. */
+FEXMAC_EXPORT void fexmac_testing_set_not_code_protected_hook(void (*hook)(void* fault_address));
+
+/* Whether code translated from address now would check its guest bytes before every
+ * instruction (QueryGuestExecutableRange's answer): 1 yes, 0 no. */
+FEXMAC_EXPORT int fexmac_testing_code_checked(fexmac_context* context, uint64_t address);
+
+/* Fifth pass. Called (NULL to stop) by the one function that takes the library's code write
+ * protection off a page (Memory.cpp, ReleaseCodeProtection) each time it is about to compare
+ * the threads with the target, with no lock held; waiting is 1 when the caller waits for safe
+ * points (a guest code write, a write window), 0 for the single look of a registration
+ * change; and once more with 2 after the comparison found every thread past the target,
+ * before the locks are taken to take the protection off. */
+FEXMAC_EXPORT void fexmac_testing_set_release_hook(void (*hook)(int waiting));
+
+/* Guest code at and above `address` reads as not executable to the translator (0: off): a
+ * fetch then fails at a chosen byte, also in the middle of an instruction, as it does when a
+ * page becomes inaccessible between two of the translator's reads. */
+FEXMAC_EXPORT void fexmac_testing_set_fetch_end(fexmac_context* context, uint64_t address);
+
+/* Discards the translations of the host pages of [address, address + size) through the
+ * library's one locked-discard routine (Memory.cpp, WithCodeLocked) WITHOUT announcing it, as
+ * a caller that forgot to would: the routine itself must then ask every thread for a safe
+ * point when a page of the range is write-protected for code. */
+FEXMAC_EXPORT void fexmac_testing_discard_translations(fexmac_context* context, uint64_t address, uint64_t size);
+
+/* Called (NULL to stop) in the library's write to the guest stack for a guest call
+ * (HostCall.inl, WriteGuestStack) between its look at the registration and its copy. */
+FEXMAC_EXPORT void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64_t address));
+
+/* Deliberately wrong builds, to show the tests can fail. no_safe_point_for_embedder_faults:
+ * mode 1, a thread whose fault is in the embedder's handler is left in the middle of its
+ * block and counts as inside translated code (waited for, as before the fifth pass); mode 2,
+ * it is left there and NOT waited for. no_code_write_recheck: the final classification of a
+ * refused, allowed access does not ask whether the page was write-protected for code
+ * meanwhile. break_release: the code write protection is taken off without waiting for, or
+ * looking at, the other threads. */
+FEXMAC_EXPORT void fexmac_testing_no_safe_point_for_embedder_faults(int mode);
+FEXMAC_EXPORT void fexmac_testing_no_code_write_recheck(int mode); /* 2: nor whether the page's protection changed */
+FEXMAC_EXPORT void fexmac_testing_break_release(int enable);
+/* Every guest store to a write-protected page moves the page to byte checks, also a page
+ * that holds no translation (not wrong: slower; for measuring). */
+FEXMAC_EXPORT void fexmac_testing_always_move_to_checks(int enable);
 
 #ifdef __cplusplus
 }

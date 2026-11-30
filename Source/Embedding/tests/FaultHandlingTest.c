@@ -1012,7 +1012,9 @@ static void TestSMCPatchLoop(void) {
     printf("  multiblock %d: %" PRIu64 " code writes handled, %.1f us per patch-and-call\n", Multiblock, Faults, Time * 1e6 / 1000);
     Check(Stop.reason == FEXMAC_STOP_HALT && State.gpr[RBX] == 499500, "every call ran the patched code (sum %" PRIu64 ", expected 499500)",
           State.gpr[RBX]);
-    Check(Faults >= 999, "the patches were caught by write protection (%" PRIu64 ")", Faults);
+    /* Round 5, fifth pass: the first patch is caught by write protection and moves the page
+     * to byte checks; the checks see the others (the sum above shows every one was seen). */
+    Check(Faults >= 1, "the first patch was caught by write protection (%" PRIu64 ")", Faults);
     fexmac_thread_destroy(Thread);
     fexmac_context_destroy(Context);
   }
@@ -1468,7 +1470,12 @@ static void TestStopResyncStorm(void) {
   }
   printf("  %d requests, %ld answered, %" PRIu64 " code writes meanwhile\n", Requests, atomic_load(&StormAnswered), Writes);
   Check(Lost == 0, "no request lost (%ld needed a second request after 1 s)", Lost);
-  Check(atomic_load(&StormOther) == 0 && Writes > 1000, "the spinner only ever stopped for requests, under a storm of code writes");
+  /* Round 5: with more than one guest thread, guest-writable code is byte-checked rather
+   * than write-protected, so the writers' stores beside their code are code writes only
+   * once per page (the first ends the page's write protection) (a request racing the end of a code write: fexmac_memory_hook_test
+   * mc-hook-request-during-code-write-finish). */
+  Check(atomic_load(&StormOther) == 0, "the spinner only ever stopped for requests, beside four threads storing to their code pages");
+  Check(Writes <= Writers, "those stores were code writes at most once per page (%" PRIu64 "; several guest threads: byte checks after the first)", Writes);
   fexmac_thread_destroy(SpinT.Thread);
   for (int w = 0; w < Writers; ++w) {
     fexmac_thread_destroy(W[w].Thread);

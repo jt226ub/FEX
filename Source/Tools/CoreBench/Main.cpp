@@ -431,12 +431,24 @@ int main(int argc, char** argv) {
   std::string Only;
   const char* CacheDir = nullptr;
   const char* ImagePath = nullptr;
+  // --code-rwx: register the code segments read-write-execute instead of read-execute, as
+  // an embedder that maps all guest memory RWX does (round 5: self-modifying-code
+  // detection treats guest-writable code differently).
+  bool CodeRWX = false;
+  // --extra-thread: create a second guest thread handle that never runs (an embedder that
+  // makes its thread pool up front); the policies that depend on the number of guest
+  // threads then apply from the start.
+  bool ExtraThread = false;
   for (int i = 1; i < argc; ++i) {
     const std::string Arg = argv[i];
     if (Arg == "--option" && i + 1 < argc) {
       OptionText.push_back(argv[++i]);
     } else if (Arg == "--code-cache" && i + 1 < argc) {
       CacheDir = argv[++i];
+    } else if (Arg == "--code-rwx") {
+      CodeRWX = true;
+    } else if (Arg == "--extra-thread") {
+      ExtraThread = true;
     } else if (Arg == "--quick") {
       Flags |= FlagQuick;
     } else if (Arg == "--literal") {
@@ -470,26 +482,22 @@ int main(int argc, char** argv) {
     Names.push_back(T.substr(0, Eq));
     Values.push_back(T.substr(Eq + 1));
   }
-  // The self-modifying-code mode is stated, not left to fexmac's default (which differs
-  // with and without registered memory), so measured figures do not change with it:
-  // none, as the benchmark never writes its code and as macos/v1 measured it.
-  bool HaveSMC = false;
-  for (const auto& Name : Names) {
-    HaveSMC |= Name == "SMCCHECKS" || Name == "SMCChecks";
-  }
-  if (!HaveSMC) {
-    Names.push_back("SMCCHECKS");
-    Values.push_back("none");
-  }
+  // The self-modifying-code mode is the library's default unless an --option sets it
+  // (round 5: from round 4 package D until then FEXCoreBench stated SMCCHECKS none, so
+  // that its figures stayed comparable with macos/v1 before package D; every headline
+  // figure published until round 5 was taken with detection off, which is not what an
+  // embedder gets). The default with registered memory is mtrack.
   std::vector<fexmac_option> Options;
   for (size_t i = 0; i < Names.size(); ++i) {
     Options.push_back({Names[i].c_str(), Values[i].c_str()});
   }
+  const char* SMCSetting = "library default (mtrack with registered memory)";
   for (size_t i = 0; i < Names.size(); ++i) {
     if (Names[i] == "SMCCHECKS" || Names[i] == "SMCChecks") {
-      fprintf(stderr, "FEXCoreBench: SMCCHECKS %s\n", Values[i].c_str());
+      SMCSetting = Values[i].c_str();
     }
   }
+  fprintf(stderr, "FEXCoreBench: SMCCHECKS %s\n", SMCSetting);
 
   const Image Img = LoadImage(ImagePath);
 
@@ -534,13 +542,18 @@ int main(int argc, char** argv) {
     const uint64_t End = (Address + Size + 0xFFF) & ~uint64_t {0xFFF};
     // Segments are 4K-aligned and may share a 16K host page with data: accept the host
     // page's union protection there (the guest never relies on it).
-    if (fexmac_memory_protect(Context, Begin, End - Begin, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_ALLOW_UNENFORCED) != FEXMAC_OK) {
+    const uint32_t Prot = FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | (CodeRWX ? FEXMAC_PROT_WRITE : 0);
+    if (fexmac_memory_protect(Context, Begin, End - Begin, Prot | FEXMAC_PROT_ALLOW_UNENFORCED) != FEXMAC_OK) {
       Die("cannot register the image's code");
     }
   }
 
   if (fexmac_thread_create(Context, &MainThread) != FEXMAC_OK) {
     Die("cannot create the main guest thread");
+  }
+  fexmac_thread* IdleThread = nullptr;
+  if (ExtraThread && fexmac_thread_create(Context, &IdleThread) != FEXMAC_OK) {
+    Die("cannot create the extra guest thread");
   }
   fexmac_x86_state State;
   fexmac_x86_state_init(&State);
@@ -602,7 +615,18 @@ int main(int argc, char** argv) {
     fprintf(stderr, "FEXCoreBench: FAIL: the guest did not finish as the benchmark ABI requires\n");
     _exit(ExitContractBroken);
   }
+  // What self-modifying-code detection did (the benchmark never writes its code: these are
+  // stores to data on host pages shared with code).
+  fexmac_translation_counters SMCCounters;
+  fexmac_translation_counters_init(&SMCCounters);
+  fexmac_context_get_counters(Context, &SMCCounters);
+  fprintf(stderr, "FEXCoreBench: code writes handled %llu, byte-checked translations %llu of %llu\n",
+          static_cast<unsigned long long>(fexmac_memory_code_write_count(Context)), static_cast<unsigned long long>(SMCCounters.blocks_byte_checked),
+          static_cast<unsigned long long>(SMCCounters.blocks_compiled));
   fexmac_thread_destroy(MainThread);
+  if (IdleThread) {
+    fexmac_thread_destroy(IdleThread);
+  }
   fexmac_context_destroy(Context);
   {
     std::string List;

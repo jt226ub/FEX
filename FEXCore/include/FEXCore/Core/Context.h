@@ -56,6 +56,12 @@ using ExitHandler = std::function<void(Core::InternalThreadState* Thread)>;
 struct TranslationCounters {
   // Blocks the translator compiled from guest code.
   uint64_t BlocksCompiled;
+#ifdef __APPLE__
+  // Of those, translations that check their guest bytes before instructions (self-
+  // modifying-code detection by bytes: SMCCHECKS full, mixed host pages, pages moved to
+  // byte checks).
+  uint64_t BlocksByteChecked;
+#endif
   // Blocks copied from the on-disk code cache instead of being compiled.
   uint64_t BlocksLoadedFromCache;
   // Cache entries whose key matched but that failed an integrity or sanity check and were

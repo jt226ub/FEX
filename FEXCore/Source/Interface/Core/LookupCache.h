@@ -113,6 +113,14 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
+#ifdef __APPLE__
+  // The same lookup, under the write lock (ExitFunctionLink's check before linking).
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto HostCode = BlockList.find(Address);
+    return HostCode == BlockList.end() ? nullptr : &HostCode->second;
+  }
+#endif
+
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
     // Sever any links to this block
     auto lower = BlockLinks->lower_bound({Address, nullptr});

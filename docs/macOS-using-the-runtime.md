@@ -78,6 +78,23 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    fexmac_memory_protect(ctx, fault_address & ~0xFFFull, 0x1000,
                          FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_ALLOW_UNENFORCED);
    ```
+
+   **Lay out guest code on 16K host pages of its own** (speed, not correctness). By
+   default the library detects self-modifying code by write-protecting translated code
+   (`SMCCHECKS mtrack`). Code on a 16K host page that also holds memory the guest may
+   write (a 4K-aligned image whose code segment ends in the same host page where its data
+   begins, or code registered read-write-execute next to data) cannot be protected
+   without catching the data stores too: read-execute code there checks its bytes before
+   every instruction, and read-write-execute code moves to byte checks at the first store
+   to its host page (with one guest thread or many: one fault, then that page's code is
+   checked for as long as the guest may write the page). Byte-checked code runs much
+   slower (the port status document has the figures for the benchmark guest). So: load
+   images with 16K-aligned segments (relink with `-Wl,-segalign,0x4000`, or place each
+   segment on its own 16K pages), register code read-execute where the guest does not
+   write it, and keep a guest's own JIT buffers on pages that hold nothing else.
+   `fexmac_context_get_counters` reports `blocks_byte_checked` and
+   `fexmac_memory_code_write_count` the stores that hit translated code: BOTH zero mean
+   the layout costs nothing.
 4. **Create a thread** on each host thread that will run guest code:
    `fexmac_thread_create`. Fill a `fexmac_x86_state` (instruction pointer, stack pointer,
    registers, `fs`/`gs` base) and apply it with `fexmac_thread_set_state`.
@@ -96,6 +113,52 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    `fexmac_thread_set_state`.
 6. **When guest code changes** outside the guest's own writes (you load or unload a
    module, or patch code), call `fexmac_invalidate` for the range.
+
+   **When you change guest memory yourself** (fexmac 2.4): after your own `mmap`,
+   `munmap` or `mprotect` of registered memory, or anything else that changed its bytes
+   or mapping behind the library (another library, the GPU, another process), call
+   `fexmac_memory_changed(ctx, address, size)`. It is safe from any thread and from a
+   signal handler, and returns at once; each guest thread drops translations of the range
+   before its next translated block. If you need "no thread runs the old code when I go
+   on", follow it with `fexmac_memory_changed_wait(ctx)` (not from a signal handler).
+
+   **Watching writes yourself** (dirty tracking, copy-on-write): do not `mprotect` the
+   pages; set a limit and let the library do it, so its own write protection of
+   translated code and your watch never undo each other:
+
+   ```c
+   fexmac_memory_limit(ctx, page, 0x4000, FEXMAC_PROT_READ);   /* arm: 16K pages */
+   ...
+   static void on_fault(int sig, siginfo_t* info, void* uc) {  /* installed before */
+     uint64_t a = (uint64_t)(uintptr_t)info->si_addr;          /* fexmac's handlers */
+     if (is_watched(a)) {
+       mark_dirty(a);
+       fexmac_memory_limit(ctx, a & ~0x3FFFull, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+       return;                                                 /* the write completes */
+     }
+     /* not yours: chain to what was installed before you */
+   }
+   ```
+
+   Every guest write to a watched page reaches that handler once per arming, whatever the
+   instruction (a vector store, `rep stos`, an atomic, a push), with `si_addr` inside the
+   watched page; your own native writes fault the same way. If you own the signals,
+   `fexmac_handle_fault` returns 0 for such a write (and if you own the signals, call
+   `fexmac_handle_fault` first for EVERY SIGBUS and SIGSEGV: the translator's reads of
+   guest code that a no-access limit catches are the library's to undo).
+   `FEXMAC_PROT_NONE` watches reads too; `fexmac_fault_access(sig, info, uc)` says whether
+   the guest instruction reads or writes. Writes the library makes for the guest
+   (`fexmac_thread_call`'s arguments on a watched stack) reach the handler the same way.
+   Limit only memory you registered (`INVALID_ARGUMENT` otherwise). If you replace the
+   memory under a limit (munmap and mmap at the same address), announce it with
+   `fexmac_memory_changed` and the limit is applied to the new mapping. If you suspend
+   guest threads (a profiler, a stop-the-world collector), do not set limits until you
+   resume them: a limit call waits for a protection change the suspended thread was in
+   the middle of. If you forget to announce a change, the old translations may keep running, and a guest
+   access the host now refuses stops the thread as a guest fault with
+   `FEXMAC_FAULT_HOST_REFUSED` in `stop.reserved` (not the guest's own fault: fix the
+   mapping and run again, or deliver it). Details: the reference, "Guest memory changed
+   outside the library".
 7. **Tear down:** destroy threads, then the context.
 
 Calling a native function on the guest's behalf (a reimplemented system library, for
@@ -144,6 +207,18 @@ Details: the reference, "Host calls and guest calls".
   code cannot run.
 - **16K pages.** Guest software assumes 4K. Protection finer than 16K cannot always be
   enforced; the library tells you when it cannot (`FEXMAC_DONE_UNENFORCED`).
+- **Self-modifying code and layout decide the speed.** Full speed: guest segments aligned
+  to 16K, code registered read-execute where the guest does not write it, and no guest
+  store to a 16K page while it holds translated code. A guest that writes a page that
+  holds code (a JIT keeping its code read-write-execute, a self-relocating image, code and
+  data sharing a page) gets that page's code checked byte by byte from then on, 1.4 to 6
+  times slower, for as long as the guest may write the page; it gets full speed back when
+  it makes the page non-writable. A guest that drops execute permission while it rewrites
+  code (read-write, then read-execute) pays nothing. `fexmac_translation_counters.
+  blocks_byte_checked` and `fexmac_memory_code_write_count` tell you which case you are in.
+- **Your fault handler for a limit must not change the signal context,** and leaving it
+  with `siglongjmp` loses the guest thread for good (`fexmac.h`, "Guest accesses the limit
+  refuses"). With way 2, offer every fault to `fexmac_handle_fault` before taking a lock.
 - **One context per process.**
 - **Floating-point mode.** Your callbacks and host functions run in your own
   floating-point mode (FPCR and the sticky FPSR flags), never the guest's. A handler you

@@ -4,8 +4,10 @@
  * TODAY when host code calls mprotect, mmap or munmap directly on registered guest
  * memory, between runs or during one (from a host function), and how fault handlers
  * chained three deep behave. These tests document behaviour, good or bad: each check
- * states the observed behaviour, so a change to it shows up here. See
- * docs/macOS-foreign-memory-design.md for the design that is to replace it.
+ * states the observed behaviour, so a change to it shows up here. Since fexmac 2.4
+ * (round 5) they are the behaviour WITHOUT an announcement (the embedder forgot); the
+ * announcements themselves are tested in MemoryChangeTest.c. See
+ * docs/macOS-foreign-memory-design.md.
  */
 #include "TestSupport.h"
 
@@ -143,6 +145,7 @@ static void TestMprotectDataBetweenRuns(void) {
            Stop.error_code, Stop.fault_address);
     Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.signal == SIGBUS && Stop.si_code == BUS_ADRERR && (Stop.error_code & FEXMAC_PF_PRESENT),
           "TODAY: reported as SIGBUS BUS_ADRERR (the guest's view allows it, the host refused), every time");
+    Check(Stop.reserved == FEXMAC_FAULT_HOST_REFUSED, "since 2.4: flagged FEXMAC_FAULT_HOST_REFUSED");
   }
   Teardown(&G);
 }
@@ -184,16 +187,25 @@ static void TestCodeGoneBetweenRuns(void) {
 }
 
 /* 3b. The same with `hlt`: the library reads the instruction byte at a stop to tell hlt
- *     from other #GP faults, and that read faults on the PROT_NONE page. Today this kills
- *     the process, with a message that misnames the read as a host write. */
+ *     from other #GP faults, and that read faulted on the PROT_NONE page: in round 4 this
+ *     killed the process, with a message that misnamed the read as a host write. Since
+ *     fexmac 2.4 (round 5) the library reads the byte only if it is readable; otherwise
+ *     x86 would have faulted fetching the instruction, and so does the guest: a fetch
+ *     fault at the hlt, flagged host-refused, state exact. */
 static void TestCodeProtNoneHlt(void) {
   struct G0 G = Setup(NULL);
   WriteReturnValue(G.Code, 1);
   Register(&G);
   RunAt(&G, (uint64_t)(uintptr_t)G.Code);
   mprotect(G.Code, PAGE16K, PROT_NONE);
-  RunAt(&G, (uint64_t)(uintptr_t)G.Code);
-  printf("  not reached\n");
+  const fexmac_stop Stop = RunAt(&G, (uint64_t)(uintptr_t)G.Code);
+  printf("  NOW: stale hlt on a PROT_NONE page: stop %d, trap %u, signal %d, si_code %d, access %u, reserved %u, at %#" PRIx64 "\n", Stop.reason,
+         Stop.trap_number, Stop.signal, Stop.si_code, Stop.access, Stop.reserved, Stop.instruction_address);
+  Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.trap_number == 14 && Stop.access == FEXMAC_ACCESS_EXECUTE &&
+          Stop.instruction_address == (uint64_t)(uintptr_t)G.Code + 5 && Stop.reserved == FEXMAC_FAULT_HOST_REFUSED &&
+          GetState(G.Thread).gpr[RAX] == 1,
+        "NOW: an instruction fetch fault at the hlt (the process lives), flagged host-refused, rax 1");
+  Teardown(&G);
 }
 
 /* 4. During a run, from a host function: mmap over registered data, and mprotect it
@@ -306,8 +318,14 @@ static void WriteWatch(int Way2, int OnCodePage) {
          Way2 ? "host calls fexmac_handle_fault first" : "embedder's handler installed before fexmac's", OnCodePage ? "code" : "data", Stop.reason,
          Stop.signal, Stop.si_code, WatchHits, fexmac_memory_code_write_count(G.Context));
   if (OnCodePage) {
-    Check(Stop.reason == FEXMAC_STOP_HALT && WatchHits == 0 && fexmac_memory_code_write_count(G.Context) >= 1,
-          "TODAY: the library takes the write as a code write, makes the page writable (removing the watch) and the embedder never sees it");
+    /* Round 5, fifth pass: the guest's store in the first run was this page's first code
+     * write and moved it to byte checks (no write protection of the library's on it any
+     * more), so the embedder's unannounced read-only protection is now refused as on a data
+     * page, and not taken for the library's own and removed. (A watch set raw on a page the
+     * library still write-protects is still taken for a code write: use fexmac_memory_limit.) */
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == BUS_ADRERR && WatchHits == 0 && fexmac_memory_code_write_count(G.Context) >= 1,
+          "TODAY: the page moved to byte checks at its first code write; the unannounced watch is refused as the guest's fault (BUS_ADRERR stop), "
+          "the embedder's handler never sees it");
   } else {
     Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.si_code == BUS_ADRERR && WatchHits == 0,
           "TODAY: the library claims the fault as the guest's (BUS_ADRERR stop); the embedder's write-watch handler never sees it");
@@ -433,7 +451,7 @@ const struct Subtest ForeignMemorySubtests[] = {
   {"g0-mprotect-code-between-runs", TestMprotectCodeBetweenRuns, 0, NULL, NULL, 0},
   {"g0-mprotect-data-between-runs", TestMprotectDataBetweenRuns, 0, NULL, NULL, 0},
   {"g0-code-gone-between-runs", TestCodeGoneBetweenRuns, 0, NULL, NULL, 0},
-  {"g0-code-protnone-hlt-dies", TestCodeProtNoneHlt, -1, "host code wrote guest address", NULL, 0},
+  {"g0-code-protnone-hlt", TestCodeProtNoneHlt, 0, NULL, "host code wrote", 0},
   {"g0-during-run-from-host-function", TestDuringRun, 0, NULL, NULL, 0},
   {"g0-write-watch-chained", TestWriteWatchChained, 0, NULL, NULL, 0},
   {"g0-write-watch-host-owns", TestWriteWatchWay2, 0, NULL, NULL, 0},

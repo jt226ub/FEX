@@ -596,6 +596,20 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 
+#ifdef __APPLE__
+  // The target was looked up (or compiled) under the invalidation lock taken above and
+  // released before this one: an invalidation in between may have discarded it, and its
+  // delinking ran before this link existed, so the link would reach discarded code for
+  // as long as nothing else invalidates the target's guest address. Link only to the
+  // block the map still holds (round 5: a thread kept running a translation of its own
+  // code that it had since rewritten). Otherwise the dispatcher looks the target up
+  // anew, and the exit comes back here next time.
+  if (const auto* Current = Thread->LookupCache->Shared->FindBlock(GuestRip, lk); !Current || Current->HostCode != HostCode) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#endif
+
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
@@ -839,7 +853,22 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
+#ifdef __APPLE__
+  // The block is emitted into a scratch buffer and copied into the code buffer by any
+  // multiple of 16 bytes, so only PC-relative distances survive. Beyond adr's 1 MB the
+  // far form (adrp + the label's low 12 bits) depends on the page offset and was wrong
+  // after the copy: an entry more than 1 MB into a block (multiblock with a large
+  // MAXINST) recorded a wrong block header, and the guest rip of a fault or a stop after
+  // it was rebuilt from garbage (round 5, found by a stress loop under load).
+  if (adr(TMP1, &HeaderLabel) == ARMEmitter::BranchEncodeSucceeded::Failure) {
+    const uint64_t Distance = GetCursorAddress<uint64_t>() - reinterpret_cast<uint64_t>(HeaderLabel.Location);
+    adr(TMP1, 0u);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Distance);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  }
+#else
   adr_OrRestart(TMP1, &HeaderLabel);
+#endif
   str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
 
   if (CheckTF) {

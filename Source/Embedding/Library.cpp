@@ -8,6 +8,7 @@
 // in fexmac_thread_run and the moment it is marked running, and a context cannot be
 // destroyed while a call that uses it is in progress. A context's ThreadsMutex may be
 // taken while the registry lock is held, never the reverse.
+#include <FEXCore/Utils/GuardedCopy.h>
 #include "Internal.h"
 #ifdef FEXMAC_TESTING
 #include "fexmac_testing.h"
@@ -216,6 +217,12 @@ namespace {
   static_assert(sizeof(fexmac_config) == 104);
   static_assert(ConfigSize21 == 72);
   static_assert(ConfigSize22 == 96);
+  // fexmac_translation_counters: before 2.4 without blocks_byte_checked.
+  constexpr uint32_t CountersSize23 = offsetof(fexmac_translation_counters, blocks_byte_checked);
+  template<>
+  bool KnownSize(const fexmac_translation_counters* Value) {
+    return Value->struct_size == CountersSize23 || Value->struct_size == sizeof(fexmac_translation_counters);
+  }
   template<>
   bool KnownSize(const fexmac_config* Value) {
     return Value->struct_size == ConfigSize21 || Value->struct_size == ConfigSize22 || Value->struct_size == sizeof(fexmac_config);
@@ -258,11 +265,24 @@ namespace {
     Stop.fault_address = Fault.FaultAddress;
 
     // A user-mode `hlt` is a general protection fault at the instruction. The core
-    // leaves rip on it, and the instruction was just decoded, so the byte is readable.
+    // leaves rip on it. Its byte was readable when the instruction was translated, but
+    // not necessarily now: the embedder may have made the page inaccessible since,
+    // without telling the library (round 4, G0: reading it ended the process). Then x86
+    // would have faulted fetching the instruction, and so does the guest here.
     constexpr uint8_t HLT = 0xF4;
-    if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP &&
-        *reinterpret_cast<const uint8_t*>(Frame->State.rip) == HLT) {
-      Stop.reason = FEXMAC_STOP_HALT;
+    if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP) {
+      // One guarded read (FEXCore::Utils::GuardedCopy): no gap between a check and it.
+      uint8_t Byte = 0;
+      if (!GuestCodeReadable(Thread->Context, Frame->State.rip, 1) ||
+          !FEXCore::Utils::GuardedCopy(&Byte, reinterpret_cast<const void*>(Frame->State.rip), 1)) {
+        Stop.trap_number = FEXCore::X86State::X86_TRAPNO_PF;
+        DescribePageFault(Thread->Context, &Stop, Frame->State.rip, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
+        Thread->PendingStop = Stop;
+        LeaveDispatcher(Thread, Frame);
+      }
+      if (Byte == HLT) {
+        Stop.reason = FEXMAC_STOP_HALT;
+      }
     }
     // The core marks a block it could not translate at all (CompileBlockOrFault).
     if (Fault.Untranslatable) {
@@ -271,8 +291,20 @@ namespace {
     // The only page fault the core raises itself is an instruction fetch from memory
     // QueryGuestExecutableRange says is not executable (NoExecOrPartialOp), at the first
     // byte it could not read. Describe it from the registered memory, as for data.
+    // The address reported is x86's: the processor fetches an instruction page by page, so
+    // the fault address is the first byte of the instruction that lies in the page it could
+    // not fetch from: the instruction's own address, or the start of the next page for an
+    // instruction that straddles into it. The translator reads byte by byte, and a page
+    // made inaccessible between two of its reads (an embedder's raw mprotect) gave the
+    // address of a byte in the MIDDLE of the instruction (round 5, fifth review: rip+1,
+    // about one run in 200 of mc-smc-checked-fetch-protnone).
     if (Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF && !Fault.Untranslatable) {
-      DescribePageFault(Thread->Context, &Stop, Fault.FaultAddress, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
+      const uint64_t Rip = Frame->State.rip;
+      uint64_t Address = Fault.FaultAddress;
+      if (Address > Rip && Address - Rip < 16) {
+        Address = std::max(Rip, Address & ~(GuestMemory::GuestPage - 1));
+      }
+      DescribePageFault(Thread->Context, &Stop, Address, FEXMAC_ACCESS_EXECUTE, SIGSEGV, true);
     }
     Thread->PendingStop = Stop;
     LeaveDispatcher(Thread, Frame);
@@ -416,6 +448,9 @@ namespace {
 
 #ifdef FEXMAC_TESTING
   std::atomic<void (*)()> TestInvalidationHook {};
+  // fexmac_testing_set_write_guest_stack_hook: in WriteGuestStack (HostCall.inl) between its
+  // look at the registration and its copy.
+  std::atomic<void (*)(uint64_t)> TestWriteGuestStackHook {};
   // Called where the core reports guest code it starts executing: in CompileBlock after
   // compiling and before storing to the code cache.
   std::atomic<void (*)(uint64_t, uint64_t, void*)> TestMarkHook {};
@@ -473,6 +508,13 @@ namespace {
   void ClearCallRet(fexmac_thread* Thread) {
     FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
+} // namespace
+
+void ClearCallRetStack(fexmac_thread* Thread) {
+  ClearCallRet(Thread);
+}
+
+namespace {
 
   // The caller holds OrderingSwitchMutex.
   void EnableOrderingLocked(fexmac_context* Context) {
@@ -503,8 +545,12 @@ namespace {
           continue;
         }
         // A thread in a host function (InHost, changed under this lock while ordering is
-        // deferred) is in host code like one in its system call callback.
-        if (Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed)) {
+        // deferred) is in host code like one in its system call callback. So is a thread
+        // whose fault is in the embedder's handler (InEmbedderFault: its state is written
+        // back and it looks its code up anew when the handler returns; a thread that sets
+        // the mark after this look acknowledges there: Faults.cpp, DeliverToEmbedder).
+        if (Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+            Thread->InEmbedderFault.load(std::memory_order_seq_cst) == 0) {
           if (Break & BreakOrderingNoWait) {
             continue;
           }
@@ -729,6 +775,50 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
 // never makes progress. The calling thread is running, so the context is alive.
 void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
   Invalidate(Context, Thread, Start, Length);
+}
+
+// Whether every thread of the context other than Self that may be INSIDE TRANSLATED CODE has
+// caught up with ChangeRequests value Target (SyncChanges at a safe point). A thread is not
+// inside translated code, and passes a safe point before its next guest instruction, when it
+// is not in a run, is in its system call callback or a host function, or has a fault in the
+// embedder's hands (InEmbedderFault: its state was written back and it resumes through a
+// trampoline that syncs, Faults.cpp). The caller published Target (inside the invalidation
+// lock) before this looks, and the flags are read under the registry lock or are sequentially
+// consistent, so a thread seen outside translated code here sees Target when it comes back.
+bool AllPassedSafePoint(fexmac_context* Context, fexmac_thread* Self, uint64_t Target) {
+  std::lock_guard Registry {RegistryMutex};
+  std::lock_guard ThreadsLock {Context->ThreadsMutex};
+  for (auto* Thread : Context->Threads) {
+    if (Thread != Self && Thread->Running && !Thread->InCallback && !Thread->InHost.load(std::memory_order_relaxed) &&
+        Thread->InEmbedderFault.load(std::memory_order_seq_cst) == 0 && Thread->ChangesSeen.load(std::memory_order_seq_cst) < Target) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Until AllPassedSafePoint. With SyncSelf, Self (a guest thread in ordinary context) catches
+// up itself on every round, so that two threads waiting for each other this way both make
+// progress. Holds no lock while it waits. WHO MAY CALL THIS (docs/macOS-foreign-memory-
+// design.md, "What waits for what"): a guest thread resolving its own store to protected
+// code (it left translated code by a fault and holds nothing), fexmac_memory_changed_wait,
+// and fexmac_memory_write_begin for the first window on a page write-protected for code.
+// Nothing else, and never with a library lock held.
+void WaitForSafePoints(fexmac_context* Context, fexmac_thread* Self, uint64_t Target, bool SyncSelf) {
+  for (unsigned Round = 0;; ++Round) {
+    if (SyncSelf) {
+      SyncChanges(Self);
+    }
+    if (AllPassedSafePoint(Context, Self, Target)) {
+      return;
+    }
+    if (Round < 64) {
+      sched_yield();
+    } else {
+      const timespec Pause {0, 20'000};
+      nanosleep(&Pause, nullptr);
+    }
+  }
 }
 
 #ifdef FEXMAC_TESTING
@@ -996,6 +1086,9 @@ fexmac_result fexmac_context_destroy(fexmac_context* context) {
     LiveContexts.erase(context);
   }
   ProcessContext.store(nullptr);
+  // fexmac_memory_changed and fexmac_memory_limit (any thread, signal handlers) that
+  // found the context before this: let them finish before anything is freed.
+  WaitForSignalSafeCalls();
   // The embedder's memory outlives the context: leave it with the protections its
   // registration gave it, not the library's write protection of translated code.
   context->Memory.RestoreRegisteredProtections();
@@ -1080,6 +1173,9 @@ fexmac_result fexmac_context_get_counters(fexmac_context* context, fexmac_transl
   counters->cache_entries_dropped = Counters.CacheEntriesDropped;
   counters->untrusted_files_replaced = Counters.UntrustedFilesReplaced;
   counters->damaged_databases_reset = Counters.DamagedDatabasesReset;
+  if (counters->struct_size == sizeof(fexmac_translation_counters)) {
+    counters->blocks_byte_checked = Counters.BlocksByteChecked;
+  }
   // The core's states, in fexmac_cache_state's order.
   counters->cache_state = context->CacheRequested ? static_cast<fexmac_cache_state>(Counters.CacheState) : FEXMAC_CACHE_OFF;
   if (counters->cache_state > FEXMAC_CACHE_UNAVAILABLE) {
@@ -1207,6 +1303,10 @@ fexmac_result fexmac_after_fork(fexmac_context* context, int child) {
   if (child) {
     // See ProtectJITInForkChild (also run by the atfork handler; harmless twice).
     ProtectJITInForkChild();
+    // An asynchronous-signal-safe call (fexmac_memory_limit, _changed) from a signal
+    // handler on another thread may have been inside a page's protection change at the
+    // fork.
+    context->Memory.ResetInForkChild();
   }
   context->CTX->UnlockAfterFork(nullptr, child != 0);
   context->Memory.Mutex.unlock();
@@ -1301,6 +1401,10 @@ fexmac_result fexmac_thread_create(fexmac_context* context, fexmac_thread** out_
       Frame->VirtualCPU = CPU;
     }
     context->Threads.push_back(Thread);
+    // The list fexmac_memory_changed walks without a lock (handles live as long as the
+    // context).
+    Thread->NextInContext = context->AllThreads.load(std::memory_order_relaxed);
+    context->AllThreads.store(Thread, std::memory_order_release);
   }
   {
     std::lock_guard RegistryLock {RegistryMutex};
@@ -1484,6 +1588,8 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
       // No pending call of this host function to continue.
       return FEXMAC_ERROR_BUSY;
     }
+    // A safe point for announced changes (fexmac_memory_changed).
+    SyncChanges(thread);
     const fexmac_stop Result = ExecuteNested(thread);
     ReturnStop(stop, Result);
     return Result.reason == FEXMAC_STOP_NONE ? FEXMAC_ERROR_INTERNAL : FEXMAC_OK;
@@ -1524,11 +1630,18 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     }
   }
   WaitForOrdering(thread->Context, thread);
+  // A safe point for announced changes (fexmac_memory_changed): a thread that never ran
+  // since one, or was stopped, discards and clears before its first instruction.
+  SyncChanges(thread);
 
   if (thread->StopRequested.exchange(0)) {
     // A stop requested while the thread was not running (or one that arrived as the last
-    // run ended): answer it before running anything.
+    // run ended): answer it before running anything. Writable again unless a request
+    // came meanwhile (its flag is stored before its page is protected).
     ProtectInterruptPage(thread, false);
+    if (thread->StopRequested.load() || thread->ResyncRequested.load()) {
+      ProtectInterruptPage(thread, true);
+    }
     thread->PendingStop = fexmac_stop {.struct_size = sizeof(fexmac_stop),
                                        .reason = FEXMAC_STOP_REQUESTED,
                                        .instruction_address = thread->Thread->CurrentFrame->State.rip};
@@ -1553,9 +1666,6 @@ fexmac_result RunOrCall(fexmac_thread* thread, fexmac_stop* stop, fexmac_guest_c
     BarrierIntoHostCode(thread->Context);
     LeaveGuestFPMode(thread);
     FEXCore::CPUID::SetHostThreadVirtualCPU(0);
-    // The run can end (a guest fault, a stop) before a store to write-protected code
-    // that was being single-stepped reached the next block.
-    FinishCodeWrite(thread);
     if (!thread->Levels.empty()) {
       thread->Levels.back().Active = false;
       if (thread->PendingStop.reason == FEXMAC_STOP_RETURNED) {
@@ -1740,6 +1850,36 @@ fexmac_result fexmac_memory_write_end(fexmac_context* context, uint64_t address,
   return HostWrite(context, false, [&] { return WriteBegin(context, address, size, false); });
 }
 
+// Async-signal-safe (fexmac.h, "Guest memory changed outside the library"): no
+// InLogCallback check (a thread_local) and no ContextUse (the registry lock); the
+// context is checked against the live one instead (EnterSignalSafeCall).
+fexmac_result fexmac_memory_changed(fexmac_context* context, uint64_t address, uint64_t size) {
+  return NotifyChanged(context, address, size);
+}
+
+fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_t address, uint64_t size, uint32_t max_prot) {
+  return SetLimit(context, address, size, max_prot);
+}
+
+fexmac_result fexmac_memory_changed_wait(fexmac_context* context) {
+  if (InLogCallback) {
+    return FEXMAC_ERROR_BUSY;
+  }
+  ContextUse Use {context};
+  if (!Use) {
+    return FEXMAC_ERROR_INVALID_HANDLE;
+  }
+  const uint64_t Target = context->ChangeRequests.load(std::memory_order_seq_cst);
+  if (context->ChangesDone.load(std::memory_order_seq_cst) < Target) {
+    ProcessChanges(context);
+  }
+  // Then every thread that is executing translated code passes a safe point. A thread
+  // that is not (stopped, in its system call callback, in a host function: the caller
+  // itself may be one) passes one before its next guest instruction.
+  WaitForSafePoints(context, GetCurrentThread(), Target, false);
+  return FEXMAC_OK;
+}
+
 uint64_t fexmac_memory_unenforced_count(fexmac_context* context) {
   if (InLogCallback) {
     return 0;
@@ -1908,6 +2048,10 @@ void fexmac_testing_break_ordering_switch(uint32_t flags) {
 
 uint64_t fexmac_testing_callret_sp(fexmac_thread* thread) {
   return thread ? thread->Thread->CurrentFrame->State.callret_sp : 0;
+}
+
+void fexmac_testing_set_write_guest_stack_hook(void (*hook)(uint64_t address)) {
+  fexmac::TestWriteGuestStackHook.store(hook);
 }
 
 void fexmac_testing_set_mark_executable_hook(void (*hook)(uint64_t start, uint64_t length, void* user_data), void* user_data) {

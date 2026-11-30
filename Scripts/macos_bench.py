@@ -120,6 +120,33 @@ CONFIGS = {
         "threads_lock": ANY
     }, "no ordering emulation: not correct for multi-threaded guests; an upper bound for guests known not to need it"),
 }
+# Self-modifying-code detection. Every configuration above runs at the LIBRARY'S DEFAULT
+# (no SMCCHECKS option: mtrack, write protection of translated code, with registered
+# memory), which is what an embedder gets. Until round 5 FEXCoreBench stated SMCCHECKS none
+# unless told, so every figure published before then was taken with detection OFF
+# (tso_scalar_smcnone measures that). With code registered read-write-execute
+# (--code-rwx), as an embedder that maps all guest memory RWX does, alone and with a second
+# guest thread handle that never runs (--extra-thread) (round 5, reviews of 1b).
+CONFIGS["tso_scalar_smcnone"] = ({**CONFIGS["tso_scalar"][0], "SMCCHECKS": "none"}, {},
+                                 "as tso_scalar, with self-modifying-code detection off (SMCCHECKS none: the setting of every "
+                                 "figure published before round 5)")
+CONFIGS["tso_scalar_rwx"] = (dict(CONFIGS["tso_scalar"][0]), {}, "as tso_scalar, with the code registered read-write-execute")
+CONFIGS["tso_scalar_rwx2"] = (dict(CONFIGS["tso_scalar"][0]), {},
+                              "as tso_scalar_rwx, with a second guest thread handle created at the start that never runs")
+LOADER_ARGS = {"tso_scalar_rwx": ["--code-rwx"], "tso_scalar_rwx2": ["--code-rwx", "--extra-thread"]}
+# The guest's segment alignment (--guest-align): 4K (the linker's default for x86-64 Mach-O,
+# the layout of every earlier figure: the code segment's last 16K host page also holds the
+# start of the data segment, so the code there is on a MIXED host page and is byte-checked
+# under mtrack, round 4 A6) or 16K (no host page holds both code and writable data).
+GUEST_ALIGN = {"4k": [], "16k": ["-Wl,-segalign,0x4000"]}
+
+
+def smc_setting(c):
+    """What SMCCHECKS a configuration runs with, for the documents."""
+    v = CONFIGS[c][0].get("SMCCHECKS")
+    return f"SMCCHECKS {v}" if v else "the library's default SMCCHECKS (mtrack)"
+
+
 # Round 2 experiments (task E2), off by default in the translator and not in the default
 # set: vector ordering as general-register acquire/release accesses (VECTORTSOSPLIT), and a
 # vector load's barrier merged with the next vector store's (TSOBARRIERMERGE).
@@ -172,7 +199,7 @@ CONFIGS["tso_on_cache_warm"] = (CONFIGS["tso_on"][0], {}, "as tso_on, with the c
 # private directory under --out; never the user's ~/Library/Caches.
 CACHE_MODE = {"tso_on_cache_cold": "cold", "tso_on_cache_warm": "warm"}
 DEFAULT_CONFIGS = ["tso_on", "tso_scalar", "tso_vector", "tso_memcpy", "tso_on_nomb", "tso_on_x87rp", "tso_off", "tso_on_deferred",
-                   "tso_on_cache_cold", "tso_on_cache_warm"]
+                   "tso_on_cache_cold", "tso_on_cache_warm", "tso_scalar_smcnone", "tso_scalar_rwx", "tso_scalar_rwx2"]
 QUICK_CONFIGS = ["tso_on", "tso_off", "tso_on_deferred", "tso_on_nomb", "tso_on_x87rp", "tso_on_cache_cold", "tso_on_cache_warm",
                  "tso_on_wide"]
 STARTUP_CONFIG = "tso_on"
@@ -183,8 +210,9 @@ def run(cmd, **kw):
     subprocess.run(cmd, check=True, **kw)
 
 
-def build(out, defines=()):
-    """defines: extra -D flags for kernels.c in every build (--copy-bytes)."""
+def build(out, defines=(), align="4k"):
+    """defines: extra -D flags for kernels.c in every build (--copy-bytes); align: the
+    guest's segment alignment (GUEST_ALIGN). The native builds are not affected."""
     os.makedirs(out, exist_ok=True)
     k = os.path.join(SRC, "kernels.c")
     obj_k = os.path.join(out, "kernels-x86_64.o")
@@ -193,13 +221,13 @@ def build(out, defines=()):
     run(["clang", *X86_TARGET, *CFLAGS, *defines, "-c", k, "-o", obj_k])
     run(["clang", *X86_TARGET, *CFLAGS, "-c", os.path.join(SRC, "platform_guest.c"), "-o", obj_g])
     run(["clang", *X86_TARGET, "-nostdlib", "-static", "-e", "_bench_entry", "-Wl,-image_base," + GUEST_BASE, "-Wl,-no_pie",
-         obj_k, obj_g, "-o", guest])
+         *GUEST_ALIGN[align], obj_k, obj_g, "-o", guest])
     # A guest that breaks the loader's contract on purpose (contract_guest.c).
     obj_c = os.path.join(out, "contract_guest.o")
     contract = os.path.join(out, "contract-guest.macho")
     run(["clang", *X86_TARGET, *CFLAGS, "-c", os.path.join(SRC, "contract_guest.c"), "-o", obj_c])
     run(["clang", *X86_TARGET, "-nostdlib", "-static", "-e", "_bench_entry", "-Wl,-image_base," + GUEST_BASE, "-Wl,-no_pie",
-         obj_c, obj_g, "-o", contract])
+         *GUEST_ALIGN[align], obj_c, obj_g, "-o", contract])
     natives = {"contract": contract}
     for arch, target in (("x86_64", X86_TARGET), ("arm64", ARM_TARGET)):
         obj = os.path.join(out, f"kernels-{arch}-native.o")
@@ -519,6 +547,12 @@ def main():
                     help="background runs every build under taskpolicy -b (background QoS, which macOS keeps on the "
                     "efficiency cores of an M-series chip)")
     ap.add_argument("--hardened", action="store_true", help="run a copy of the loader signed for the hardened runtime")
+    ap.add_argument("--guest-align", choices=sorted(GUEST_ALIGN), default="4k",
+                    help="the guest's segment alignment: 4k (default, as every earlier figure) or 16k (no 16K host page "
+                         "holds both code and writable data)")
+    ap.add_argument("--relabel-docs", nargs="?", const=DOC_JSON, metavar="JSON",
+                    help=f"rewrite the generated blocks from a recorded results file (default {os.path.relpath(DOC_JSON, ROOT)}) "
+                         "without measuring: for a change of the blocks' wording")
     ap.add_argument("--no-rosetta", action="store_true")
     ap.add_argument("--timeout", type=int, default=0, help="seconds per launch (default 300, quick 120)")
     ap.add_argument("--final", action="store_true", help="label the run FINAL if the machine was quiet enough")
@@ -538,6 +572,12 @@ def main():
         return measure_load(args)
     if args.check_docs:
         return check_docs(args.check_docs)
+    if args.relabel_docs:
+        with open(args.relabel_docs) as f:
+            data = json.load(f)
+        labels = list(data["results"])
+        write_docs(markdown(data["meta"], data["summary"], labels), summary_markdown(data["meta"], data["summary"], labels))
+        return 0
     if not args.loader:
         ap.error("--loader is required")
 
@@ -560,7 +600,7 @@ def main():
     timeout = args.timeout or (120 if args.quick else 300)
 
     out = os.path.abspath(args.out)
-    guest, natives = build(out, [f"-DBENCH_COPY_LOOP_BYTES={args.copy_bytes}"] if args.copy_bytes else [])
+    guest, natives = build(out, [f"-DBENCH_COPY_LOOP_BYTES={args.copy_bytes}"] if args.copy_bytes else [], args.guest_align)
     loader = os.path.abspath(args.loader)
     if args.hardened:
         hardened = os.path.join(out, "FEXCoreBench-hardened")
@@ -579,6 +619,7 @@ def main():
         cmd = [loader]
         for name, value in CONFIGS[c][0].items():
             cmd += ["--option", f"{name}={value}"]
+        cmd += LOADER_ARGS.get(c, [])
         mode = CACHE_MODE.get(c)
         if mode == "cold":
             cold_count[0] += 1
@@ -667,6 +708,21 @@ def main():
                     if p["first_result_s"] is not None:
                         startup[label]["later"].append(p["first_result_s"])
 
+    # With a 16K-aligned guest no host page holds both code and writable data, so no
+    # translation may check its bytes and no data store may be a code write: anything else
+    # means the layout does not do what it says (FEXCoreBench's last line, from
+    # fexmac_context_get_counters and fexmac_memory_code_write_count).
+    smc_line = re.compile(r"code writes handled (\d+), byte-checked translations (\d+) of (\d+)")
+    for l in labels:
+        if not l.startswith("fex:") or args.guest_align != "16k":
+            continue
+        for r in results[l]:
+            m = smc_line.search("\n".join(r.get("stderr") or []))
+            if not m:
+                problems.append(f"{l} launch {r.get('launch')}: no code-write/byte-check line from FEXCoreBench")
+            elif int(m.group(1)) or int(m.group(2)):
+                problems.append(f"{l} launch {r.get('launch')}: 16K-aligned guest, but {m.group(1)} code writes and "
+                                f"{m.group(2)} byte-checked translations")
     # Cross-build comparison of the checksums.
     ref_arm = results["native-arm64"][0].get("sums", {})
     ref_x86 = results["rosetta"][0].get("sums", {}) if have_rosetta else {}
@@ -716,7 +772,9 @@ def main():
         "guest_cpus_per_launch": {l: [r.get("cpus", []) for r in results[l]] for l in labels if l.startswith("fex:")},
         "guest_cpus": cpus,
         "cflags": CFLAGS,
-        "configs": {c: {"options": CONFIGS[c][0], "what": CONFIGS[c][2]} for c in configs},
+        "configs": {c: {"options": CONFIGS[c][0], "what": CONFIGS[c][2], "smc": smc_setting(c),
+                        "loader_args": LOADER_ARGS.get(c, [])} for c in configs},
+        "guest_align": args.guest_align,
         "load": load,
         "load_thresholds": {"max_mean_cores": args.max_mean_cores, "max_peak_cores": args.max_peak_cores},
         "load_samples": sampler.samples,
@@ -889,6 +947,21 @@ def summarise(results, labels, startup, want):
     return {"per_kernel": per, "means": means, "startup": st, "translation": translation, "clock_ns": clock}
 
 
+def meta_smc(meta, c):
+    """The SMC setting a recorded configuration ran with. Results recorded before round 5
+    do not say: FEXCoreBench stated SMCCHECKS none for every configuration then."""
+    v = meta.get("configs", {}).get(c, {})
+    return v.get("smc") or "SMCCHECKS none (stated by FEXCoreBench before round 5)"
+
+
+def meta_layout(meta):
+    a = meta.get("guest_align")
+    if a == "16k":
+        return "guest segments 16K-aligned (no 16K host page holds both code and writable data)"
+    return ("guest segments 4K-aligned (the code segment's last 16K host page also holds data: the code there runs "
+            "byte-checked under mtrack)") + ("" if a else ", as every run before round 5")
+
+
 def markdown(meta, s, labels):
     short = {l: l.replace("native-arm64", "native arm64").replace("rosetta", "Rosetta 2").replace("fex:", "") for l in labels}
     per, means = s["per_kernel"], s["means"]
@@ -909,11 +982,15 @@ def markdown(meta, s, labels):
         o.append("Where FEX's guest threads ran (CPU numbers seen at system calls, all launches; per core type): " +
                  "; ".join(f"`{c}` {tier_counts(v, meta['cpu_tiers'])}" for c, v in meta["guest_cpus"].items()) + ".")
         o.append("")
-    o.append("FEX configurations (all with `MAXINST=500 MULTIBLOCK=1` unless stated):")
+    o.append(f"Guest layout: {meta_layout(meta)}.")
+    o.append("")
+    o.append("FEX configurations (all with `MAXINST=500 MULTIBLOCK=1` unless stated), each with its self-modifying-code "
+             "detection setting:")
     o.append("")
     for c, v in meta["configs"].items():
         opts = " ".join(f"{k}={x}" for k, x in v["options"].items() if k not in ("MAXINST",))
-        o.append(f"- `{c}`: {v['what']} (`{opts}`)")
+        extra = " ".join(v.get("loader_args", []))
+        o.append(f"- `{c}`: {v['what']} (`{opts}`{' ' + extra if extra else ''}; {meta_smc(meta, c)})")
     o.append("")
 
     def cell(l, k):
@@ -1062,7 +1139,10 @@ def summary_markdown(meta, s, labels):
              ("tso_on_nomb", "all on, multiblock off"), ("tso_on_x87rp", "all on, reduced x87 precision"),
              ("tso_on_cache_cold", "all on, code cache cold"), ("tso_on_cache_warm", "all on, code cache warm"),
              ("tso_on_deferred", "all on, deferred while single-threaded (`tso_on_deferred`, exact only because these "
-              "kernels run before the program's second thread)")]
+              "kernels run before the program's second thread)"),
+             ("tso_scalar_smcnone", "scalar ordering, self-modifying-code detection off (`tso_scalar_smcnone`)"),
+             ("tso_scalar_rwx", "scalar ordering, code registered RWX (`tso_scalar_rwx`)"),
+             ("tso_scalar_rwx2", "scalar ordering, code RWX and an idle second guest thread (`tso_scalar_rwx2`)")]
     parts = [f"{what} **{fmt_ratio(means.get('fex:' + c, {}).get('headline'))}**" for c, what in names if have(c)]
     if "native-arm64" in means:
         parts.append(f"native arm64 {fmt_ratio(means['native-arm64'].get('headline'))}")
@@ -1070,8 +1150,9 @@ def summary_markdown(meta, s, labels):
         parts.append(f"ordering off {fmt_ratio(means['fex:tso_off'].get('headline'))} (an upper bound only: not correct "
                      "for multi-threaded guests)")
     n = len(means.get("fex:tso_on", {}).get("headline_kernels", []))
-    o.append(f"- **Headline** ({n} single-threaded integer, memory and floating-point kernels), geometric mean of the "
-             "time relative to Rosetta 2: " + "; ".join(parts) + ".")
+    smcs = sorted(set(meta_smc(meta, c) for c, _ in names if have(c)))
+    o.append(f"- **Headline** ({n} single-threaded integer, memory and floating-point kernels; {' / '.join(smcs)}; "
+             f"{meta_layout(meta)}), geometric mean of the time relative to Rosetta 2: " + "; ".join(parts) + ".")
     head = [k for k in HEADLINE_KERNELS if k in per.get("fex:tso_on", {})]
     if have("tso_on") and "rosetta" in per:
         worst = sorted((k for k in head if ratio("fex:tso_on", k)), key=lambda k: -ratio("fex:tso_on", k))[:6]
