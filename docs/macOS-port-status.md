@@ -1939,9 +1939,11 @@ the old translation for ever: 300 of 300 rounds; `fexmac_memory_review2_test lin
   per 16K host page; a guest thread suspended by the embedder inside a protection change
   makes limit calls on that page wait until it is resumed.
   A guest-writable page that is written while it holds translated code runs as
-  byte-checked code from then on, with any number of guest threads (up to 4 times on
-  those pages; one thread wrote through a 35 us window per store before round 5's fifth
-  pass). A guest thread's first store to such a page, `fexmac_memory_write_begin` on one
+  byte-checked code from then on, with any number of guest threads (1.4 to 6 times on
+  those pages, tight loops most; one thread wrote through a 35 us window per store before
+  round 5's fifth pass, and until that pass a loop entered through a split block ran
+  without its checks, so this round's earlier figures for byte-checked code are too low:
+  `docs/macOS-foreign-memory-design.md`, "The model"). A guest thread's first store to such a page, `fexmac_memory_write_begin` on one
   and `fexmac_memory_changed_wait` wait for the other threads that are executing
   translated code; nothing else waits for a safe point, and a thread in the embedder's
   callbacks or limit-fault handler is never waited for (`fexmac.h`, "WHAT CAN WAIT FOR

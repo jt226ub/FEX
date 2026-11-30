@@ -355,7 +355,8 @@ typedef struct fexmac_translation_counters {
   /* 2.4: compiled translations that check their guest bytes before instructions (self-
    * modifying-code detection by bytes: SMCCHECKS full, code on a 16K host page it shares
    * with guest-writable memory, or a guest-writable page that was written while it held
-   * translated code). Each costs up to 4 times as much to run. Zero here AND zero from
+   * translated code). Each costs 1.4 to 6 times as much to run (what SMCCHECKS full
+   * costs: a check per instruction). Zero here AND zero from
    * fexmac_memory_code_write_count mean the guest's layout costs nothing for
    * self-modifying-code detection. A caller built against an older fexmac.h passes the
    * older size and does not get it. */
@@ -944,12 +945,16 @@ FEXMAC_EXPORT uint32_t fexmac_thread_call_depth(fexmac_thread* thread);
  *    makes its code read-write (without execute), rewrites it and makes it read-execute
  *    again pays nothing for this (no fault, no checks); one that makes it
  *    read-write-EXECUTE to rewrite it pays one fault per page and change while other
- *    guest threads run (about 60 us measured), and no checks. THE COST: code on a page that is written while it holds code runs up to 4
- *    times slower from then on; keep code and written data on different 16K pages
+ *    guest threads run (about 60 us measured), and no checks. THE COST: code on a page
+ *    that is written while it holds code is checked before every instruction from then
+ *    on, 1.4 to 6 times slower (tight loops most), with one guest thread too (measured:
+ *    generated code that runs long after it was written onto a page that had already run
+ *    code, 2 times the whole run); keep code and written data on different 16K pages
  *    (fexmac_memory_code_write_count and fexmac_translation_counters.blocks_byte_checked
  *    show it). THE WAIT: the storing guest thread waits for the other guest threads that
  *    are executing translated code (see "WHAT CAN WAIT FOR WHAT" below). Host writes to
- *    write-protected pages must be bracketed (see "Writes by the embedder" below). NOT seen: writes through another mapping of the same memory (the
+ *    write-protected pages must be bracketed (see "Writes by the embedder" below). NOT
+ *    seen: writes through another mapping of the same memory (the
  *    embedder that made the alias calls fexmac_invalidate for it). Code on a host page
  *    with mixed protections is checked instead of protected (see "Granularity").
  *    SMCCHECKS full (an option): the core checks the guest bytes of the

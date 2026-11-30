@@ -202,23 +202,41 @@ the state.
 moves to checked.** The one-thread "code-write window" (page writable for the length of one
 single-stepped store, then protected again by the next translation) is gone, with the
 decision by thread count, the conversion at thread creation and the per-thread bookkeeping
-of the pending store that it needed. Measured on the M6 (load 3 to 5, `fexmac_memory_review4_test`):
+of the pending store that it needed.
 
-| guest (one thread) | window (before) | one rule (now) |
+What that decision costs and saves, measured on the M6 (load 2.4 to 4.1, user-interactive
+QoS not set, three runs each, `fexmac_memory_review4_test`; "before" is `7c650a159`; log
+`r5-logs/1b/pass5/cost/code-write-costs.log`):
+
+| guest, ONE guest thread | window (before) | one rule (now) |
 |---|---|---|
-| `storm 1 20000`: code and stack on one RWX page, a push per iteration | 35,360 ns per iteration, 20,000 code writes, 80,000 translations (`macos/v1`: the same) | 5.4 ns, 1 code write, 3 translations |
-| `jitsim 1 2000 100 1000`: 2,000 functions written 64 bytes apart, each called 100 times x 1,000 iterations | 157.5 ms, 1,992 code writes | 94.6 ms (as with two threads before), 8 code writes |
-| `jitsim 1 2000 10 100` (short-lived functions) | 62.4 ms | 8.5 ms |
-| `selfmod 3000 0`: a loop that rewrites its next instruction every iteration | (one window per iteration, about 35 us) | 11.4 us per iteration (a translation per iteration) |
+| `storm 1 20000`: code and stack on one RWX page, a push per iteration | 33,560 to 33,760 ns per iteration, 20,000 code writes, 80,000 translations (`macos/v1`: the same) | 17 to 24 ns, 1 code write, 3 translations |
+| `selfmod 3000 0`: a loop that rewrites its next instruction every iteration | 37,240 to 41,730 ns per iteration | 12,870 to 13,360 ns (a translation per iteration) |
+| `jitsim 1 2000 10 100`: 2,000 functions written 64 bytes apart, each called 10 times x 100 iterations | 58.6 to 59.1 ms | 12.2 ms |
+| `jitsim 1 2000 100 1000`: the same, each called 100 times x 1,000 iterations (long-running generated code) | **148 to 158 ms** (1,992 windows, then code without checks) | **301 to 303 ms** (8 code writes, then every loop byte-checked: 1.5 ns per iteration against 0.43) |
 
-What the one rule costs: code on a page that was written while it held code runs
-byte-checked for as long as the page stays guest-writable (measured by the earlier reviews
-at 1.0 to 2.1 times on short loops, up to 3 to 4 times on the benchmark's interpreter-like
-kernels), also with one guest thread, where the window gave unchecked code back after 35 us.
-A single-threaded guest that writes a code page ONCE and then runs it for long is the case
-that loses (a JIT that never appends to a page that already ran; not measured larger than
-the per-kernel figures above). With two or more guest threads nothing changes: the rule was
-already this.
+So the one rule removes a cliff (35 us per store to a page that holds code, for ever) and
+pays for it where generated code runs long after it was written next to code that had
+already run: there it costs what byte checks cost, here 2 times the whole run, 3.5 times
+the loop. That is the price every guest with TWO OR MORE threads already paid (only the
+window was ever cheaper, and the window is unsound with more than one thread), so the rule
+changes nothing for multi-threaded guests and trades a cliff for a slope for
+single-threaded ones. If single-threaded guests with long-running generated code matter
+more than that cliff, the window can come back for one thread (it is in the history at
+`7c650a159`); it would bring back the decision by thread count.
+
+**A correction to every earlier cost figure for byte-checked code.** Until the fifth pass a
+block split off at a backward branch lost its byte checks (the core, `macos/v1` too: a loop
+whose head is not its block's first instruction ran WITHOUT checks, which is also why
+self-modification inside such a loop went unseen). The same `jitsim 2 2000 100 1000` (two
+thread handles: the page moved to byte checks before as now) took 98.6 ms before and takes
+303 ms now; `storm 2`: 5.6 ns against 17 ns. So byte-checked code is slower than this
+round's earlier figures said wherever its loops were entered through a split block; a loop
+that starts its own block cost the same before and after (`fexmac_library_test
+mixed-page-cost`: 1.4 times on both; `loop` with `SMCCHECKS=full`: 4.30 ns against 2.66 on
+both). The headline figures for the 4K-aligned guest at the library default and for RWX
+code with a second thread were taken before the fix and must be measured again (a short
+set is in the fifth-pass report).
 
 A page stops being checked when no guest page of it is writable any more, or when it is
 released. A store to a protected page that holds NO translation (they were discarded and
@@ -230,9 +248,10 @@ A guest JIT that keeps its code R+X and makes it writable only to rewrite it
 
 | per round of 500 | before (`7c650a159`) | now |
 |---|---|---|
-| RW (no execute), write, R+X (`toggle 1`) | 8.4 to 20.4 ms, 0 code writes | 16.4 to 19.9 ms, 0 code writes (a page nobody may execute needs no protection) |
-| RWX, write, R+X (`toggle 2`) | (the same path: not write-protected, so a thread still inside a translation of the page could store into it unseen) | 29.1 ms, 498 code writes (58 us per round: the page stays protected until the running threads have passed a safe point; 134 us before the no-translation case above was added) |
-| one thread, either | 9.5 ms | 9.5 ms, 0 code writes (one look shows nobody is inside translated code) |
+| RW (no execute), write, R+X (`toggle 1`) | 7.9 to 8.8 ms, 0 code writes | 7.7 to 8.7 ms, 0 code writes (a page nobody may execute needs no protection) |
+| RWX, write, R+X (`toggle 2`) | 7.9 to 8.5 ms (not write-protected: a thread still inside a translation of the page could store into it unseen) | 28.8 to 43.6 ms, 498 code writes (58 to 87 us per round: the page stays protected until the running threads have passed a safe point; 134 us with a move to byte checks at every round) |
+| ONE thread, 2,000 rounds, RW/R+X (`jitsim 1 2000 100 1000 1`) | 117.9 to 118.2 ms | 117.1 to 117.4 ms, 0 code writes |
+| ONE thread, 2,000 rounds, RWX/R+X (`... 2`) | 117.6 to 118.3 ms | 144.1 to 146.5 ms, 0 code writes (14 us per round: the page is protected and released again around the change; one look shows nobody is inside translated code) |
 
 ### The invariant
 
