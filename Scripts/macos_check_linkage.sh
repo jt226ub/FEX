@@ -28,7 +28,7 @@ files=(${dylibs[@]+"${dylibs[@]}"} "$build/Bin/FEXCoreSmokeTest" "$build/Bin/FEX
   "$build/Bin/fexmac_memory_review3_test" "$build/Bin/fexmac_memory_review4_test" "$build/Bin/fexmac_memory_review4_hook_test"
   "$build/Bin/fexmac_memory_review5_test" "$build/Bin/fexmac_memory_review5_hook_test" "$build/Bin/fexmac_memory_ownership_test"
   "$build/Bin/fexmac_memory_ownership_churn_test" "$build/Bin/fexmac_memory_ownership_churn_hook_test" "$build/Bin/fexmac_memory_bench"
-  "$build/Bin/fexmac_backpatch_test" "$build/Bin/fexmac_review1b_test")
+  "$build/Bin/fexmac_backpatch_test" "$build/Bin/fexmac_review1b_test" "$build/Bin/fexmac_allocator_test")
 
 allowed='^[[:space:]]*(/usr/lib/libSystem\.B\.dylib|/usr/lib/libc\+\+\.1\.dylib|@rpath/libFEXCore\.dylib|@rpath/libfexmac\.dylib) '
 for f in "${files[@]}"; do

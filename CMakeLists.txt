@@ -410,9 +410,56 @@ endif()
 if (ENABLE_FEX_ALLOCATOR)
   # The rpmalloc subproject that all FEXCore fextl objects allocate through.
   add_subdirectory(External/rpmalloc/)
+
+  # macOS port: the rpmalloc target compiles a PATCHED COPY of rpmalloc.c, made here at
+  # configure time from the submodule's file and External/patches/*.patch (the submodule
+  # itself is not changed). The patch:
+  #  - rpmalloc-heap-release-owner.patch: heap_release clears the heap's owner_thread. The
+  #    allocator's thread id is the thread pointer, which the system gives to the next
+  #    thread it creates; a heap given back at thread exit (the library does that since
+  #    round 5, and rpmalloc's own thread destructor does where it runs) kept the dead
+  #    thread's id, so a new thread with that id freed into the queued heap as its owner
+  #    while another thread was taking the heap over (round 5 gate; fexmac_allocator_test).
+  #    owner_thread also becomes a relaxed atomic: other threads read it on every free
+  #    while a thread taking a heap over writes it (no ordering is needed: a reader sees 0
+  #    or the new owner's id, never its own). It can go when rpmalloc upstream clears
+  #    owner_thread in heap_release (and reads it atomically).
+  # Not gated to macOS: the hazard is rpmalloc's, wherever heaps are given back. A patch
+  # that does not apply exactly (no fuzz) stops the configuration, so a new rpmalloc
+  # cannot silently drop it.
+  set(FEX_RPMALLOC_ORIGINAL "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/rpmalloc")
+  set(FEX_RPMALLOC_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/External/patches/rpmalloc-heap-release-owner.patch")
+  set(FEX_RPMALLOC_PATCHED_DIR "${CMAKE_CURRENT_BINARY_DIR}/rpmalloc-patched")
+  find_program(FEX_PATCH_PROGRAM patch)
+  if (NOT FEX_PATCH_PROGRAM)
+    message(FATAL_ERROR "rpmalloc: the 'patch' program is needed to apply ${FEX_RPMALLOC_PATCHES}")
+  endif()
+  # Patched in a work directory, then copied only if different (so a new configuration
+  # does not rebuild the allocator and relink everything).
+  set(FEX_RPMALLOC_WORK_DIR "${CMAKE_CURRENT_BINARY_DIR}/rpmalloc-patch-work")
+  file(REMOVE_RECURSE "${FEX_RPMALLOC_WORK_DIR}")
+  file(MAKE_DIRECTORY "${FEX_RPMALLOC_WORK_DIR}")
+  foreach(F rpmalloc.c rpmalloc.h malloc.c)
+    configure_file("${FEX_RPMALLOC_ORIGINAL}/${F}" "${FEX_RPMALLOC_WORK_DIR}/${F}" COPYONLY)
+  endforeach()
+  foreach(PATCH ${FEX_RPMALLOC_PATCHES})
+    execute_process(
+      COMMAND "${FEX_PATCH_PROGRAM}" -N -t -F 0 -i "${PATCH}" "${FEX_RPMALLOC_WORK_DIR}/rpmalloc.c"
+      RESULT_VARIABLE PATCH_RESULT OUTPUT_VARIABLE PATCH_OUTPUT ERROR_VARIABLE PATCH_OUTPUT)
+    if (NOT PATCH_RESULT EQUAL 0)
+      message(FATAL_ERROR "rpmalloc: ${PATCH} does not apply to External/rpmalloc (has rpmalloc changed? "
+        "drop the patch only if upstream now does the same):\n${PATCH_OUTPUT}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PATCH}")
+  endforeach()
+  foreach(F rpmalloc.c rpmalloc.h malloc.c)
+    configure_file("${FEX_RPMALLOC_WORK_DIR}/${F}" "${FEX_RPMALLOC_PATCHED_DIR}/${F}" COPYONLY)
+  endforeach()
+  set_property(TARGET rpmalloc PROPERTY SOURCES "${FEX_RPMALLOC_PATCHED_DIR}/rpmalloc.c")
+  message(STATUS "rpmalloc: compiling the patched copy ${FEX_RPMALLOC_PATCHED_DIR}/rpmalloc.c")
   # The allocator's source file as the rpmalloc target compiles it (fexmac_allocator_test
   # includes it to look inside).
-  set(FEX_RPMALLOC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c")
+  set(FEX_RPMALLOC_SOURCE "${FEX_RPMALLOC_PATCHED_DIR}/rpmalloc.c")
 elseif (NOT MINGW)
   message (STATUS
     " FEX allocator is disabled!\n"

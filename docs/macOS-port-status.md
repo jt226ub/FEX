@@ -1620,6 +1620,7 @@ not built on Linux.
 | `fexmac_hook_test` | The same library built with test hooks (the separate `fexmac_testing` build, never in production artefacts), 24 subtests: asynchronous signals held off while the core handles a misaligned access, translations overflowing the scratch buffer 0 to 5 times run correctly, translations moving through three code buffers (also from the code cache), a block ending exactly on a code buffer's last byte, 5,014 random-size blocks across six buffers, a first code buffer that cannot be made fails thread creation cleanly and a later one ends the process with an accurate message, a guest store into a code buffer's guard page is a guest fault, a block that never fits stops cleanly at its start and the thread stays usable, each code buffer ends in an inaccessible page, a write past the end of a code buffer dies with a message (also with a host handler chained), guest and callback accesses to guard pages are not claimed, the scratch-buffer guard is disarmed after each translation, a log callback cannot re-enter the library, a fault inside the handler crashes with a message instead of hanging, the log callback is never called from a signal handler, a failed create leaves no log hook, invalidation leaves fault signals unblocked. Round 2 adds `host-features-rcpc`, `vector-split16-testing-only` and 10 `deferred-*` subtests (the core's effective ordering flags, acknowledgement counts, a deliberately broken switch; 36 in all after the integration: 36 of 36 in 5 runs as built and 5 hardened on the M4) | 24 of 24, both | 24 of 24, both; also Xcode leg |
 | `fexmac_hostcall_test`, `fexmac_hostcall_hook_test`, `fexmac_review_test` | Round 4, task B (fexmac 2.3): host-call points, guest calls, nesting, unwinding detection, and the G0 subtests recording what host `mprotect`/`mmap`/`munmap` on registered memory does today (listed in `docs/macOS-embedding-interface.md`, "Host calls and guest calls"); 40 mutants each caught (`r4-logs/B/mutants` in the round 4 working directory); `fexmac_review_test`, the independent reviewer's 21 subtests | not run | M6 (round 4): 42 of 42, 46 of 46 and 21 of 21, both; at the round 4 integration (`hc-misaligned-stack` added) 41, 45 and 21, both; round 5 integration (`00593d0b7`): 50, 62 and 21, both; also both Xcode legs |
 | `fexmac_registry_test`, `fexmac_registry_hook_test`, `fexmac_registry_tables_test` (round 5) | The host-call registry's lock-free read path: `rs-churn` (guest threads calling cells while points and ranges are registered and removed), `rs-memory-churn` (the same beside every kind of guest memory change on the same pages, round 5 integration), `rs-wide`, `rs-cache-2page`; with the hooks, readers paused inside the lock-free search; the page filter and site table against a model | not run there | round 5 integration (`00593d0b7`): 4, 7 and pass, both; also both Xcode legs |
+| `fexmac_allocator_test` (round 5 gate) | The core allocator (rpmalloc) as the build compiles it (the patched copy, see "Found by the round 5 gate"), white box: its source is part of the test. `released-heap-owner` (a heap given back at thread exit through the library's `thread_local` path must not keep the dead thread's id), `recycled-id-not-owner` (a new thread that receives the dead thread's id, retried up to 256 creations and a failure if it never comes, must not pass the owner test for the dead thread's pages and must free through the deferred path), `recycled-id-stress` (a thread with the recycled id frees the dead thread's blocks while another thread takes its heap over; `ALLOC_STRESS_ROUNDS`, default 300) | not run there | round 5 gate (`macos/wp-r5-tsan`): 3 of 3, built and hardened; before the patch the first two failed in 5 of 5 runs and the stress crashed in 1 of 20 |
 | `fexmac_memory_test`, `fexmac_memory_hook_test` (round 5, 1b: fexmac 2.4) | Guest memory changed outside the library: announced changes (`fexmac_memory_changed`, `_wait`) from the same thread, another thread and a signal handler, with and without MULTIBLOCK and with `TSODEFERRED`; an embedder's write-watch (`fexmac_memory_limit`) seeing every kind of guest write once, with both handler arrangements and three handlers chained; the limit honoured by every protection change of the library; the code cache, host-call points and a mixed page under a change; a stress of guest threads rewriting code while host threads and signal handlers announce and limit; the cases without an announcement; the protection-ownership race made deterministic with the test hooks (listed in `docs/macOS-embedding-interface.md`, "Guest memory changed outside the library"). 22 mutants: 21 caught (two of them only in some stress runs: 1 and 5 of 10), one not by design (the cache's lookup key alone ignoring the bytes; its full-bytes hash still rejects the entry) (round 5 working directory, `r5-logs/1b/mutants/final`) | not run | round 5 integration (`00593d0b7`), both, also both Xcode legs: `fexmac_memory_test` 46 (with the integration's `mc-host-call-*` and `mc-undo-*`), `_hook_test` 24, `_review_test` 23, `_review2_test` 26, `_review3_test` 17, `_review4_test` 28, `_review4_hook_test` 2, `_review5_test` 23, `_review5_hook_test` 7, `_ownership_test` 2, `_ownership_churn_test` 1. Before: each review finding's test failed before its fix (`r5-logs/1b/before`, the mutants in `r5-logs/1b/mutants/` and `pass5/mutants/`); under ThreadSanitizer 0 reports for `mc-stress` and the hook test |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
@@ -2098,6 +2099,33 @@ and the `mc-hook-*` tests named in the design document.
   in all) and `thread-create-lookup-cache-fails` (both failed before). The other
   allocations a thread creation makes in the core were not audited for the same omission.
 
+## Found by the round 5 gate (fixed)
+
+- **Fixed: a heap given back at thread exit kept the dead thread's id** (branch
+  `macos/wp-r5-tsan`; found while classifying the ThreadSanitizer warnings above). Since the
+  round 5 thread-lifetime fix the library gives a host thread's allocator heap back when the
+  thread exits (`rpmalloc_thread_finalize` from a `thread_local` destructor); the heap goes on
+  rpmalloc's queue for the next thread that starts. `heap_release` left the heap's
+  `owner_thread` set, and the allocator's thread id is `tpidrro_el0`, which macOS gives to the
+  next thread it creates (every time in the test). A new thread with the dead thread's id
+  then freed into the queued heap through the owner's unsynchronised path while another
+  starting thread took the heap over and allocated from the same pages: allocator lists
+  corrupted (`fexmac_allocator_test recycled-id-stress` crashed in 1 of 20 runs and on its
+  first run; under ThreadSanitizer, 11 warnings of the recycled-id kind). Not reachable on `macos/v1`, where heaps were
+  never given back on macOS. The fix is in rpmalloc (`heap_release` clears `owner_thread`,
+  which becomes a relaxed atomic since other threads read it while a thread taking the heap
+  over writes it), carried as `External/patches/rpmalloc-heap-release-owner.patch`: the build
+  compiles a patched copy of `rpmalloc.c` made at configure time (`CMakeLists.txt`, after
+  `add_subdirectory(External/rpmalloc/)`); the submodule is unchanged, and a patch that does
+  not apply exactly stops the configuration. Not gated to macOS: the hazard is rpmalloc's
+  wherever heaps are given back (rpmalloc's own thread destructor does so on Linux; by
+  reading, not shown). The patch can go when rpmalloc upstream clears `owner_thread` in
+  `heap_release`. No generated code and no cache contents change, so the cache port
+  revision is not bumped. Test: `fexmac_allocator_test` (before: `released-heap-owner` and
+  `recycled-id-not-owner` failed in 5 of 5 runs; after: 3 of 3, 20 stress runs without a
+  crash, 0 ThreadSanitizer warnings).
+  Reaching it through the library (thread churn with cross-thread frees): see the report.
+
 ## Found by the round 5 integration (fixed in the integration, `macos/wp-r5-integration`)
 
 - **A fault handed to the embedder lost its resume context once the back-patch was merged**
@@ -2403,10 +2431,22 @@ Round 5 integration (none of these is a correctness defect):
   merged review of round 5): handles are kept until the context is destroyed, so an
   embedder that creates and destroys many guest threads pays more per announcement as the
   context ages. Not measured.
-- **ThreadSanitizer reports a race inside the allocator** (rpmalloc's
-  `span_deallocate_block`, when a code buffer's map is freed on another thread) in
-  `fexmac_registry_test rs-churn` and `rs-memory-churn`; the same report appears on the
-  host-call branch's own tip (8 in one run). Not investigated.
+- **ThreadSanitizer warnings inside the allocator are a stated limit of the tool** (round 5
+  gate, `round1-work/r5-reports/tsan-allocator.md`). In `fexmac_registry_test rs-churn` and
+  `rs-memory-churn` ThreadSanitizer reports races inside rpmalloc with two signatures, both
+  from rpmalloc's own cross-thread free design and present on `macos/v1`:
+  (A) `span_deallocate_block` (`rpmalloc.c` 1366, `has_aligned_block`) reading the page's
+  flag byte that the owner writes in `page_full_to_available` / `page_available_to_full`
+  (`is_full`, `generic_free`): one C11 memory location, but the remote thread only reads, the
+  bit it reads is never the one changing (it is set by the owner before the block is handed
+  out and cleared only on a page with no live blocks), and a stale neighbouring `is_full`
+  (read at 1199) only chooses which of two atomically pushed lists gets the block;
+  (B) `heap_get_page_generic` (1625) reading a deferred-freed block's `next` written by
+  `page_put_thread_free_block` (1204): the compare-and-swap that takes the list has release,
+  not acquire, as its success order, and arm64's ordering of address-dependent loads covers
+  it. Neither can give a wrong result on arm64. They are not suppressed (a suppression names
+  a function in either stack and would also hide real races through the same functions); a
+  warning with any other signature is a finding.
 
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:
