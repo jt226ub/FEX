@@ -84,8 +84,15 @@ static void Fault(int Sig, siginfo_t* Info, void* Uc) {
       sched_yield();
     } else {
       atomic_fetch_add(&OtherFaults, 1);
+      if (atomic_load(&Stop)) {
+        /* The limiter has finished, but a SIGUSR1 handler that saw Armed before the last
+         * disarm may have narrowed X again after it: nothing would lift that, and the
+         * guest threads would fault for ever with the main thread waiting for them (seen
+         * once in about 350 runs under induced load). */
+        fexmac_memory_limit(Ctx, A(X), P16K, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      }
     }
-    return; /* never lifts: the limiter does */
+    return; /* never lifts while running: the limiter does */
   }
   struct sigaction* P = &Prev[Sig == SIGBUS];
   if (P->sa_flags & SA_SIGINFO) P->sa_sigaction(Sig, Info, Uc);
