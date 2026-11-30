@@ -6,6 +6,7 @@ desc: Stores information about blocks, and provides C++ implementations to looku
 $end_info$
 */
 
+#include <atomic>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -20,6 +21,23 @@ GuestToHostMap::GuestToHostMap()
   // Setup our PMR map.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
 }
+
+#ifdef __APPLE__
+namespace {
+  std::atomic<int> LookupCacheFailuresForTesting {};
+}
+namespace Context {
+void SetLookupCacheFailuresForTesting(int Count) {
+  LookupCacheFailuresForTesting.store(Count);
+}
+bool TakeLookupCacheFailureForTesting() {
+  int Left = LookupCacheFailuresForTesting.load();
+  while (Left > 0 && !LookupCacheFailuresForTesting.compare_exchange_weak(Left, Left - 1)) {
+  }
+  return Left > 0;
+}
+} // namespace Context
+#endif
 
 LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   : ctx {CTX} {
@@ -39,6 +57,19 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // We need one pointer per page of virtual memory
   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+#ifdef __APPLE__
+  if (FEXCore::Context::TakeLookupCacheFailureForTesting() && PagePointer != -1ULL) {
+    FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
+    PagePointer = -1ULL;
+  }
+  if (PagePointer == -1ULL) {
+    // Out of address space (round 5 review, D4: the next write here was to address 0x18 and
+    // killed the process). The thread is not created; see Valid().
+    PagePointer = 0;
+    TotalCacheSize = 0;
+    return;
+  }
+#endif
   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
 
   // Disable THP on the Lookup cache.
@@ -72,6 +103,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 }
 
 LookupCache::~LookupCache() {
+  if (!PagePointer) {
+    return;
+  }
   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
 

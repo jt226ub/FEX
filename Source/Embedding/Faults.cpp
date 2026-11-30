@@ -1600,6 +1600,16 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
   fexmac::EnterOwnCode();
 
   const auto Kind = fexmac::ClassifyFault(Context);
+  // A fault on a back-patch stub's access (ArchHelpers/Arm64.cpp: a misaligned ordered
+  // access is run from a 16-byte stub outside its block once it has faulted) is handled
+  // as the fault of the access the stub stands for: same registers, same address, and
+  // that pc is in its block, where the guest state is found. Put back if not handled.
+  const uint64_t InterruptedPC = Context->uc_mcontext->__ss.__pc;
+  if (Kind.Kind == fexmac::FaultKind::Access && Thread->CTX->IsAddressInCodeBuffer(Thread, InterruptedPC)) {
+    if (const auto Site = FEXCore::ArchHelpers::Arm64::BackPatchStubSite(Thread, InterruptedPC)) {
+      Context->uc_mcontext->__ss.__pc = *Site;
+    }
+  }
   int Handled = 0;
   if (fexmac::HandleScratchBufferOverflow(Current, Kind, info, Context) || fexmac::HandleCallRetStackGuard(Current, Kind, info, Context) ||
       fexmac::HandleInterruptPage(Current, Kind, info, Context)) {
@@ -1619,7 +1629,9 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
       Handled = 1;
     }
   }
-  (void)Thread;
+  if (!Handled) {
+    Context->uc_mcontext->__ss.__pc = InterruptedPC;
+  }
 
   fexmac::LeaveOwnCode();
   return Handled;

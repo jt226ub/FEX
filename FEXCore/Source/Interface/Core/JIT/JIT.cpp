@@ -25,6 +25,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -910,9 +911,23 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   }
 #endif
 
+#ifdef __APPLE__
+  // Tests only (ArchHelpers::Arm64::SetBlockPlacementForTesting): over-allocate by up to
+  // 112 bytes and start the block at the requested offset within a 128-byte line.
+  const int Placement = FEXCore::ArchHelpers::Arm64::GetBlockPlacementForTesting();
+  const size_t PlacementExtra = Placement >= 0 ? 112 : 0;
+#else
+  constexpr int Placement = -1;
+  constexpr size_t PlacementExtra = 0;
+#endif
+
   // Attempt to allocate a buffer from the SharedCodeBuffers.
   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
-    AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+    AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size + PlacementExtra);
+    if (AllocatedInfo.BufferAllocationOffset && Placement >= 0) {
+      const auto Offset = reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) & 127;
+      AllocatedInfo.BufferAllocationOffset += (static_cast<uintptr_t>(Placement) - Offset) & 127;
+    }
 
     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
       // If it didn't fit then clear the buffer and try again.

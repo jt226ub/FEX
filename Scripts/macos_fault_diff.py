@@ -557,6 +557,116 @@ CASES += [
 ]
 
 
+# Round 5 (1a): faults inside a back-patch stub. With ordering on, a misaligned ordered
+# access is run from a stub once its first execution has faulted for alignment (core
+# ArchHelpers/Arm64.cpp). Each case runs the same instruction twice in a loop: first on
+# accessible memory, misaligned across 16 bytes (the alignment fault makes the stub),
+# then across into the test page, so the guest fault is taken on the stub's access and
+# must be reported, and resumed, as at the guest instruction. The reference stops at the
+# second execution (jrcxz leaves the flags alone, so the preludes still apply).
+def _stub_cases():
+    cases = []
+    forms = [
+        # (name, instruction, register set per iteration, first, second, protection)
+        ("ld64", "mov rax, [rdx]", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("ld32", "mov eax, [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("ld16", "mov ax, [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("ldsx32", "movsxd rax, dword ptr [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("ldsx16", "movsx rax, word ptr [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("ldzx16", "movzx eax, word ptr [rdx]", "rdx", "r15-0x1000+15", "r15-1", 0),
+        ("st64", "mov [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("st32", "mov [rdx], eax", "rdx", "r15-0x1000+14", "r15-2", 1),
+        ("st16", "mov [rdx], ax", "rdx", "r15-0x1000+15", "r15-1", 1),
+        ("st64-none", "mov [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("st64-imm", "mov qword ptr [rdx], -2", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("rmw-add", "add [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("push", "push rax", "rsp", "r15-0x1000+20", "r15+4", 1),
+        ("pop", "pop rax", "rsp", "r15-0x1000+12", "r15-4", 0),
+        ("vld64", "movq xmm0, qword ptr [rdx]", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("vst64", "movq qword ptr [rdx], xmm1", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("vld32", "movd xmm0, dword ptr [rdx]", "rdx", "r15-0x1000+14", "r15-2", 0),
+        ("vst32", "movd dword ptr [rdx], xmm1", "rdx", "r15-0x1000+14", "r15-2", 1),
+    ]
+    for name, ins, reg, first, second, prot in forms:
+        # add r8, 1 first in the loop: the access is not the first instruction of its
+        # block, so a fault reported at the block's start would be resumed with r8 one
+        # higher.
+        head = "lea %s, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (reg, first)
+        tail = "\nlea %s, [%s]\nsub ecx, 1\njnc 1b\n" % (reg, second)
+        fault = head + "FAULT: " + ins + tail + "hlt"
+        ref = head + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"
+        cases.append(("stub-" + name, fault, prot, True, ref))
+    return cases
+
+
+CASES += _stub_cases()
+
+
+# Round 5 (1a), from the first review: more faults inside a stub, and rep string elements
+# through a stub (they need MEMCPYSETTSOENABLED=1 to be ordered: element 1 crosses 16 bytes
+# and takes the alignment fault, element 3 crosses into the page). A copy whose source and
+# destination are both misaligned runs through the fused copy stub, whose store is mapped to
+# the store's site (the dst cases) and whose load to the load's (the src cases).
+def _review_stub_cases():
+    cases = []
+    forms = [
+        ("call", "call 3f\n3:", "rsp", "r15-0x1000+20", "r15+4", 1),
+        ("lockxadd", "lock xadd qword ptr [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("lockcmpxchg", "lock cmpxchg qword ptr [rdx], rbx", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("lockadd-none", "lock add qword ptr [rdx], 1", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("xchg", "xchg [rdx], rax", "rdx", "r15-0x1000+12", "r15-4", 1),
+        ("st16-imm", "mov word ptr [rdx], 0x1234", "rdx", "r15-0x1000+15", "r15-1", 1),
+        ("ld32-none-zx", "mov eax, dword ptr [rdx]", "rdx", "r15-0x1000+13", "r15-3", 0),
+        ("vst64-none", "movq qword ptr [rdx], xmm1", "rdx", "r15-0x1000+12", "r15-4", 0),
+        ("st32-cross1", "mov [rdx], eax", "rdx", "r15-0x1000+13", "r15-1", 1),
+    ]
+    for name, ins, reg, first, second, prot in forms:
+        head = "lea %s, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (reg, first)
+        tail = "\nlea %s, [%s]\nsub ecx, 1\njnc 1b\n" % (reg, second)
+        pad = "xchg ax, ax\n" if name == "call" else ""  # same layout as the reference's jrcxz (the pushed address)
+        cases.append(("rvw1a-stub-" + name, head + pad + "FAULT: " + ins + tail + "hlt", prot, True, head + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"))
+    cases.append(rep_case("rvw1a-rep-stosq-stub", "mov rax, -1\nlea rdi, [r15-20]", "rep stosq", 2, 3))
+    cases.append(rep_case("rvw1a-rep-stosd-stub", "mov rax, -1\nlea rdi, [r15-18]", "rep stosd", 4, 5))
+    cases.append(rep_case("rvw1a-rep-movsq-dst-stub", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2000]", "rep movsq", 2, 3))
+    cases.append(rep_case("rvw1a-rep-movsq-src-stub", "lea rsi, [r15-20]\nlea rdi, [rsi-0x2000]", "rep movsq", 2, 3, 0))
+    cases.append(rep_case("rvw1a-rep-movsw-src-stub", "lea rsi, [r15-17]\nlea rdi, [rsi-0x2000]", "rep movsw", 8, 9, 0))
+    # Only the destination misaligned (a plain store stub, no fused stub), and only the source.
+    cases.append(rep_case("stub-rep-movsq-dstonly", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2004]", "rep movsq", 2, 3))
+    cases.append(rep_case("stub-rep-movsd-both", "lea rdi, [r15-18]\nlea rsi, [rdi-0x2000]", "rep movsd", 4, 5))
+    return cases
+
+
+CASES += _review_stub_cases()
+
+
+# Reviewer B (round 5, 1a, second review): the fused stub between TWO guest instructions
+# (a load into a register, then a store of it), its store faulting; and fused rep copies
+# backward and into a PROT_NONE page.
+def _review_b_cases():
+    cases = []
+    forms = [
+        ("pair64-st-ro", "mov rax, [rsi]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 1, "r15-0x1800+12"),
+        ("pair64-st-none", "mov rax, [rsi]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 0, "r15-0x1800+12"),
+        ("pair32-st-ro", "mov eax, [rsi]\n", "mov [rdx], eax", "r15-0x1000+14", "r15-2", 1, "r15-0x1800+14"),
+        ("pairdisp-st-ro", "mov rbx, [rsi+8]\n", "mov [rdx+16], rbx", "r15-0x1000+12-16", "r15-4-16", 1, "r15-0x1800+12-8"),
+        # the load overwrites its own base: a fault reported at the load (and resumed there)
+        # would load again from the loaded value
+        ("pairself-st-ro", "mov rax, rsi\nmov rax, [rax]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 1, "r15-0x1800+12"),
+        ("pairself-st-none", "mov rax, rsi\nmov rax, [rax]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 0, "r15-0x1800+12"),
+    ]
+    for name, pre, ins, first, second, prot, src in forms:
+        head = "lea rsi, [%s]\nlea rdx, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (src, first)
+        tail = "\nlea rdx, [%s]\nsub ecx, 1\njnc 1b\n" % second
+        cases.append(("rvw1b-" + name, head + pre + "FAULT: " + ins + tail + "hlt", prot, True, head + pre + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"))
+    cases.append(rep_case("rvw1b-rep-movsq-fused-dst-none", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2000]", "rep movsq", 2, 3, 0))
+    cases.append(rep_case("rvw1b-rep-movsq-back-fused-dst", "std\nlea rdi, [r15+0x4000+12]\nlea rsi, [rdi+0x2000]", "rep movsq", 2, 3))
+    cases.append(rep_case("rvw1b-rep-movsd-back-fused-dst", "std\nlea rdi, [r15+0x4000+14]\nlea rsi, [rdi+0x2000]", "rep movsd", 4, 5))
+    cases.append(rep_case("rvw1b-rep-movsq-back-fused-src-none", "std\nlea rsi, [r15+0x4000+12]\nlea rdi, [rsi+0x2000]", "rep movsq", 2, 3, 0))
+    return cases
+
+
+CASES += _review_b_cases()
+
 def run(tool, path, mb, tso, prot, resume=False, env=None):
     e = dict(os.environ)
     e.update(env or {})

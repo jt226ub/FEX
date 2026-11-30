@@ -222,6 +222,28 @@ FEXMAC_EXPORT void fexmac_testing_plant_undo_record(fexmac_thread* thread, uint6
 /* 1 if the library and core were built with assertions (-DENABLE_ASSERTIONS=ON). */
 FEXMAC_EXPORT int fexmac_testing_assertions_enabled(void);
 
+/* Every block translated or loaded from the code cache from now on starts at an address
+ * that is `remainder` modulo 128 (0 to 112, a multiple of 16; -1 to stop), so that a test
+ * can place an instruction pair across a 128-byte line (fexmac_backpatch_test). */
+FEXMAC_EXPORT void fexmac_testing_set_block_placement(int remainder);
+
+/* The misaligned back-patch (core ArchHelpers/Arm64.cpp): counts since the process
+ * started of stubs made, faults that found the stub already made by another thread, and
+ * accesses emulated because no stub could be made. */
+FEXMAC_EXPORT void fexmac_testing_backpatch_counts(uint64_t* made, uint64_t* reused, uint64_t* emulated);
+/* Called (NULL to stop) from the fault handler at each step of making a stub: 1 the stub
+ * written, 2 its instruction cache synchronised, 3 the slot patched to branch to it, 4
+ * the slot's cache synchronised; address is the stub (1, 2) or the slot (3, 4). */
+FEXMAC_EXPORT void fexmac_testing_set_backpatch_trace(void (*trace)(int step, uintptr_t address));
+
+/* The next `count` thread creations fail to allocate their lookup cache, as if the address
+ * space were exhausted (fexmac_thread_create must then return FEXMAC_ERROR_OUT_OF_MEMORY). */
+FEXMAC_EXPORT void fexmac_testing_fail_lookup_caches(int count);
+
+/* Whether the misaligned back-patch would give the ordered load at words[0] (words[1] the
+ * store's slot, words[2] the store) a fused copy stub. */
+FEXMAC_EXPORT int fexmac_testing_fused_store_matches(fexmac_thread* thread, const uint32_t* words);
+
 #ifdef __cplusplus
 }
 #endif

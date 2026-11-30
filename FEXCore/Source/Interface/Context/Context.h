@@ -576,7 +576,7 @@ private:
    *
    * InitializeCompiler is called inside of CreateThread, so you likely don't need this
    */
-  void InitializeCompiler(FEXCore::Core::InternalThreadState* Thread);
+  bool InitializeCompiler(FEXCore::Core::InternalThreadState* Thread);
 
   bool SupportsHardwareTSO = false;
   bool AtomicTSOEmulationEnabled = true;

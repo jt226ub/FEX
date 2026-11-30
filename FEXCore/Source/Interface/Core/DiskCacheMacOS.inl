@@ -65,7 +65,9 @@ namespace {
   // 13: round 5, taken by two branches independently, so no build of the integrated code
   //    ever wrote 13: (a) an undo record is cleared before the block exit of the
   //    instruction that saved it (iretq, far call: the clear used to follow the exit and
-  //    never ran); (b) the back-patch work.
+  //    never ran); (b) 1a, the misaligned back-patch: with ordering, an acquire load's NOP
+  //    slot comes before it (the back-patch branches from it to a stub), so cached loads of
+  //    12 have it after, where the new handler would patch the wrong instruction.
   // 14: round 5, 1b: an instruction whose block checks its guest bytes counts as faulting
   //    for the register-cache flush and records its rip before the check (exact state at a
   //    fetch fault in the check).
@@ -75,7 +77,9 @@ namespace {
   //    of the block it came from (code of byte-checked blocks only).
   // 17: round 5 integration: 14 to 16 together with 13 (a), the undo-record clear (each
   //    branch's build had only its own changes).
-  constexpr uint32_t PortCacheRevision = 17;
+  // 18: round 5 integration: 17 together with 13 (b), the back-patch's NOP slot before an
+  //    ordered load.
+  constexpr uint32_t PortCacheRevision = 18;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

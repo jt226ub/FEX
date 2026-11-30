@@ -13,6 +13,9 @@
 
 #include <atomic>
 #include <cstdint>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#endif
 
 namespace FEXCore::ArchHelpers::Arm64 {
 constexpr uint32_t CASPAL_MASK = 0xBF'E0'FC'00;
@@ -2049,6 +2052,242 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
   return NumInstructionsToSkip * 4;
 }
 
+
+#ifdef __APPLE__
+// ---- The misaligned back-patch through a stub (macOS; round 5, 1a) ----
+//
+// An ordered (TSO) load or store of 2 to 8 bytes is translated as a NOP followed by the
+// acquire load or release store (LDAPUR/LDAPR/LDAR, STLUR/STLR; MemoryOps.cpp puts the
+// NOP first for loads too on macOS). When one crosses 16 bytes it takes an alignment
+// fault. The only change ever made to the translated code is then the NOP: it becomes a
+// B to a 16-byte stub allocated at the fault in the same code buffer:
+//   load:  LDUR Rt, [Rn, #imm]; DMB ISHLD; B site+4; UDF #StubLoadMarker
+//   store: DMB ISH; STUR Rt, [Rn, #imm]; B site+4; UDF #StubStoreMarker
+// (site is the ordered access; LDAPR/LDAR/STLR have imm 0). The access instruction itself
+// is never modified. The Arm ARM allows an instruction to be modified while another PE
+// executes it only when both the old and the new instruction are among B, BL, NOP, BRK,
+// SVC, HVC, SMC (and ISB in later issues): a NOP becoming a B is such a modification. A
+// thread that still fetches the NOP runs the original access, which faults again and is
+// sent to the stub. So every state another thread can see performs the access exactly
+// once, and ordered: the original access (faults: nothing performed), or the stub's
+// barrier-and-access, never a mix. Previously the handler rewrote both instructions in
+// place (DMB + plain access), and a thread could run the new access with the old NOP: an
+// unordered access (round 4, A8; shown on the M6 with the pair across a 128-byte line).
+//
+// Order of operations (the thread is switched to writable and holds the block's lock):
+//  1. allocate 16 bytes from the code buffer holding the site (lock-free bump; memory no
+//     thread has executed since the buffer was made: the allocator never reuses memory
+//     within a buffer's lifetime);
+//  2. write the stub's four words;
+//  3. sys_icache_invalidate over the stub (DC CVAU, DSB ISH, IC IVAU, DSB ISH: complete
+//     for every PE before it returns);
+//  4. store the B into the NOP slot (one aligned 32-bit store, single-copy atomic);
+//  5. sys_icache_invalidate over the slot.
+// Nothing branches to the stub before step 4, and by then its bytes are where
+// instruction fetch finds them; this is the order the translator already relies on when
+// it publishes a new block and links a branch to it. A thread that observes the B and
+// fetches the stub without a context synchronisation event of its own is the same case
+// as a thread entering a freshly linked block.
+//
+// When no stub can be made (the code buffer is full or out of branch range, the slot is
+// not a NOP or a B to this site's stub) the handler emulates this one access, ordered,
+// and steps over it; the next execution faults again. It never rewrites the access.
+constexpr uint32_t NOP_INST = 0xD503201F;
+constexpr uint32_t StubLoadMarker = 0x0000FE57;  // UDF #0xfe57
+constexpr uint32_t StubStoreMarker = 0x0000FE58; // UDF #0xfe58
+constexpr uint32_t StubFusedMarker = 0x0000FE59; // UDF #0xfe59
+constexpr size_t StubSize = 16;
+constexpr size_t FusedStubSize = 32;
+
+namespace {
+  std::atomic<uint64_t> StubsMade {}, StubsReused {}, AccessesEmulated {};
+  std::atomic<void (*)(int, uintptr_t)> BackPatchTrace {};
+  void Trace(int Step, uintptr_t Address) {
+    if (auto Fn = BackPatchTrace.load(std::memory_order_relaxed)) {
+      Fn(Step, Address);
+    }
+  }
+
+  struct OrderedAccess {
+    bool Store;
+    uint32_t Size; // log2 of the bytes, bits 31:30
+    uint32_t Rt, Rn;
+    int32_t Imm;
+  };
+
+  // The ordered general-register accesses the translator emits with a NOP slot.
+  std::optional<OrderedAccess> DecodeOrdered(uint32_t Instr) {
+    const uint32_t Size = Instr >> 30;
+    const uint32_t Rt = Instr & 31, Rn = (Instr >> 5) & 31;
+    if ((Instr & RCPC2_MASK) == LDAPUR_INST || (Instr & RCPC2_MASK) == STLUR_INST) {
+      return OrderedAccess {(Instr & RCPC2_MASK) == STLUR_INST, Size, Rt, Rn, static_cast<int32_t>(Instr) << 11 >> 23};
+    }
+    if ((Instr & LDAXR_MASK) == LDAR_INST || (Instr & LDAXR_MASK) == LDAPR_INST) {
+      return OrderedAccess {false, Size, Rt, Rn, 0};
+    }
+    if ((Instr & LDAXR_MASK) == STLR_INST) {
+      return OrderedAccess {true, Size, Rt, Rn, 0};
+    }
+    return std::nullopt;
+  }
+
+  uint32_t PlainAccess(const OrderedAccess& A) {
+    return (A.Store ? STUR_INST : LDUR_INST) | A.Size << 30 | (static_cast<uint32_t>(A.Imm) & 0x1FF) << 12 | A.Rn << 5 | A.Rt;
+  }
+
+  std::optional<uint32_t> EncodeB(uintptr_t From, uintptr_t To) {
+    const int64_t Delta = static_cast<int64_t>(To) - static_cast<int64_t>(From);
+    if ((Delta & 3) || Delta < -(int64_t {1} << 27) || Delta >= (int64_t {1} << 27)) {
+      return std::nullopt;
+    }
+    return 0x14000000u | (static_cast<uint32_t>(Delta >> 2) & 0x03FFFFFFu);
+  }
+
+  std::optional<uintptr_t> BTarget(uintptr_t At, uint32_t Instr) {
+    if ((Instr & 0xFC000000u) != 0x14000000u) {
+      return std::nullopt;
+    }
+    return At + (static_cast<int64_t>(static_cast<int32_t>(Instr << 6) >> 6) << 2);
+  }
+
+  // Whether the 16 bytes at Stub are the stub for the access at Site.
+  bool IsStubFor(uintptr_t Stub, uintptr_t Site, const OrderedAccess& A) {
+    if (Stub & (StubSize - 1)) {
+      return false;
+    }
+    const auto* W = reinterpret_cast<const uint32_t*>(Stub);
+    const auto Back = BTarget(Stub + 8, W[2]);
+    if (!Back || *Back != Site + 4) {
+      return false;
+    }
+    return A.Store ? (W[3] == StubStoreMarker && W[1] == PlainAccess(A)) : (W[3] == StubLoadMarker && W[0] == PlainAccess(A));
+  }
+
+  // The copy form (`rep movs`'s element loop, MemCpy): NOP; load Rt; NOP; STLR Rt, each
+  // access with its slot. When its load faults, one stub serves both accesses, so that a
+  // copy whose source and destination are both misaligned pays two taken branches per
+  // element instead of four (round 5 review, D1):
+  //   LDUR Rt, [Rs]; DMB ISH; STUR Rt, [Rd]; B site+12; UDF #StubFusedMarker
+  // The DMB ISH orders the load before every later access and every earlier access before
+  // the store, as the two separate stubs' barriers do. The store's own slot and the STLR
+  // stay as they are (still reached by any other path), and so does the store's own stub if
+  // its slot was patched first. Returns the store if the load at PC is in that form.
+  //
+  // It is a match on the code, not on where the code came from, so it also joins two
+  // separate guest instructions, a load into a register and then a store of it (mov rax,
+  // [rsi]; mov [rdi], rax: one of the commonest x86 pairs), and that is intended (second
+  // review of round 5, B1): falling through from the load always reaches the store's slot
+  // and then the store, so the stub does exactly what those instructions do, in order. A
+  // fault on the stub's store is reported at the store's site, which there is the second
+  // guest instruction, with the register already loaded, as x86 would
+  // (fexmac_review1b_test pair; fault differential rvw1b-pair*).
+  std::optional<OrderedAccess> FusedStore(FEXCore::Core::InternalThreadState* Thread, const uint32_t* PC, const OrderedAccess& Load) {
+    if (Load.Store) {
+      return std::nullopt;
+    }
+    const auto Store = DecodeOrdered(PC[2]);
+    if (!Store || !Store->Store || Store->Rt != Load.Rt || Store->Size != Load.Size) {
+      return std::nullopt;
+    }
+    // The store's slot: its NOP, or the B to that store's own stub (second review, B5: not
+    // any B, which could be a jump over a store that the fused stub would then perform).
+    const uint32_t StoreSlot = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(PC[1])).load(std::memory_order_relaxed);
+    if (StoreSlot != NOP_INST) {
+      const auto StoreSite = reinterpret_cast<uintptr_t>(&PC[2]);
+      const auto Target = BTarget(reinterpret_cast<uintptr_t>(&PC[1]), StoreSlot);
+      if (!Target || (*Target & (StubSize - 1)) || !Thread->CTX->IsAddressInCodeBuffer(Thread, *Target) || !IsStubFor(*Target, StoreSite, *Store)) {
+        return std::nullopt;
+      }
+    }
+    return Store;
+  }
+
+  // Whether Stub is the fused stub for the load at Site and the store at Site + 8.
+  bool IsFusedStubFor(uintptr_t Stub, uintptr_t Site, const OrderedAccess& Load, const OrderedAccess& Store) {
+    if (Stub & (StubSize - 1)) {
+      return false;
+    }
+    const auto* W = reinterpret_cast<const uint32_t*>(Stub);
+    const auto Back = BTarget(Stub + 12, W[3]);
+    return W[4] == StubFusedMarker && W[0] == PlainAccess(Load) && W[2] == PlainAccess(Store) && Back && *Back == Site + 12;
+  }
+
+  // The fallback: this one access, ordered as the stub orders it, then step over it.
+  bool EmulateOrdered(uint32_t Instr, uint64_t* GPRs, const OrderedAccess& A, UnalignedHandlerType HandleType, uint32_t* StrictSplitLockMutex) {
+    AccessesEmulated.fetch_add(1, std::memory_order_relaxed);
+    if (A.Store) {
+      if (HandleType != UnalignedHandlerType::NonAtomic) {
+        std::atomic_thread_fence(std::memory_order_seq_cst); // DMB ISH
+      }
+      return HandleAtomicStore(Instr, GPRs, A.Imm, StrictSplitLockMutex);
+    }
+    const bool Ok = HandleAtomicLoad(Instr, GPRs, A.Imm);
+    if (HandleType != UnalignedHandlerType::NonAtomic) {
+      std::atomic_thread_fence(std::memory_order_acquire); // DMB ISHLD
+    }
+    return Ok;
+  }
+
+  // Called with the block's lock held and the thread writable. Returns the PC adjustment.
+  std::optional<int32_t> BackPatchThroughStub(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uint32_t* PC,
+                                              uint32_t Instr, const OrderedAccess& A, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+    const auto Site = reinterpret_cast<uintptr_t>(PC);
+    auto& SlotRef = PC[-1];
+    const uint32_t Slot = std::atomic_ref<uint32_t>(SlotRef).load(std::memory_order_acquire);
+    if (auto Target = BTarget(Site - 4, Slot)) {
+      // Another thread made the stub after this one fetched the NOP: run the stub.
+      const auto Fused = FusedStore(Thread, PC, A);
+      if (Thread->CTX->IsAddressInCodeBuffer(Thread, *Target) &&
+          (IsStubFor(*Target, Site, A) || (Fused && IsFusedStubFor(*Target, Site, A, *Fused)))) {
+        StubsReused.fetch_add(1, std::memory_order_relaxed);
+        return -4;
+      }
+    } else if (Slot == NOP_INST) {
+      const auto Fused = FusedStore(Thread, PC, A);
+      const size_t Size = Fused ? FusedStubSize : StubSize;
+      auto* Stub = reinterpret_cast<uint32_t*>(Thread->CPUBackend->AllocateNearCode(Site, Size));
+      const auto Stubp = reinterpret_cast<uintptr_t>(Stub);
+      const auto Into = Stub ? EncodeB(Site - 4, Stubp) : std::nullopt;
+      const auto Back = Stub ? (Fused ? EncodeB(Stubp + 12, Site + 12) : EncodeB(Stubp + 8, Site + 4)) : std::nullopt;
+      if (Into && Back) {
+        if (Fused) {
+          Stub[0] = PlainAccess(A);
+          Stub[1] = HandleType == UnalignedHandlerType::NonAtomic ? NOP_INST : DMB;
+          Stub[2] = PlainAccess(*Fused);
+          Stub[3] = *Back;
+          Stub[4] = StubFusedMarker;
+          Stub[5] = Stub[6] = Stub[7] = StubFusedMarker;
+        } else {
+          const uint32_t Barrier = HandleType == UnalignedHandlerType::NonAtomic ? NOP_INST : (A.Store ? DMB : DMB_LD);
+          Stub[0] = A.Store ? Barrier : PlainAccess(A);
+          Stub[1] = A.Store ? PlainAccess(A) : Barrier;
+          Stub[2] = *Back;
+          Stub[3] = A.Store ? StubStoreMarker : StubLoadMarker;
+        }
+        Trace(1, Stubp);
+        sys_icache_invalidate(Stub, Size);
+        Trace(2, Stubp);
+        std::atomic_ref<uint32_t>(SlotRef).store(*Into, std::memory_order_release);
+        Trace(3, Site - 4);
+        sys_icache_invalidate(&SlotRef, 4);
+        Trace(4, Site - 4);
+        StubsMade.fetch_add(1, std::memory_order_relaxed);
+        // Run the slot again: it is the B now (the signal return is a context
+        // synchronisation event for this thread).
+        return -4;
+      }
+      // No stub (unused allocated bytes, if any, are left as they are: nothing branches
+      // there).
+    }
+    if (EmulateOrdered(Instr, GPRs, A, HandleType, StrictSplitLockMutex)) {
+      return 4;
+    }
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS: PC: 0x{:x} Instruction: 0x{:08x}\n", Site, Instr);
+    return std::nullopt;
+  }
+} // namespace
+#endif
+
 [[nodiscard]]
 std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
@@ -2238,6 +2477,12 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
 
+#ifdef __APPLE__
+  if (const auto Access = DecodeOrdered(Instr)) {
+    return BackPatchThroughStub(Thread, HandleType, PC, Instr, *Access, GPRs, StrictSplitLockMutex);
+  }
+#endif
+
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
     uint32_t LDR = LDR_INST;
@@ -2348,6 +2593,87 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   LogMan::Msg::EFmt("Unhandled JIT SIGBUS: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
   return std::nullopt;
 }
+
+#ifdef __APPLE__
+namespace {
+  std::atomic<int> BlockPlacementForTesting {-1};
+}
+void SetBlockPlacementForTesting(int Remainder) {
+  BlockPlacementForTesting.store(Remainder >= 0 && Remainder < 128 && Remainder % 16 == 0 ? Remainder : -1, std::memory_order_relaxed);
+}
+int GetBlockPlacementForTesting() {
+  return BlockPlacementForTesting.load(std::memory_order_relaxed);
+}
+
+void GetBackPatchCounts(uint64_t* Made, uint64_t* Reused, uint64_t* Emulated) {
+  *Made = StubsMade.load();
+  *Reused = StubsReused.load();
+  *Emulated = AccessesEmulated.load();
+}
+
+bool FusedStoreMatchesForTesting(FEXCore::Core::InternalThreadState* Thread, const uint32_t* PC) {
+  const auto Load = DecodeOrdered(PC[0]);
+  return Load && FusedStore(Thread, PC, *Load).has_value();
+}
+
+void SetBackPatchTraceForTesting(void (*Fn)(int Step, uintptr_t Address)) {
+  BackPatchTrace.store(Fn);
+}
+
+std::optional<uintptr_t> BackPatchStubSite(FEXCore::Core::InternalThreadState* Thread, uintptr_t PC) {
+  if (PC & 3) {
+    return std::nullopt;
+  }
+  // A fused copy stub (FusedStore): its load at +0 stands for the load site, its store at
+  // +8 for the store site 8 bytes after it.
+  for (const uintptr_t Offset : {uintptr_t {0}, uintptr_t {8}}) {
+    const uintptr_t Fused = PC - Offset;
+    // PC is in translated code (the caller checks); the marker word may not be (the end of
+    // a buffer is followed by its guard page).
+    if ((Fused & (StubSize - 1)) || !Thread->CTX->IsAddressInCodeBuffer(Thread, Fused) || !Thread->CTX->IsAddressInCodeBuffer(Thread, Fused + 16) ||
+        reinterpret_cast<const uint32_t*>(Fused)[4] != StubFusedMarker) {
+      continue;
+    }
+    const auto Back = BTarget(Fused + 12, reinterpret_cast<const uint32_t*>(Fused)[3]);
+    if (!Back) {
+      continue;
+    }
+    const uintptr_t Site = *Back - 12;
+    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Site - 4) || !Thread->CTX->IsAddressInCodeBuffer(Thread, Site + 8)) {
+      continue;
+    }
+    const auto* SiteWords = reinterpret_cast<const uint32_t*>(Site);
+    const auto Load = DecodeOrdered(SiteWords[0]);
+    const auto Into = BTarget(Site - 4, std::atomic_ref<uint32_t>(const_cast<uint32_t&>(SiteWords[-1])).load(std::memory_order_relaxed));
+    const auto Store = Load ? FusedStore(Thread, SiteWords, *Load) : std::nullopt;
+    if (!Load || !Store || !Into || *Into != Fused || !IsFusedStubFor(Fused, Site, *Load, *Store)) {
+      continue;
+    }
+    return Site + Offset;
+  }
+  const uintptr_t Stub = PC & ~uintptr_t {StubSize - 1};
+  const auto* W = reinterpret_cast<const uint32_t*>(Stub);
+  const uint32_t Marker = W[3];
+  if ((Marker != StubLoadMarker || PC != Stub) && (Marker != StubStoreMarker || PC != Stub + 4)) {
+    return std::nullopt;
+  }
+  const auto Back = BTarget(Stub + 8, W[2]);
+  if (!Back) {
+    return std::nullopt;
+  }
+  const uintptr_t Site = *Back - 4;
+  if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Site - 4) || !Thread->CTX->IsAddressInCodeBuffer(Thread, Site)) {
+    return std::nullopt;
+  }
+  const auto* SiteWords = reinterpret_cast<const uint32_t*>(Site);
+  const auto Access = DecodeOrdered(SiteWords[0]);
+  const auto Into = BTarget(Site - 4, std::atomic_ref<uint32_t>(const_cast<uint32_t&>(SiteWords[-1])).load(std::memory_order_relaxed));
+  if (!Access || !Into || *Into != Stub || !IsStubFor(Stub, Site, *Access)) {
+    return std::nullopt;
+  }
+  return Site;
+}
+#endif
 
 
 } // namespace FEXCore::ArchHelpers::Arm64

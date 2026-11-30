@@ -239,6 +239,9 @@ void* aligned_alloc(size_t a, size_t s);
 void aligned_free(void* ptr);
 
 FEX_DEFAULT_VISIBILITY extern void InitializeThread();
+// Gives the calling host thread's allocator heap back for reuse (call when the thread
+// will not allocate through the core's allocator again, e.g. as it exits).
+FEX_DEFAULT_VISIBILITY extern void FinalizeThread();
 
 #ifndef _WIN32
 void SetupAllocatorHooks(void* (*)(void* addr, size_t length, int prot, int flags, int fd, off_t offset), int (*)(void* addr, size_t length));

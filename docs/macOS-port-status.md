@@ -1164,57 +1164,123 @@ is report-only with emulation off, like LOCK-cmpxchg8b-lock); and the 16-bit
 dual-compare-and-swap path is the one across a 16-byte boundary (a 16-bit operand that
 crosses only an 8-byte boundary uses a single 128-bit compare-and-swap).
 
-Known gap, not fixed: **the misaligned back-patch is cross-modifying code that the
-architecture does not guarantee.** When a misaligned acquire load or release store
-faults, the handler (`HandleUnalignedAccess` in
-`FEXCore/Source/Utils/ArchHelpers/Arm64.cpp`, the LDAPR/LDAPUR and STLR/STLUR branches)
-rewrites it while other threads may be running the same code:
+**The misaligned back-patch (fixed in round 5, 1a, branch `macos/wp-r5-backpatch`).** An
+ordered (TSO) access of 2 to 8 bytes that crosses 16 bytes takes an alignment fault, and
+the handler (`HandleUnalignedAccess` in `FEXCore/Source/Utils/ArchHelpers/Arm64.cpp`,
+"The misaligned back-patch through a stub") makes it work. Until round 5 it rewrote the
+two-instruction pair in place (`nop; stlur` into `dmb ish; stur`, `ldapur; nop` into
+`ldur; dmb ld`) while other threads could be running it: cross-modifying code the
+architecture does not allow for such pairs, and a thread could run the new plain access
+with the old `nop`, one access without its barrier. The Arm ARM limits concurrent
+modification and execution to B, BL, NOP, BRK (BKPT in Issue A.a), SVC, HVC and SMC (ISB
+in later issues), both before and after the change (quoted from Issue A.a, B2.6.5, by
+Linux v4.4 `arch/arm64/kernel/insn.c`; Arm's own pages could not be fetched as text).
 
-- Store: the emitted pair is `nop; stlur`. The handler writes `dmb ish` over the `nop`,
-  then `stur` over the `stlur`. A thread that has already executed the old `nop`, and
-  then fetches the new `stur`, makes that store without the barrier: an earlier store
-  may become visible after it.
-- Load: the pair is `ldapur; nop`, rewritten to `ldur; dmb ishld` (barrier first). A
-  thread that fetches the new `ldur` but still has the old `nop` (the two words can be in
-  different instruction-cache lines, and no instruction synchronisation barrier is
-  executed by the other thread) makes that load without the barrier.
+Now the only modification is one NOP becoming a B:
 
-Each case affects at most one access per thread per patched instruction, once (round 4: shown
-in a native stress test when the pair straddles a 128-byte line; see below). ARM guarantees concurrent modification only between B, BL, NOP, BRK, SVC,
-HVC, SMC and ISB, so no order of writes fixes it. Two remedies were weighed. Patching a
-single `nop` into a branch to an out-of-line stub would be safe but needs stub space for
-every such access, a change to code generation. Leaving the instruction alone and
-emulating it in the fault handler on every execution is safe and small, and was measured:
-the four misaligned message-passing tests went from 0.3 seconds each to 55 to 63 seconds
-(12.8 million faults per test, tens of microseconds per access under contention), which
-would make every misaligned access that crosses 16 bytes hundreds of times slower in real
-programs. Neither is done; the gap is upstream's design and is kept.
+- Code generation (macOS): every ordered load has its NOP slot *before* it, as stores
+  already had (`TSOSlotBeforeLoad` in `MemoryOps.cpp`): scalar loads and stores of 2, 4
+  and 8 bytes (also the stack forms of round 4: push, pop, call, ret, enter, leave), the
+  `VECTORTSOSPLIT` forms, and the `rep movs`/`rep stos` element loops (`nop; ldapr; nop;
+  stlr`). Same code size as before.
+- At the first fault the handler takes the block's lock, allocates 16 bytes in the code
+  buffer that holds the site (the lock-free allocator; a buffer is at most 128 MB, so a B
+  reaches), writes the stub (load: `ldur; dmb ld; b site+4; udf`; store: `dmb ish; stur;
+  b site+4; udf`), synchronises the stub's instruction cache (`sys_icache_invalidate`),
+  stores the B into the slot (one 32-bit store), synchronises the slot, and runs the slot
+  again. The access instruction itself is never changed: a thread that still fetches the
+  NOP runs it, it faults, and the handler sends it to the stub (`return -4` to the B).
+  Every state another thread can observe performs the access once and ordered.
+- No stub possible (the buffer is full or out of range, or the slot is not a NOP or the
+  B to this site's stub): the access is emulated, ordered, in the handler and stepped
+  over, every time; the code is never rewritten in place.
+- A fault on a stub's access (a protection fault on its later executions) is handled as
+  the fault of the site: `fexmac_handle_fault` maps the pc back (verified through the
+  site's slot branching to that stub) before its checks, so guest state, rip and the
+  fault report are those of the guest instruction (`Source/Embedding/Faults.cpp`).
+- Stubs live and die with their code buffer; invalidation, self-modifying code and
+  `fexmac_invalidate` leave them as dead code with their blocks. The code cache stores a
+  block when it is compiled, before anything runs it (`Core.cpp`, the store comes before
+  the lookup mapping), so cached code is never patched; a loaded copy is patched again
+  at its first fault. Code-cache port revision 13.
 
-Round 4 (task A8, M6, measured for the owner's decision; neither remedy is in the code):
-emulating every time costs nothing where no access is misaligned and is unusable where one
-is: with every ordering setting on, the benchmark's `rep_movs` makes 241 million misaligned
-acquire/release accesses per run and went from 150 ms to 22.9 s (the headline +32% from that
-kernel alone). The stub remedy's steady-state code (a `nop` before every scalar acquire load,
-12 bytes of stub per access) showed no slowdown within this machine's noise (about ±4%); its
-misaligned path was not built. The gap is shown on this M6 (found by the review of round 4, reproduced):
-`Source/Tools/OrderingCostProbe/XModProbe.c` rewrites a `nop; stlur` or `ldapur; nop` pair
-between its original and patched forms while other threads execute it. With the pair across
-a 128-byte line (`straddle`), on Efficiency cores, the barrier-less mix happened: 2 in 300
-million tries on the load side (297 million rewrites) and 35 in 200 million on the store side
-(229 million rewrites); the review saw 4 in 300 million and 1 in 200 million. Controls: the
-straddled pair never rewritten, 0 in 200 million; the pair in the middle of a line and
-rewritten, 0 in about 230 million (rounds 4 and its review); the barrier-less form fixed in
-place, 486 and 17 per 50 million. So it is rare (about 1 per 10^7 to 10^8 rewrites in a stress
-test far harsher than the translator, which patches each instruction once, the first time a
-thread finds it misaligned) and needs the pair to straddle a line (about 1 in 32 translated
-pairs do), but it is real on this chip, not only permitted by the architecture. A partial
-mitigation that keeps pairs off line boundaries is possible but not small: blocks are
-compiled in a scratch buffer and copied into the shared code buffer at 16-byte alignment, so
-the code buffer and the cache loads would have to keep 128-byte alignment of every block (an
-average of 56 bytes of padding per block) plus a `nop` before about 1 in 32 pairs; it would
-close only the case shown, not what the architecture permits within a line (described for the
-owner, not done). Details: the umbrella's round 4
-report (tasks A1 and A8).
+- The copy form (`nop; ldapr Rt; nop; stlr Rt`: the `rep movs` element loop and MemCpy,
+  and equally two separate guest instructions that load a register and then store it, such
+  as `mov rax, [rsi]; mov [rdi], rax`) gets one fused stub when its load faults: `ldur; dmb
+  ish; stur; b site+12` (first review of round 5, D1: half the taken branches of two separate
+  stubs). Joining two guest instructions is intended: falling through from the load always
+  reaches the store, so the stub does what they do, in order. A fault on its store is
+  reported at the store's site, the second guest instruction, with the register loaded, as
+  on x86 (`fexmac_review1b_test pair`, fault differential `rvw1b-pair*`). The store's slot
+  must be its NOP or the B to that store's own stub (second review, B5).
+
+Tests: `fexmac_backpatch_test` (10 subtests: every patchable form leaves the stub shape and
+the ordering-off result; a full code buffer emulates without rewriting; the order of the
+steps; eight threads on fresh translations; stop requests and signals in a stub; the
+sent-signal decoder at a stub; code-cache copies; a fault on the fused stub's store; which
+slots may be fused; eight threads copying through store and fused stubs with nothing
+emulated; 6 of the first 7 fail with the patch path of `macos/v1`), `fexmac_review1b_test`
+(the second review's probes: a fused stub across two guest instructions, its double store,
+mixed and overlapping copies), `macos_fault_diff.py` `stub-*`, `rvw1a-*` and `rvw1b-*` (44
+programs that fault inside a stub, including the fused stub's load and store and two-
+instruction pairs; 140 cases fail when the pc mapping is removed, 6 when a fused store
+fault is reported at the load), and `fexmac_backpatch_test gap`, the
+translator-level form of `XModProbe`'s straddle layout: a patcher thread makes the core
+patch a loop that a writer and three readers are running, in every round a fresh
+translation, with the pair across a 128-byte line (a test-only placement hook), for every
+stub family (`--form scalar|movq|split16|split32|stack|rep|copyw|repw`, `--best`; `copyw` and `repw`
+make the writer's flag store a fused stub's store); exit status 4
+(INCONCLUSIVE) when its threads are starved instead of a failure.
+
+On `macos/v1`'s patch path (the same test with the patch path disabled), 15 minutes per
+run, the pair across the line on both sides (the first review found that the store side
+of round 5's first runs never straddled: the pair was taken from the slot after the
+handler had patched it): store side at user-interactive QoS **68,688 forbidden outcomes in
+6,938,623** patch events, on Efficiency cores **15 in 419,096**; load side
+user-interactive 0 in 2,872,418, Efficiency cores **9 in 2,545,740**. With the stub, 0 in each:
+store 1,052,814 and 704,799, load 2,532,508 and 4,057,883 (and 0 in four earlier
+30-minute runs of 1.5 to 34 million). Earlier, 30-minute runs: the load side on Efficiency
+cores 32 in 1,516,474; with the pair at its natural offset (not across a line) 0 in
+5,412,932. Every stub family's form shows 0 on the branch and breaks with a deliberately
+barrier-less stub (`round1-work/r5-logs/1a/forms-summary.txt`: from 15 to 338 million
+forbidden per 20 s; the split loads weakly, 26 and 33), and the first review's mutant that
+drops the barrier only for the vector-split and string temporaries is now caught by the
+`movq`, split and `rep` forms. Other deliberately broken builds: the old rewrite as
+fallback, a stub that returns to the access, no pc mapping: each fails a stub test or the
+fault differential; patching the slot before the stub's cache is synchronised is caught
+only by the step trace (no run can show it).
+
+**Cost (it is not nothing for misaligned-heavy code).** Code with no misaligned ordered
+access is unchanged (the same instructions; one NOP moves). One patch event is 3 to 5
+microseconds either way. A patched access runs two taken branches more than the old
+in-place form; in a tight loop (per access, `fexmac_backpatch_test cost`, 3 alternating rounds with the
+`macos/v1` patch path, load average 8 to 10; the second review found that the first table's
+`rep` rows came from copies that ran off their mapping and stopped halfway):
+
+| Form (ns per access, patched: `macos/v1` → branch) | fast cores | Efficiency cores |
+|---|---|---|
+| one patch event | 3.0 → 2.8 µs | 14.7 → 15.1 µs |
+| 8-byte load loop | 1.58 → 1.57 | 3.12 → 3.13 |
+| 8-byte store loop | 1.57 → 1.57 | 4.25 → 4.22 |
+| push + pop (both patched) | 2.73 → 2.69 | 4.18 → 5.21 (1.24x) |
+| `movq` load (`VECTORTSOSPLIT=3`) | 1.35 → 1.42 (1.05x) | 2.09 → 3.14 (1.50x) |
+| `movq` store | 1.57 → 1.57 | 3.14 → 3.10 |
+| `rep movsd`, source and destination misaligned (fused stub) | 1.69 → 1.40 (0.83x) | 3.21 → 4.36 (1.36x) |
+| `rep movsd`, only the destination misaligned (store stub) | 1.35 → 1.36 | 2.32 → 4.32 (1.86x) |
+| `rep movsd`, only the source misaligned (fused stub, store aligned) | 1.34 → 1.39 | 2.32 → 4.32 (1.86x) |
+| `rep stosd` (store stub) | 1.35 → 1.35 | 2.33 → 4.32 (1.86x) |
+| `rep movsd`, best full, both misaligned | 1.69 → 1.46 (0.86x) | 3.21 → 4.36 (1.36x) |
+
+On the fast cores a patched access costs what the old in-place form cost, and the fused
+copy stub is faster than the old pair of in-place barriers. On the Efficiency cores the two
+extra taken branches cost about 1 ns per patched access in these loops: a tight loop of
+misaligned accesses there runs up to 1.86 times as slowly as on `macos/v1`; the fused stub
+helps only a copy whose source and destination are both misaligned (1.36 instead of about
+2 times), not one whose source alone is (it pays the same branches). Misaligned accesses are
+common in real x86 code (packed structures, unaligned string operations), so this matters
+beyond the benchmark.
+The benchmark: see the umbrella's round 5 report, 1a (headline and `rep_movs`, scalar,
+everything on and best full, fast and Efficiency cores, with an A/A control).
 
 ## Guest program and benchmark (criteria 7 and 8)
 
@@ -1526,7 +1592,7 @@ not built on Linux.
 | `Scripts/macos_asm_tests.py --cache-dir DIR --cache-passes 2` | The instruction tests cold then warm; fails if a warm result differs, a finished warm run compiled anything, or an entry was rejected | pass (two modes and the jit_1 subset) | pass, all four modes and the jit_1 subset, both |
 | `FEXCoreASMTestRunner` with `Scripts/macos_asm_tests.py`, checked by `Scripts/macos_asm_check.py` against `Scripts/macos_asm_floor.txt` | Upstream's 2,292 assembly instruction tests plus the port's four in `unittests/macOS/ASM`, in four modes | 2,257 pass, 15 expected failures, 14 skips in each mode (the VM lacks CPU features), 0 unexpected | 2,265 pass, 15 expected failures, 6 skips in each mode, 0 unexpected, both; also Xcode leg |
 | `Scripts/macos_asm_tests.py --smc mtrack` on `SelfModifyingCode/` | The self-modifying-code tests with detection by write protection (package D) | pass, 3 of 3 per mode | pass, 3 of 3 per mode, both |
-| `Scripts/macos_fault_diff.py` with `fexmac_fault_diff` | Differential test of guest-fault delivery: 368 programs at 1.0, 709 since the round 4 integration, 745 since round 5, each also with three flag preludes (1,472, 2,836, now 2,980 cases), in 4 modes and 4 ways including a get/set-state round trip; the known differences are in `fault_diff_known.txt` (8 since the final review of round 4) | pass | pass, both, 0 failures |
+| `Scripts/macos_fault_diff.py` with `fexmac_fault_diff` | Differential test of guest-fault delivery: 368 programs at 1.0, 709 since the round 4 integration, 789 since the round 5 integration (36 with a fault right after an instruction that saves an undo record; 44 that fault inside a back-patch stub), each also with three flag preludes (1,472, then 2,836, now 3,156 cases), in 4 modes and 4 ways including a get/set-state round trip; the known differences are in `fault_diff_known.txt` (8 since the final review of round 4) | pass | pass, both, 0 failures |
 | `FEXCoreOrderingTest` | Multi-thread x86 memory-ordering litmus tests and misaligned locked-operation counts, in three emulation modes; see "x86 memory ordering between threads" | pass; with emulation off or scalar, a forbidden outcome that does not appear only warns | pass, both, in each mode, the forbidden outcomes required with emulation off and scalar; 1,000 starts; also Xcode leg. The `--soak` figures in that section were measured by hand. Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak). |
 | `FEXCoreMutexWakeTest` | The core's reader-writer lock never loses a wake-up, in six queueing orders | pass | pass, both; also Xcode leg; with the bug restored, two orders hang (by hand) |
 | `fexmac_c_test` | A C program using only `fexmac.h`, linked as an outside project would be: 80 subtests (listed in `docs/macOS-embedding-interface.md`) covering large blocks (every size across the first scratch-buffer overflow, 8 threads translating large blocks at once), system calls (prefixed, restarted), stops (also inside long `rep` loops), state, guest memory registration, guest faults, self-modifying-code detection, invalidation (also from 8 threads at once), misaligned atomics with each signal-handler arrangement, call/return stack overflow and underflow, guest accesses to protected pages, chained handlers (one that leaves with siglongjmp, over 306 stack layouts; one that faults itself, which must end the process quickly; one that returns without fixing the fault) and sent signals, garbage struct sizes, lifetime races, cached translations and code ranges, split locked operations from 8 threads in every emulated form, also with plain stores to neighbouring bytes and under a signal storm (exact results), and error paths. Round 2 adds the `deferred-*` subtests (`TSODEFERRED`), `vector-tso-forms` and `vector-tso-page-faults` (`VECTORTSOSPLIT`, `TSOBARRIERMERGE`) and the `rep-*` string differential (`MEMCPYSETTSOWIDE`, `GUESTMEMORYALIASED`): 99 in all after the round 2 integration, 99 of 99 in 5 runs as built and 5 hardened on the M4 (the columns are the 1.0 runs) | 80 of 80, both | 80 of 80, both; also Xcode leg |
@@ -1535,6 +1601,7 @@ not built on Linux.
 | `fexmac_memory_test`, `fexmac_memory_hook_test` (round 5, 1b: fexmac 2.4) | Guest memory changed outside the library: announced changes (`fexmac_memory_changed`, `_wait`) from the same thread, another thread and a signal handler, with and without MULTIBLOCK and with `TSODEFERRED`; an embedder's write-watch (`fexmac_memory_limit`) seeing every kind of guest write once, with both handler arrangements and three handlers chained; the limit honoured by every protection change of the library; the code cache, host-call points and a mixed page under a change; a stress of guest threads rewriting code while host threads and signal handlers announce and limit; the cases without an announcement; the protection-ownership race made deterministic with the test hooks (listed in `docs/macOS-embedding-interface.md`, "Guest memory changed outside the library"). 22 mutants: 21 caught (two of them only in some stress runs: 1 and 5 of 10), one not by design (the cache's lookup key alone ignoring the bytes; its full-bytes hash still rejects the entry) (round 5 working directory, `r5-logs/1b/mutants/final`) | not run | M6 (round 5): 35 of 35, 10 of 10 and 23 of 23 (`fexmac_memory_review_test`, the first review's probes), both; all 25 of the first set failed on `macos/v1` with the 2.4 calls stubbed, and 8 of the 10 self-modifying-code subtests added later (the other two are controls that pass there); each review finding's test failed before its fix (`r5-logs/1b/before`, the review's logs, and the mutants in `r5-logs/1b/mutants/final3`, `final4`) (`r5-logs/1b/before`); under ThreadSanitizer 0 reports (three subtests cannot run under it: a fixed mapping in its shadow range, a death it intercepts, a signal it defers) |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
+| `fexmac_backpatch_test` (round 5, 1a) | With the test hooks: the misaligned back-patch through a stub. Subtests (each in a child): every patchable form (scalar 2/4/8-byte loads and stores, sign-extending loads, push/pop/call/ret, `VECTORTSOSPLIT`, `rep movs`/`stos` elements, `MEMCPYSETTSOWIDE`, best full) leaves the stub shape with the ordering-off result; a full code buffer emulates without rewriting; the order of the steps of making a stub; eight threads on fresh translations; stop requests and signals in a stub; the sent-signal decoder at a stub; code-cache copies patched anew; a fault on the fused copy stub's store. `gap --side load\|store [--form ...] [--best] [--qos background]`: the translator-level straddle test (a writer, three readers and a patcher; must show 0 forbidden with ordering on; exit 4 when starved). `cost`: one patch event and each form's loop through the stub | not run there | 10 of 10 and the gap test pass, both, on the M6; not yet in the job |
 | `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
 | `FEXCoreBench` with `Scripts/macos_bench.py --quick` | The freestanding x86-64 benchmark, as built and hardened: the literal mode (no system call but exit) natively and under FEX; the loader's contract (9 cases of a guest breaking it); the timed mode (18 kernels, 4 guest threads) in four translator configurations, every checksum matching the recorded value and the native arm64 build (and Rosetta 2's where present), with the stated exceptions for ordering off and reduced x87 precision. Asserts no timing | pass, both | pass, both, after `--check-docs` |
 | `Scripts/macos_bench_mutations.py` | 58 mutations of the benchmark kernels, each of which must change its kernel's checksum (native arm64; x86-64-only ones under Rosetta 2) | 58 of 58 caught | 58 of 58 caught |
@@ -1994,6 +2061,21 @@ mixed and RWX pages, 884 crossing stores into a watched page, registration chang
 a running thread), `fexmac_memory_review5_hook_test`, `fexmac_memory_ownership_churn_test`,
 and the `mc-hook-*` tests named in the design document.
 
+## Found in round 5: thread lifetimes (fixed in round 5, branch `macos/wp-r5-backpatch`)
+
+- **Fixed: every host thread that used the library leaked its allocator heap** (about 1 GB
+  of reserved address space per host thread, measured 1,073,758,208 bytes per thread
+  lifetime), and after some 128,000 host threads the next `fexmac_thread_create` crashed
+  writing address 0x18 in the lookup cache's constructor, whose allocation was never
+  checked (first review of round 5, D4; on `macos/v1` too). The core allocator's own
+  per-thread destructor runs after macOS has torn down the thread's thread-local
+  variables and releases nothing; the library now releases the heap from a C++
+  thread_local destructor, and a lookup cache that cannot be allocated makes thread
+  creation return `FEXMAC_ERROR_OUT_OF_MEMORY`. Tests: `fexmac_hook_test
+  thread-lifetimes-flat` (200,000 lifetimes, each on its own host thread: 0.54 GB growth
+  in all) and `thread-create-lookup-cache-fails` (both failed before). The other
+  allocations a thread creation makes in the core were not audited for the same omission.
+
 ## Known limits
 
 - **What gives a guest full speed, and what self-modifying guests pay (round 5).** Full
@@ -2124,11 +2206,22 @@ Of fault handling (criterion 4, met with documented limits):
 
 Of memory ordering (criterion 5):
 
-- **Known gap, for the owner to judge against criterion 5:** the misaligned back-patch is
-  cross-modifying code that the architecture does not guarantee; at most one access per
-  thread per patched instruction, once, can miss its barrier. Shown on the M6 in a native
-  stress test when the pair straddles a 128-byte line (round 4: about 1 in 10^7 to 10^8
-  rewrites); never seen in translated code. Kept as upstream's design ("x86 memory ordering between threads", "Known gap").
+- **Misaligned ordered accesses run through a stub** (round 5, 1a; the cross-modification
+  gap of 1.0 is closed: an ordered access that crosses 16 bytes is patched only by turning
+  its NOP slot into a branch to a stub, which the architecture allows while other threads
+  run the code; "x86 memory ordering between threads", "The misaligned back-patch"). The
+  limit that remains: a thread that observes the
+  new branch and fetches the stub without a context synchronisation event of its own
+  relies on the stub's bytes having been made visible first (written, then
+  `sys_icache_invalidate`, then the branch); that is the same assumption the translator
+  makes for every block it publishes and links while other threads run, not one the Arm
+  ARM states for this case. When no stub can be made (the code buffer is full) the access
+  is emulated in the handler on each execution until the code is translated again. And
+  the cost: a patched access runs through two more taken branches than the old in-place
+  form; on the fast cores of the M6 that costs nothing measurable, on the Efficiency cores
+  about 1 ns per access, so a tight loop of misaligned accesses there can run up to 1.86
+  times as slowly as on `macos/v1` (1.36 times for a copy with both sides misaligned,
+  through one fused stub); see "The misaligned back-patch" for the table and the benchmark.
 - **`rep movs` through aliased mappings.** The copy paths judge overlap from the addresses;
   a destination that reaches the source's memory through a second mapping 1 to 64 bytes
   ahead of it in the copy's direction gives a result x86 does not: with string ordering
@@ -2142,8 +2235,9 @@ Of memory ordering (criterion 5):
   of a fast string's stores is not used, since AMD documents none ("String instructions in
   wider ordered units"). Misaligned elements (a `rep movsd` at an address not a multiple of
   4, for one) keep one acquire load and release store per element, and an element across
-  16 bytes takes the alignment fault and is back-patched to a barrier and a plain access,
-  after which every element of that loop pays a `dmb ish`.
+  16 bytes takes the alignment fault and is patched to branch to a stub (a barrier and a
+  plain access), after which every element of that loop runs through the stub: two taken
+  branches and a `dmb` per load and per store.
 - Split locked operations (operands across 16 bytes) have five stated limits, none seen
   in the tests ("Remaining limits of split locked operations"), among them that the
   split-lock lock is per process.
@@ -2255,12 +2349,9 @@ load 2 to 4; none of these is a correctness defect):
 From the umbrella repository's progress log (`docs/testing/v1-progress.md`), the
 "Open" column, after the 1.0 work:
 
-- **Criterion 5 known gap** (above, the misaligned back-patch): the owner decides whether it
-  is accepted or needs one of the two remedies described. Round 4 measured both (emulating
-  every time makes `rep_movs` with every ordering setting on 156 times slower; the stub
-  remedy's steady-state code costs nothing measurable) and showed the gap on the M6 in a
-  native stress test with the pair across a 128-byte line; it recommends the stub remedy for
-  round 5.
+- **Criterion 5's back-patch gap: closed in round 5** (1a, `macos/wp-r5-backpatch`; "x86
+  memory ordering between threads", "The misaligned back-patch"). Not merged yet; two
+  independent reviews pending.
 - **Benchmark figures:** the default set is FINAL since round 4 (M6). Still provisional:
   the option-set figures ("best full" and its parts), which have not been run under the
   strict gate from a clean tree (`python3 Scripts/macos_bench.py --loader

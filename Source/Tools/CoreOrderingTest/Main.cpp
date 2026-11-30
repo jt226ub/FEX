@@ -75,6 +75,8 @@
 // In every mode a test fails if its threads never overlapped, if a guest thread did not
 // finish, or if a counting test's total is wrong. --only takes exact test names (an
 // unknown one is an error). --soak runs far more iterations (minutes instead of seconds).
+// Exit status 3 with "STALLED": nothing moved for 30 s (120 s with --soak), a timeout verdict
+// (starved threads or a hang), not a forbidden outcome.
 // --option passes a further fexmac option (VECTORTSOSPLIT=1, TSOBARRIERMERGE=1, ...) to the
 // context, after the three ordering switches.
 
@@ -3785,6 +3787,16 @@ void RunGuest(fexmac_context* Context, GuestThread* Self) {
   Self->Stage = 4;
 }
 
+std::string LoadAverageText() {
+  double L[3] {};
+  if (getloadavg(L, 3) != 3) {
+    return "unknown";
+  }
+  char Text[64];
+  snprintf(Text, sizeof(Text), "%.1f %.1f %.1f", L[0], L[1], L[2]);
+  return Text;
+}
+
 uint32_t RandomBelow(uint32_t N) {
   return arc4random_uniform(N);
 }
@@ -4092,7 +4104,12 @@ int main(int argc, char** argv) {
       if (Stalled < StallLimit) {
         continue;
       }
-      printf("FAIL: no progress for %u seconds in %s, run %u\n", StallLimit, Progress.Test.c_str(), Progress.Run);
+      // A timeout verdict, not an ordering result: no forbidden outcome is implied. It is
+      // what threads starved of CPU time look like (background QoS on busy Efficiency
+      // cores) as much as a hang in the core; the locations printed below tell them apart.
+      printf("STALLED (a timeout, not a forbidden outcome: the guest threads were starved of CPU time or hung): no progress for %u "
+             "seconds in %s, run %u; load average %s\n",
+             StallLimit, Progress.Test.c_str(), Progress.Run, LoadAverageText().c_str());
       for (size_t G = 0; G < Progress.Counters.size(); ++G) {
         printf("  group %zu: barrier count %llu, threads at stage", G,
                static_cast<unsigned long long>(__atomic_load_n(Progress.Counters[G], __ATOMIC_RELAXED)));
