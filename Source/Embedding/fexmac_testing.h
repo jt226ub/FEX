@@ -134,6 +134,10 @@ FEXMAC_EXPORT void fexmac_testing_backpatch_counts(uint64_t* made, uint64_t* reu
  * the slot's cache synchronised; address is the stub (1, 2) or the slot (3, 4). */
 FEXMAC_EXPORT void fexmac_testing_set_backpatch_trace(void (*trace)(int step, uintptr_t address));
 
+/* The next `count` thread creations fail to allocate their lookup cache, as if the address
+ * space were exhausted (fexmac_thread_create must then return FEXMAC_ERROR_OUT_OF_MEMORY). */
+FEXMAC_EXPORT void fexmac_testing_fail_lookup_caches(int count);
+
 #ifdef __cplusplus
 }
 #endif

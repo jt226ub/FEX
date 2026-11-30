@@ -161,6 +161,11 @@ struct GuestToHostMap {
 
 class LookupCache {
 public:
+  // False if its tables could not be allocated (out of address space): the thread that
+  // would own it is not created.
+  bool Valid() const {
+    return PagePointer != 0;
+  }
   struct LookupCacheEntry {
     uintptr_t HostCode;
     uintptr_t GuestCode;

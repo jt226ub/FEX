@@ -34,6 +34,12 @@ class IREmitter;
 } // namespace FEXCore::IR
 
 namespace FEXCore::Context {
+#ifdef __APPLE__
+// Tests: the next Count lookup-cache allocations (one per thread creation) fail as if the
+// address space were exhausted, so thread creation must fail cleanly.
+FEX_DEFAULT_VISIBILITY void SetLookupCacheFailuresForTesting(int Count);
+bool TakeLookupCacheFailureForTesting();
+#endif
 
 enum OperatingMode {
   MODE_32BIT,

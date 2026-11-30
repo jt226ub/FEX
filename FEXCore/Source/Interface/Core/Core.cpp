@@ -403,10 +403,15 @@ void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
   // TODO: This doesn't make sense when the parent thread doesn't outlive its children
 }
 
-void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread) {
+bool ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread) {
   Thread->OpDispatcher = fextl::make_unique<FEXCore::IR::OpDispatchBuilder>(this, Thread);
   Thread->OpDispatcher->SetMultiblock(Config.Multiblock);
   Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this);
+#ifdef __APPLE__
+  if (!Thread->LookupCache->Valid()) {
+    return false;
+  }
+#endif
   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>(this);
 
@@ -423,6 +428,7 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   // We finalize *after* the CPU backend is initialized, as the CPU backend will
   // provide necessary register information to the register allocation pass.
   Thread->PassManager->Finalize();
+  return true;
 }
 
 FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Core::CPUState* NewThreadState) {
@@ -439,7 +445,16 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
   // Set up the thread manager state
   Thread->CurrentFrame->Thread = Thread;
 
+#ifdef __APPLE__
+  if (!InitializeCompiler(Thread)) {
+    // fexmac_thread_create reports FEXMAC_ERROR_OUT_OF_MEMORY.
+    LogMan::Msg::EFmt("Could not allocate a new thread's lookup cache: out of address space");
+    delete Thread;
+    return nullptr;
+  }
+#else
   InitializeCompiler(Thread);
+#endif
 
   Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
 

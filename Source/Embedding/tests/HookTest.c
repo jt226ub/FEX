@@ -1032,6 +1032,92 @@ static void TestVectorLrcpc3Code(void) {
   }
 }
 
+/* Thread lifetimes (round 5 review, D4): every host thread that used the library left its
+ * allocator heap behind (about 1 GB of reserved address space), until thread creation
+ * crashed in the lookup cache's constructor after about 128,000 host threads. 200,000
+ * guest-thread lifetimes, each on its own host thread, must leave the mapped address
+ * space flat; and a lookup cache that cannot be allocated fails the creation cleanly. */
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+static uint64_t MappedBytes(void) {
+  uint64_t Total = 0;
+  mach_vm_address_t Address = 0;
+  for (;;) {
+    mach_vm_size_t Size = 0;
+    natural_t Depth = 0;
+    vm_region_submap_info_data_64_t Info;
+    mach_msg_type_number_t Count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &Address, &Size, &Depth, (vm_region_recurse_info_t)&Info, &Count) != KERN_SUCCESS) {
+      break;
+    }
+    Total += Size;
+    Address += Size;
+  }
+  return Total;
+}
+typedef struct {
+  fexmac_context* Context;
+  uint64_t RIP;
+  int Halted;
+} LifetimeArgs;
+static void* OneLifetime(void* Arg) {
+  LifetimeArgs* A = Arg;
+  fexmac_thread* T = CreateThreadAt(A->Context, A->RIP, 0);
+  A->Halted = Run(T).reason == FEXMAC_STOP_HALT;
+  fexmac_thread_destroy(T);
+  return NULL;
+}
+static void TestThreadLifetimesFlat(void) {
+  fexmac_install_fault_handlers();
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(0x4000);
+  Code[0] = 0xF4;
+  LifetimeArgs A = {Context, (uint64_t)(uintptr_t)Code, 0};
+  int Halted = 0;
+  uint64_t After1000 = 0;
+  const int Total = getenv("LIFETIMES") ? atoi(getenv("LIFETIMES")) : 200000;
+  for (int i = 0; i < Total; ++i) {
+    pthread_t H;
+    pthread_create(&H, NULL, OneLifetime, &A);
+    pthread_join(H, NULL);
+    Halted += A.Halted;
+    if (i == 999) {
+      After1000 = MappedBytes();
+    }
+  }
+  const uint64_t End = MappedBytes();
+  const double Growth = ((double)End - (double)After1000) / (double)(Total - 1000);
+  printf("    mapped after 1,000 lifetimes %.1f GB, after %d %.1f GB: %.1f bytes per lifetime\n", (double)After1000 / 1e9, Total,
+         (double)End / 1e9, Growth);
+  Check(Halted == Total, "%d of %d guest threads, each on its own host thread, ran", Halted, Total);
+  /* Flat: what remains grows in the allocator's span steps (128 to 256 MB, from the
+   * handles a context keeps, 8 bytes in its list plus a small allocation each, and
+   * fragmentation), not per lifetime: under 2 GB in all, where the leak was about 1 GB per
+   * lifetime (measured 1,073,758,208 bytes each before the fix). */
+  Check(End <= After1000 + 2000000000ull, "the mapped address space stayed flat (grew %.2f GB over %d lifetimes)",
+        ((double)End - (double)After1000) / 1e9, Total - 1000);
+  fexmac_context_destroy(Context);
+}
+
+static void TestThreadCreateLookupCacheFails(void) {
+  fexmac_install_fault_handlers();
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  uint8_t* Code = MapGuestMemory(0x4000);
+  Code[0] = 0xF4;
+  /* A first thread (it also makes the code buffer), then a creation whose lookup cache
+   * cannot be allocated, then one that can. */
+  fexmac_thread* First = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+  fexmac_testing_fail_lookup_caches(1);
+  fexmac_thread* Failed = NULL;
+  CheckResult(fexmac_thread_create(Context, &Failed), FEXMAC_ERROR_OUT_OF_MEMORY, "fexmac_thread_create with its lookup cache refused");
+  Check(Failed == NULL, "no thread handle returned");
+  fexmac_thread* Next = CreateThreadAt(Context, (uint64_t)(uintptr_t)Code, 0);
+  Check(Run(Next).reason == FEXMAC_STOP_HALT && Run(First).reason == FEXMAC_STOP_HALT, "the next creation and the first thread work");
+  fexmac_thread_destroy(Next);
+  fexmac_thread_destroy(First);
+  fexmac_context_destroy(Context);
+}
+
 #define OVERRUN_TEXT "fexmac: SIGBUS: write past the end of a code buffer, at address 0x"
 
 /* VECTORTSOSPLIT bits 4, 8 and 16 (16-byte vector accesses as two 8-byte halves: not
@@ -1099,6 +1185,8 @@ static const struct Subtest Subtests[] = {
   {"host-features-rcpc", TestRcpcFeatures, 0, NULL, NULL, 0},
   {"vector-lrcpc3-code", TestVectorLrcpc3Code, 0, NULL, NULL, 0},
   {"cas-fail-fence-code", TestCasFailFenceCode, 0, NULL, NULL, 0},
+  {"thread-lifetimes-flat", TestThreadLifetimesFlat, 0, NULL, NULL, 0},
+  {"thread-create-lookup-cache-fails", TestThreadCreateLookupCacheFails, 0, NULL, NULL, 0},
   {"vector-split16-testing-only", TestVectorSplit16TestingOnly, 0, NULL, "fexmac:", 0},
 };
 
