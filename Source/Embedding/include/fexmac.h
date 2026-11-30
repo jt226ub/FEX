@@ -843,9 +843,19 @@ typedef fexmac_host_call_action (*fexmac_host_fn)(fexmac_thread* thread, fexmac_
 
 /* Registers `address` (below 2^47, not 0) as a host-call point. FEXMAC_ERROR_BUSY if it
  * is already a point, in the span of a range, or in the library's reserved return page.
- * FEXMAC_ERROR_OUT_OF_MEMORY if the registry cannot get the memory it needs (nothing is
- * registered then; this, and FEXMAC_ERROR_OUT_OF_MEMORY from fexmac_host_call_add_range,
- * are new in round 5: before, the process ended).
+ * FEXMAC_ERROR_OUT_OF_MEMORY if the registry cannot get the memory a registration needs
+ * (nothing is registered then; new in round 5: before, the process ended).
+ * Not async-signal-safe (add, add_range and remove take locks): from a signal handler on a
+ * host thread that is running a guest thread (outside a host function or system call
+ * callback) they return FEXMAC_ERROR_BUSY; a signal handler on any other host thread, or
+ * one that interrupts a host function or callback on its way through one of these calls,
+ * must not call them (not detected; it can hang). From a host function or a system call
+ * callback they are allowed.
+ * GUEST-DRIVEN MEMORY: every distinct point the guest reaches gets a site made at its first
+ * translation (about 300 to 400 bytes, plus the point's translation), kept until the
+ * context is destroyed. A guest that calls tens of millions of distinct points of a large
+ * range can exhaust the process's memory, and the process then ends: there is no limit.
+ * Register ranges no larger than the import tables they stand for.
  * Register tables of imports as ONE range where they are evenly spaced, on pages that
  * hold no code. A range costs nothing per point until a point is first reached, apart
  * from 32 to 64 bytes for each 4K guest page holding one of its points (the registry's page

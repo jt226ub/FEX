@@ -264,11 +264,13 @@ private:
 
   std::map<uint64_t, Range> Ranges; // by first point; spans never overlap
   registry::PageFilter Pages;
-  fextl::vector<std::pair<uint64_t, uint64_t>> WideSpans;
+  // std::vector, not fextl::vector: its allocator throws std::bad_alloc, which Add turns into
+  // FEXMAC_ERROR_OUT_OF_MEMORY (fextl's returns null and the vector writes through it).
+  std::vector<std::pair<uint64_t, uint64_t>> WideSpans;
   std::mutex SiteMutex;
   registry::SiteSet<HostCallSite> Sites;       // inserted under SiteMutex, found without a lock
   std::map<uint64_t, HostCallSite*> SiteIndex; // SiteMutex: the sites in address order
-  fextl::vector<HostCallBinding*> Bindings;    // SiteMutex
+  std::vector<HostCallBinding*> Bindings;      // SiteMutex; std::vector: see WideSpans
   uint64_t ReturnAddress {};
   HostCallSite* ReturnSite {};
   std::atomic<bool> AnyFlag {};
