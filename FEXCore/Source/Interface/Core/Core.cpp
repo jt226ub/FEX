@@ -96,9 +96,13 @@ inline void AssertInvalidationLockHeld([[maybe_unused]] FEXCore::Utils::WritePri
 }
 } // namespace
 #define FEX_ASSERT_INVALIDATION_LOCKED() AssertInvalidationLockHeld(CodeInvalidationMutex)
+#define FEX_ASSERT_INVALIDATION_LOCKED_AFMT() AssertInvalidationLockHeld(CodeInvalidationMutex)
 #else
+// Upstream's forms, unchanged.
 #define FEX_ASSERT_INVALIDATION_LOCKED() \
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here")
+#define FEX_ASSERT_INVALIDATION_LOCKED_AFMT() \
+  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here")
 #endif
 
 namespace FEXCore::Context {
@@ -1472,13 +1476,13 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
 }
 
 void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {
-  FEX_ASSERT_INVALIDATION_LOCKED();
+  FEX_ASSERT_INVALIDATION_LOCKED_AFMT();
   ForceTSOValidRanges.Insert(ValidRanges);
   ForceTSOInstructions.merge(std::move(Instructions));
 }
 
 void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
-  FEX_ASSERT_INVALIDATION_LOCKED();
+  FEX_ASSERT_INVALIDATION_LOCKED_AFMT();
 
   ForceTSOValidRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
