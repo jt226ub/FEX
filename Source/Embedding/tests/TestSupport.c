@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "TestSupport.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -8,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 int Failures;
@@ -103,22 +106,66 @@ fexmac_stop Run(fexmac_thread* Thread) {
   return Stop;
 }
 
-/* Reads a child's standard error until it closes, echoing it indented. */
-static char* ReadAll(int Fd) {
+/* Waits for a subtest's child, reading its standard error (Fd, -1 for none) meanwhile, and
+ * kills it with SIGKILL from HERE once TimeoutSeconds + 10 have passed: the child's own
+ * alarm cannot be relied on, since a child that hangs may have SIGALRM blocked on every
+ * thread (the library blocks asynchronous signals while it holds its locks; round 5
+ * integration: a regression made mc-write-watch-installed hang for 16 minutes past its
+ * alarm). A child killed here is reported as SIGALRM, like one its alarm ended. */
+static char* WaitChild(pid_t Child, int Fd, unsigned TimeoutSeconds, int* Status) {
   size_t Size = 0, Capacity = 4096;
   char* Text = malloc(Capacity);
+  int Open = Fd >= 0;
+  if (Open) {
+    fcntl(Fd, F_SETFL, fcntl(Fd, F_GETFL) | O_NONBLOCK);
+  }
+  struct timespec Start;
+  clock_gettime(CLOCK_MONOTONIC, &Start);
+  int Killed = 0;
   for (;;) {
-    if (Size + 1024 + 1 > Capacity) {
-      Capacity *= 2;
-      Text = realloc(Text, Capacity);
+    while (Open) {
+      if (Size + 1024 + 1 > Capacity) {
+        Capacity *= 2;
+        Text = realloc(Text, Capacity);
+      }
+      const ssize_t Got = read(Fd, Text + Size, 1024);
+      if (Got > 0) {
+        Size += (size_t)Got;
+      } else {
+        Open = Got < 0 && errno == EAGAIN;
+        break;
+      }
     }
-    const ssize_t Got = read(Fd, Text + Size, 1024);
-    if (Got <= 0) {
+    const pid_t Done = waitpid(Child, Status, WNOHANG);
+    if (Done == Child) {
       break;
     }
-    Size += (size_t)Got;
+    struct timespec Now;
+    clock_gettime(CLOCK_MONOTONIC, &Now);
+    if (!Killed && Now.tv_sec - Start.tv_sec > (time_t)TimeoutSeconds + 10) {
+      kill(Child, SIGKILL);
+      Killed = 1;
+    }
+    usleep(20000);
+  }
+  if (Fd >= 0) {
+    fcntl(Fd, F_SETFL, fcntl(Fd, F_GETFL) & ~O_NONBLOCK);
+    for (;;) {
+      if (Size + 1024 + 1 > Capacity) {
+        Capacity *= 2;
+        Text = realloc(Text, Capacity);
+      }
+      const ssize_t Got = read(Fd, Text + Size, 1024);
+      if (Got <= 0) {
+        break;
+      }
+      Size += (size_t)Got;
+    }
   }
   Text[Size] = '\0';
+  if (Killed && WIFSIGNALED(*Status) && WTERMSIG(*Status) == SIGKILL) {
+    *Status = SIGALRM; /* reported as a hang */
+  }
   return Text;
 }
 
@@ -177,8 +224,30 @@ int RunSubtests(int argc, char** argv, const struct Subtest* Subtests, size_t Co
   if (argc > 1) {
     for (size_t i = 0; i < Count; ++i) {
       if (strcmp(argv[1], Subtests[i].Name) == 0) {
-        Subtests[i].Run();
-        return Failures ? 1 : 0;
+        /* FEXMAC_TEST_IN_PROCESS=1 runs it in this process (no timeout); otherwise in a child
+         * with the same timeout as a full run, its output passed straight through. */
+        if (getenv("FEXMAC_TEST_IN_PROCESS")) {
+          Subtests[i].Run();
+          return Failures ? 1 : 0;
+        }
+        fflush(stdout);
+        const pid_t Child = fork();
+        if (Child == 0) {
+          alarm(TimeoutSeconds);
+          Subtests[i].Run();
+          fflush(stdout);
+          _exit(Failures ? 1 : 0);
+        }
+        int Status = 0;
+        free(WaitChild(Child, -1, TimeoutSeconds, &Status));
+        if (WIFSIGNALED(Status) && WTERMSIG(Status) == SIGALRM) {
+          printf("  FAIL: hung, killed after %u seconds\n", TimeoutSeconds);
+          return 1;
+        }
+        if (WIFSIGNALED(Status)) {
+          return 128 + WTERMSIG(Status);
+        }
+        return WIFEXITED(Status) ? WEXITSTATUS(Status) : 1;
       }
     }
     fprintf(stderr, "unknown subtest %s\n", argv[1]);
@@ -206,10 +275,9 @@ int RunSubtests(int argc, char** argv, const struct Subtest* Subtests, size_t Co
       _exit(Failures ? 1 : 0);
     }
     close(Pipe[1]);
-    char* Errors = ReadAll(Pipe[0]);
-    close(Pipe[0]);
     int Status = 0;
-    waitpid(Child, &Status, 0);
+    char* Errors = WaitChild(Child, Pipe[0], TimeoutSeconds, &Status);
+    close(Pipe[0]);
 
     for (char* Line = Errors; *Line;) {
       char* End = strchr(Line, '\n');

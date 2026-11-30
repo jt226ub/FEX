@@ -1501,7 +1501,11 @@ FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontex
  * not enough either: Apple silicon reports an alignment fault of a misaligned atomic that
  * writes as a read, and an atomic on an inaccessible page as a read. Async-signal-safe;
  * the library recorded the faulting instruction's kind when it handed the fault over
- * (the context's pc is its resume point by then). Since 2.4. */
+ * (the context's pc is its resume point by then). Since 2.4.
+ * A fault the library does not claim may carry a pc inside a back-patch stub (a short piece
+ * of translated code outside any block that a misaligned ordered access runs through once
+ * it has faulted; round 5): an embedder that inspects the pc must not assume it lies in a
+ * translated block. */
 FEXMAC_EXPORT int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext);
 
 #ifdef __cplusplus

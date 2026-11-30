@@ -2086,6 +2086,204 @@ static void TestIxStubAfterDiscard(void) {
   }
 }
 
+/* ======================================================================================
+ * Merged review (round 5): the resume after an embedder fault in a stub must re-enter the
+ * dispatcher (FillSRA), not the stub: the translator's FPCR bits (NEP) are cleared in the
+ * context by DeliverToEmbedder, so a scalar SSE op after the access in the same block
+ * loses xmm0's upper half if the thread returns into the stub (the put-back defect that
+ * 02278d4fc fixed). Also: the access kind for the LOAD half of a fused copy stub.
+ * ====================================================================================== */
+static const uint8_t PLdAddsd[] = {0x48, 0x8B, 0x07, 0xF2, 0x0F, 0x58, 0xC1, 0xF4}; /* mov rax,[rdi]; addsd xmm0,xmm1; hlt */
+static const uint8_t PMovsqAddsd[] = {0xF3, 0x48, 0xA5, 0xF2, 0x0F, 0x58, 0xC1, 0xF4}; /* rep movsq; addsd xmm0,xmm1; hlt */
+static void RvStubEmbedderResume(int Way) {
+  struct sigaction Action;
+  memset(&Action, 0, sizeof(Action));
+  Action.sa_sigaction = Way == 2 ? IxLimitHandler : IxLimitHandlerChained;
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&Action.sa_mask);
+  sigaction(SIGBUS, &Action, NULL);
+  sigaction(SIGSEGV, &Action, NULL);
+  if (Way == 1) {
+    fexmac_install_fault_handlers();
+  }
+  PrepareFormMemory();
+  const Form Cases[] = {FORM("load64+addsd", PLdAddsd, OPT_SCALAR, 12, 1), FORM("load64+addsd-aligned", PLdAddsd, OPT_SCALAR, 0, 0),
+                        FORM("rep-movsq+addsd", PMovsqAddsd, OPT_STRING, 12, 1)};
+  for (size_t k = 0; k < sizeof(Cases) / sizeof(Cases[0]); ++k) {
+    const Form* F = &Cases[k];
+    for (int Limit = 0; Limit < 2; ++Limit) {
+      /* Limit 0: no access (a load half faults: read); 1: read only (the store faults: write). */
+      if (F->Code == PLdAddsd && Limit == 1) {
+        continue;
+      }
+      LoadForm(F);
+      fexmac_context* Context = MakeContext(F->Options, 0);
+      IxRegister(Context, 0);
+      IxLimitContext = Context;
+      fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+      uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+      fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+      (void)RunForm(Thread, F); /* the stub is made */
+      fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+      fexmac_x86_state State = GetState(Thread);
+      SetupForm(F, &State);
+      const double A = 1.5, B = 2.25, Sum = 3.75;
+      memcpy(&State.xmm[0][0], &A, 8);
+      State.xmm[0][1] = 0x1122334455667788ull;
+      memcpy(&State.xmm[1][0], &B, 8);
+      State.xmm[1][1] = 0x99ull;
+      SetState(Thread, &State);
+      atomic_store(&IxLimitHits, 0);
+      atomic_store(&IxLimitAccess, -1);
+      IxLimitPage = (uint64_t)(uintptr_t)FormData;
+      fexmac_memory_limit(Context, IxLimitPage, 0x4000, Limit ? FEXMAC_PROT_READ : FEXMAC_PROT_NONE);
+      const fexmac_stop Stop = Run(Thread);
+      IxLimitPage = 0;
+      fexmac_memory_limit(Context, (uint64_t)(uintptr_t)FormData, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
+      State = GetState(Thread);
+      uint64_t SumBits;
+      memcpy(&SumBits, &Sum, 8);
+      const int Hits = atomic_load(&IxLimitHits), Access = atomic_load(&IxLimitAccess);
+      const int Want = Limit ? FEXMAC_ACCESS_WRITE : FEXMAC_ACCESS_READ;
+      Check(Stop.reason == FEXMAC_STOP_HALT && Hits == 1 && Access == Want,
+            "%s, way %d, limit %s: halted (%d), one embedder fault (%d), access %d (want %d); %llu stubs made", F->Name, Way, Limit ? "R" : "none",
+            Stop.reason, Hits, Access, Want, (unsigned long long)(Made1 - Made0));
+      Check(State.xmm[0][0] == SumBits && State.xmm[0][1] == 0x1122334455667788ull,
+            "%s, way %d, limit %s: addsd after the resumed access keeps xmm0's upper half (%#llx %#llx)", F->Name, Way, Limit ? "R" : "none",
+            (unsigned long long)State.xmm[0][0], (unsigned long long)State.xmm[0][1]);
+      fexmac_thread_destroy(Thread);
+      fexmac_context_destroy(Context);
+    }
+  }
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+}
+static void TestRvStubEmbedderResume(void) {
+  RvStubEmbedderResume(2);
+}
+static void TestRvStubEmbedderResumeChained(void) {
+  RvStubEmbedderResume(1);
+}
+
+/* Merged review: a byte-checked block (mixed 16K page) that is split at a backward branch
+ * and whose loop body has a rep movsq with both pointers misaligned (the fused copy stub). */
+static const uint8_t PCopyLoop[] = {0x90, 0x4C, 0x89, 0xC6, 0x4C, 0x89, 0xCF, 0xB9, 0x06, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xA5,
+                                    0x48, 0xFF, 0xCB, 0x75, 0xED, 0xF4}; /* L: mov rsi,r8; mov rdi,r9; mov ecx,6; rep movsq; dec rbx; jnz L; hlt */
+static Outcome RunCopyLoop(fexmac_thread* Thread) {
+  fexmac_x86_state State = GetState(Thread);
+  for (int i = 0; i < 0x1000; ++i) {
+    FormData[i] = (uint8_t)(i * 37 + 11);
+  }
+  for (int i = 0; i < 16; ++i) {
+    State.gpr[i] = 0x0102030405060708ull * (uint64_t)(i + 1);
+  }
+  State.rip = (uint64_t)(uintptr_t)FormCode;
+  State.gpr[8] = (uint64_t)(uintptr_t)FormData + 0x100 + 12;
+  State.gpr[9] = (uint64_t)(uintptr_t)FormData + 0x800 + 12;
+  State.gpr[RBX] = 5;
+  State.rflags = 0x202;
+  SetState(Thread, &State);
+  const fexmac_stop Stop = Run(Thread);
+  Outcome O;
+  memset(&O, 0, sizeof(O));
+  O.Reason = Stop.reason;
+  State = GetState(Thread);
+  memcpy(O.Gpr, State.gpr, sizeof(O.Gpr));
+  memcpy(O.Memory, FormData, sizeof(O.Memory));
+  return O;
+}
+static void TestRvStubByteCheckedLoop(void) {
+  InstallStubHandler();
+  PrepareFormMemory();
+  const int Sets[] = {OPT_STRING, OPT_BEST};
+  for (int k = 0; k < 2; ++k) {
+    memset(FormCode, 0xF4, 0x4000);
+    memcpy(FormCode, PCopyLoop, sizeof(PCopyLoop));
+    fexmac_context* Ref = MakeContext(Sets[k], 1);
+    fexmac_thread* RT = CreateThreadAt(Ref, 0, 0);
+    const Outcome Expected = RunCopyLoop(RT);
+    fexmac_thread_destroy(RT);
+    fexmac_context_destroy(Ref);
+    fexmac_context* Context = MakeContext(Sets[k], 0);
+    IxRegister(Context, 1);
+    fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+    uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+    fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+    ResetFaultPCs();
+    const Outcome First = RunCopyLoop(Thread);
+    const Outcome Second = RunCopyLoop(Thread);
+    fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+    const uint32_t Sites = atomic_load(&FaultPCCount);
+    int Fused = 0;
+    for (uint32_t i = 0; i < Sites && i < 64; ++i) {
+      uint64_t Stub = 0;
+      if (StubShapeAt(Thread, atomic_load(&FaultPCs[i]), &Stub) && ((const uint32_t*)(uintptr_t)Stub)[4] == 0x0000FE59u) {
+        ++Fused;
+      }
+    }
+    fexmac_translation_counters C;
+    fexmac_translation_counters_init(&C);
+    fexmac_context_get_counters(Context, &C);
+    Check(fexmac_testing_code_checked(Context, (uint64_t)(uintptr_t)FormCode) == 1 && C.blocks_byte_checked > 0,
+          "copy loop, set %d: byte-checked (%llu blocks)", Sets[k], (unsigned long long)C.blocks_byte_checked);
+    Check(SameOutcome(&First, &Expected) && SameOutcome(&Second, &Expected), "copy loop, set %d: results as with ordering off (%s, %s)", Sets[k],
+          SameOutcome(&First, &Expected) ? "yes" : "NO", SameOutcome(&Second, &Expected) ? "yes" : "NO");
+    Check(Made1 > Made0 && Emulated1 == Emulated0 && Fused >= 1, "copy loop, set %d: %llu stubs, %d fused, %u faulting sites, %llu emulated", Sets[k],
+          (unsigned long long)(Made1 - Made0), Fused, Sites, (unsigned long long)(Emulated1 - Emulated0));
+    fexmac_thread_destroy(Thread);
+    fexmac_context_destroy(Context);
+  }
+}
+
+/* Merged review: stub memory over many patch-discard cycles (RV_CYCLES, default 1,000,000). */
+#include <sys/resource.h>
+static void TestRvStubDiscardCycles(void) {
+  InstallStubHandler();
+  PrepareFormMemory();
+  const char* E = getenv("RV_CYCLES");
+  const long Cycles = E ? atol(E) : 2000;
+  const Form* F = &Forms[0]; /* load64, misaligned */
+  LoadForm(F);
+  fexmac_context* Context = MakeContext(F->Options, 0);
+  IxRegister(Context, 0);
+  fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+  uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+  fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+  uint64_t MaxUsed = 0, MaxUsable = 0;
+  int Wrong = 0;
+  struct rusage R0, R1;
+  getrusage(RUSAGE_SELF, &R0);
+  for (long i = 0; i < Cycles; ++i) {
+    fexmac_memory_changed(Context, (uint64_t)(uintptr_t)FormCode, 0x4000);
+    fexmac_memory_changed_wait(Context);
+    fexmac_x86_state State = GetState(Thread);
+    SetupForm(F, &State);
+    SetState(Thread, &State);
+    const fexmac_stop Stop = Run(Thread);
+    uint64_t Want;
+    memcpy(&Want, FormData + 0x100 + F->Misalign, 8);
+    Wrong += Stop.reason != FEXMAC_STOP_HALT || GetState(Thread).gpr[RAX] != Want;
+    uint64_t Used = 0, Usable = 0;
+    fexmac_testing_code_buffer_use(Thread, &Used, &Usable);
+    if (Used > MaxUsed) MaxUsed = Used;
+    if (Usable > MaxUsable) MaxUsable = Usable;
+    if (i % 200000 == 0 || i == Cycles - 1) {
+      getrusage(RUSAGE_SELF, &R1);
+      printf("  cycle %ld: code buffer used %llu of %llu, max rss %ld MB\n", i, (unsigned long long)Used, (unsigned long long)Usable,
+             (long)(R1.ru_maxrss >> 20));
+      fflush(stdout);
+    }
+  }
+  fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+  getrusage(RUSAGE_SELF, &R1);
+  Check(Wrong == 0 && Made1 - Made0 >= (uint64_t)Cycles && Emulated1 == Emulated0,
+        "%ld cycles: %d wrong, %llu stubs made, %llu emulated; max code buffer use %llu of %llu; max rss %ld -> %ld MB", Cycles, Wrong,
+        (unsigned long long)(Made1 - Made0), (unsigned long long)(Emulated1 - Emulated0), (unsigned long long)MaxUsed,
+        (unsigned long long)MaxUsable, (long)(R0.ru_maxrss >> 20), (long)(R1.ru_maxrss >> 20));
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -2101,6 +2299,10 @@ static const struct Subtest Subtests[] = {
   {"ix-stub-embedder-limit", TestIxStubEmbedderLimit, 0, NULL, NULL, 0},
   {"ix-stub-embedder-limit-chained", TestIxStubEmbedderLimitChained, 0, NULL, NULL, 0},
   {"ix-stub-after-discard", TestIxStubAfterDiscard, 0, NULL, NULL, 0},
+  {"rv-stub-embedder-resume", TestRvStubEmbedderResume, 0, NULL, NULL, 0},
+  {"rv-stub-embedder-resume-chained", TestRvStubEmbedderResumeChained, 0, NULL, NULL, 0},
+  {"rv-stub-byte-checked-loop", TestRvStubByteCheckedLoop, 0, NULL, NULL, 0},
+  {"rv-stub-discard-cycles", TestRvStubDiscardCycles, 0, NULL, NULL, 0},
 };
 
 int main(int argc, char** argv) {

@@ -715,6 +715,11 @@ or a library it does not control. The design and what each case did before is in
 | `fexmac_memory_limit(context, address, size, max_prot)` | any thread, **async-signal-safe** | the embedder's limit on the host protection of these 16K host pages of registered guest memory: `READ|WRITE` lifts it, `READ` (write-watch), `NONE`; `EXEC` ignored. The library does the `mprotect`; on return every mapped page is within the limit | `OK`; `INVALID_ARGUMENT` (not 16K-aligned, unknown bits, or a page never registered: nothing changed); `INVALID_HANDLE`; `OUT_OF_MEMORY` (no table, nothing changed); `UNSUPPORTED` (part of the range is not mapped on the host: the limit is recorded for every page and applied to every mapped one) |
 | `fexmac_fault_access(signal, info, ucontext)` (2.4, round 5) | in a fault handler, **async-signal-safe** | for a fault `fexmac_handle_fault` left to the embedder: `FEXMAC_ACCESS_WRITE` or `_READ` from the host instruction that faulted (atomics and stores write, `clflush` reads; the hardware syndrome says "read" for a misaligned atomic's alignment fault and for an atomic on an inaccessible page). Limits (second review, E6): a non-atomic read-modify-write on a no-access page is `READ` (its load faults first); a crossing access the library emulates returns 0; so do faults in host code inside fexmac calls | the access kind, or 0 |
 
+A fault the library does not claim may carry a pc inside a back-patch stub: a short piece of
+translated code outside any block, which a misaligned ordered access runs through once it has
+faulted (round 5, 1a). An embedder that inspects the pc of a fault it is handed must not assume
+it lies in a translated block.
+
 `FEXMAC_FAULT_HOST_REFUSED` in `fexmac_stop.reserved` of a `FEXMAC_STOP_GUEST_FAULT`: the
 guest's registration allows the access, the host refused it (signal `SIGBUS`,
 `BUS_ADRERR`, `FEXMAC_PF_PRESENT`, as before; the flag is new).

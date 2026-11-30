@@ -104,7 +104,10 @@ non-Apple check and `--check-docs` pass. Interface 2.3. Logs: the umbrella's rou
   pages, stopping a thread from another thread at a safe point, and guest page faults
   delivered as stops with the guest state reconstructed, each tested through the C
   interface as built and hardened. See "Fault handling for an embedder" below.
-- **Linux is unaffected, and this is checked on every push** to `main` and `macos/**`.
+- **Linux was unaffected when last checked** (the fork's GitHub Actions are off since round 5
+  and the fork is to be retired, so the hosted jobs no longer run on push; Linux is advisory,
+  `Scripts/macos_check_nonapple.sh` is the check that still runs, by hand and in the
+  physical-Mac job).
   A hosted arm64 Ubuntu job builds the core-only configuration and the whole ordinary
   Linux build, and runs upstream's 64-bit instruction tests and unit tests there, on the
   port and on the upstream commit it is based on: identical results, 0 tests differ (run
@@ -1593,12 +1596,12 @@ fixed. All actions in this repository's workflows are pinned to full commits.
 
 Where each test runs and its result on the last full check (all on `macos/v1` at
 `3b12faa03`): **hosted Mac** is this repository's `macos_core.yml` on GitHub's virtual Mac
-(run 46083525991, on every push to `main` or `macos/**`); **physical Mac** is the
+(run 46083525991; it ran on every push to `main` or `macos/**` until the fork's Actions were turned off); **physical Mac** is the
 umbrella repository's `physical_mac.yml` on the M4 at full level (run 46083556911, started
 by push or by hand, not on every push; every step that ran passed; Soak level: run once in the job, supervised, on 28 November 2026 (run 46154068943, FEX `macos/v1` `7d859d8b3`): every step that ran passed, including the three soaks (on, off, scalar; default-toolchain leg, hardened copy only; the Xcode leg does not soak).), "both" meaning as built and as signed for the
 hardened runtime, on the default toolchain and, only where marked "also Xcode leg", the Xcode 26.5 leg;
-**Linux** is this repository's `linux_core_arm64.yml` (run 46083526078, on every push to
-`main` or `macos/**`). The port's own tools and `fexmac` are Apple-only by design and are
+**Linux** is this repository's `linux_core_arm64.yml` (run 46083526078; it ran on every push
+to `main` or `macos/**` until the fork's Actions were turned off). The port's own tools and `fexmac` are Apple-only by design and are
 not built on Linux.
 
 | Test | What it does | Hosted Mac | Physical Mac (M4) |
@@ -2396,6 +2399,10 @@ Round 5 integration (none of these is a correctness defect):
   to tens of seconds (`R1B_CHURN=4 fexmac_review1b_test lifetimes 100`: 2 of 4 runs did
   not finish 100 lifetimes in 30 s, `r5-logs/integration/merge3/`); with 20 µs between
   changes, 2,000 lifetimes in under a second. The locking is round 4's. Not changed.
+- **Every `fexmac_memory_changed` walks every thread handle the context ever had** (the
+  merged review of round 5): handles are kept until the context is destroyed, so an
+  embedder that creates and destroys many guest threads pays more per announcement as the
+  context ages. Not measured.
 - **ThreadSanitizer reports a race inside the allocator** (rpmalloc's
   `span_deallocate_block`, when a code buffer's map is freed on another thread) in
   `fexmac_registry_test rs-churn` and `rs-memory-churn`; the same report appears on the
