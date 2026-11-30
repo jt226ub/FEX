@@ -78,6 +78,20 @@ programs signed with a Team ID. See "The library and how to link it" in the refe
    fexmac_memory_protect(ctx, fault_address & ~0xFFFull, 0x1000,
                          FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_ALLOW_UNENFORCED);
    ```
+
+   **Lay out guest code on 16K host pages of its own** (speed, not correctness). By
+   default the library detects self-modifying code by write-protecting translated code
+   (`SMCCHECKS mtrack`). Code on a 16K host page that also holds memory the guest may
+   write (a 4K-aligned image whose code segment ends in the same host page where its data
+   begins, or code registered read-write-execute next to data) cannot be protected
+   without catching the data stores too: read-execute code there checks its bytes before
+   every instruction, and read-write-execute code moves to byte checks at the first store
+   once a second guest thread exists. Byte-checked code runs much slower (the port status
+   document has the figures for the benchmark guest). So: load images with 16K-aligned
+   segments (relink with `-Wl,-segalign,0x4000`, or place each segment on its own 16K
+   pages), register code read-execute where the guest does not write it, and keep a
+   guest's own JIT buffers on pages that hold nothing else. `fexmac_context_get_counters`
+   reports `blocks_byte_checked`: zero means the layout costs nothing.
 4. **Create a thread** on each host thread that will run guest code:
    `fexmac_thread_create`. Fill a `fexmac_x86_state` (instruction pointer, stack pointer,
    registers, `fs`/`gs` base) and apply it with `fexmac_thread_set_state`.

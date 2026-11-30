@@ -460,13 +460,45 @@ What the figures mean for an embedder:
   stale code when a thread writes its own code (the defect this round fixed); write
   protection with several threads cannot tell a data store from a code store on the same
   host page (protection is per 16K page and per process), and completing the store needs
-  the page writable for every thread. Pages no thread writes keep full speed with any
-  number of threads (`mc-hook-smc-only-written-pages`; translation of RWX code on eight
-  threads 0.99 of `macos/v1`).
+  the page writable for every thread.
+
+**A well-laid-out guest: 16K-aligned segments** (`--guest-align 16k`, the same kernels
+and checksums; `FEXCoreBench` reports 0 code writes and 0 byte-checked translations in
+every configuration, and the script fails the run otherwise). This branch, headline (15
+kernels, scalar ordering) relative to Rosetta 2 and relative to `SMCCHECKS none` in the
+same launches, 95% intervals over the launches (`r5-logs/1b/align2/comparison.txt`; load
+average 17 to 20 throughout, not an idle machine; Efficiency-core rows from one run each):
+
+| guest, cores | configuration | / Rosetta 2 | / `none` |
+|---|---|---|---|
+| 16K, fast cores (10 launches) | `SMCCHECKS none`, code R+X | 0.933 +- 0.044 | 1 |
+| | library default `mtrack`, code R+X | 0.932 +- 0.040 | 1.003 +- 0.055 |
+| | `mtrack`, code RWX | 0.920 +- 0.055 | 0.991 +- 0.070 |
+| | `mtrack`, code RWX, idle second thread | 0.949 +- 0.062 | 1.021 +- 0.072 |
+| 4K, fast cores (10 launches) | `SMCCHECKS none`, code R+X | 0.928 +- 0.015 | 1 |
+| | library default `mtrack`, code R+X | 1.470 +- 0.041 | 1.585 +- 0.034 |
+| | `mtrack`, code RWX | 1.065 +- 0.040 | 1.148 +- 0.032 |
+| | `mtrack`, code RWX, idle second thread | 1.459 +- 0.061 | 1.573 +- 0.058 |
+| 16K, Efficiency cores (5 launches) | `SMCCHECKS none`, code R+X | 0.818 +- 0.080 | 1 |
+| | library default `mtrack`, code R+X | 0.800 +- 0.057 | 0.981 +- 0.052 |
+| | `mtrack`, code RWX | 0.805 +- 0.067 | 0.986 +- 0.051 |
+| | `mtrack`, code RWX, idle second thread | 0.830 +- 0.065 | 1.018 +- 0.055 |
+| 4K, Efficiency cores (5 launches) | `SMCCHECKS none`, code R+X | 0.988 +- 0.426 | 1 |
+| | library default `mtrack`, code R+X | 2.107 +- 1.326 | 2.014 +- 0.421 |
+| | `mtrack`, code RWX | 0.933 +- 0.033 | 1.071 +- 0.283 |
+| | `mtrack`, code RWX, idle second thread | 1.324 +- 0.102 | 1.520 +- 0.424 |
+
+So for a 16K-aligned guest the library's default costs nothing measurable against
+detection off, with code R+X or RWX and with a second thread (a first, noisier set at a
+rising load of 10 to 23 showed 1.12 +- 0.15 for the default; the paired set above, with
+more launches, 1.003 +- 0.055). The thread kernels (in no mean) run with their second
+threads in every configuration; their spread is large, as always (`r5-logs/1b/align2/
+comparison.txt` lists them). For a 4K-aligned guest the default costs about 1.5 to 1.6
+times on fast cores, from the mixed host page (R+X) or from its conversion once a second
+thread exists (RWX).
 - So: put code on 16K host pages of its own (16K-aligned segments, or at least no data on
   a code segment's host pages). Then R+X code is neither write-protected nor checked, and
   RWX code is write-protected and never moved unless the guest really writes its code.
-  (Not measured with the benchmark, whose segments are 4K-aligned.)
 
 ## x86 memory ordering between threads
 

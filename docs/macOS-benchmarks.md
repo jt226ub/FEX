@@ -255,6 +255,36 @@ off, where blocks are short and every system call return is a new entry.
 `FEXCoreBench` registers the image's executable segments with `fexmac_memory_map`
 in every configuration.
 
+**Self-modifying-code detection and the guest's layout** (round 5). From round 4's
+package D until round 5 `FEXCoreBench` stated `SMCCHECKS none` for every configuration
+unless told otherwise (said only in a source comment and that commit's message), so every
+figure in the blocks measured until then, the round 4 FINAL headline included, was taken
+with self-modifying-code detection OFF. That is not what an embedder gets: the library's
+default with registered memory is `mtrack`, write protection of translated code. Now
+every configuration runs at the library's default unless it says otherwise, and the
+generated blocks state each configuration's setting and the guest's layout.
+`tso_scalar_smcnone` keeps the old setting for comparison; `tso_scalar_rwx` registers the
+code read-write-execute (`--code-rwx`) and `tso_scalar_rwx2` also creates a second guest
+thread handle that never runs (`--extra-thread`).
+
+The layout matters. Linked as the linker does by default, the guest's segments are 4K
+aligned and its code segment's last 16K host page also holds the start of its data
+segment; host pages are 16K on Apple silicon, so the code on that page shares it with
+writable memory. Under `mtrack` such code checks its bytes before every instruction
+(round 4: a store to the data there would otherwise change the code unseen), and this
+benchmark's hot code is on that page. Registered RWX, the same page is write-protected
+instead and every data store to it is a code write; with a second guest thread the
+first such store moves the page to byte checks for good (round 5: write protection with
+several threads cannot tell a data store from a code store on one host page).
+`--guest-align 16k` links the guest with 16K-aligned segments: no host page holds both
+code and writable data, no translation is byte-checked and no store is a code write
+(the script fails the run otherwise, from `FEXCoreBench`'s counters). The default stays
+`4k` for continuity until the owner decides. What each costs: the port status document,
+"Headline figures and the self-modifying-code default". Advice to embedders: lay guest
+images out with 16K-aligned segments, register code read-execute where the guest does not
+write it, and expect code that the guest does write, or that shares a 16K host page with
+memory the guest writes, to run byte-checked once a second guest thread exists.
+
 ### Results
 
 <!-- bench-results:begin -->
