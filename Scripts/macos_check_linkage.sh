@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# Checks a macOS build of the core for dependencies the hardened runtime would refuse.
+# Checks a macOS build of the core for dependencies the hardened runtime would refuse, and
+# that every binary's minimum macOS version is at most 26.0.
 #
 #     Scripts/macos_check_linkage.sh build
 #
@@ -46,6 +47,19 @@ for f in "${files[@]}"; do
   elif printf '%s\n' "$deps" | grep -v -E "$allowed"; then
     echo "unexpected dependency in $f (above)"
     bad=1
+  fi
+  # The minimum macOS version (support policy, round 5: macOS 26.0 and later). A binary
+  # whose minimum is higher would not load on macOS 26; one with none is suspicious too.
+  # MACOS_MINIMUM overrides the expected value.
+  minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+  if [ -z "$minos" ]; then
+    echo "no LC_BUILD_VERSION minimum in $f"
+    bad=1
+  elif [ "$(printf '%s\n%s\n' "$minos" "${MACOS_MINIMUM:-26.0}" | sort -V | tail -1)" != "${MACOS_MINIMUM:-26.0}" ]; then
+    echo "minimum macOS $minos in $f: above ${MACOS_MINIMUM:-26.0} (it would not load there)"
+    bad=1
+  else
+    echo "minimum macOS $minos"
   fi
 done
 

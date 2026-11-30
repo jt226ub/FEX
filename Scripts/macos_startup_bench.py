@@ -208,7 +208,7 @@ def build_guest(out, functions, per_file, seed, jobs):
     subprocess.run(["clang", *X86, "-nostdlib", "-static", "-e", "_guest_start", "-Wl,-image_base,0x%x" % GUEST_BASE,
                     "-Wl,-no_pie", *objs86, "-o", macho], check=True)
     native_main = os.path.join(gdir, "native_main.c")
-    subprocess.run(["clang", "-O2", "-std=c11", *objsarm, native_main, "-o", os.path.join(gdir, "guest-native")], check=True)
+    subprocess.run(["clang", "-target", "arm64-apple-macos11", "-O2", "-std=c11", *objsarm, native_main, "-o", os.path.join(gdir, "guest-native")], check=True)
     image, entry, segs = macho_flatten(macho, GUEST_BASE)
     with open(os.path.join(gdir, "guest.bin"), "wb") as handle:
         handle.write(image)

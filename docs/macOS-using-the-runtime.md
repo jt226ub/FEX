@@ -17,8 +17,13 @@ console or any game.
 
 ## What you need
 
-- An Apple silicon Mac with Xcode command line tools, CMake and Ninja. The runtime has
-  been tested on macOS 26 and 27; `docs/macOS-port-status.md` says on which machines.
+- An Apple silicon Mac with Xcode command line tools, CMake and Ninja. **Built for macOS
+  26.0 and later; run by the project only on macOS 27 (no machine with macOS 26).** The
+  build sets `CMAKE_OSX_DEPLOYMENT_TARGET` to 26.0 unless you give another value, rejects
+  any use of a newer interface without an availability check
+  (`-Werror=unguarded-availability(-new)`), and `Scripts/macos_check_linkage.sh` fails if a
+  binary's minimum is above 26.0. Nothing the port uses today is newer than macOS 26.0.
+  `docs/macOS-port-status.md` says on which machines it was tested.
 - If your program uses the hardened runtime (anything distributed outside the App Store
   does), the entitlement `com.apple.security.cs.allow-jit`
   (`Data/macOS/jit.entitlements`). No other entitlement is needed.

@@ -17,6 +17,12 @@ Related documents:
 
 ## Where it stands
 
+**Supported systems:** built for macOS 26.0 and later; run by the project only on macOS 27
+(no machine with macOS 26). Every binary's minimum is 26.0 (`CMAKE_OSX_DEPLOYMENT_TARGET`,
+checked by `Scripts/macos_check_linkage.sh`); builds with the command line tools' SDK 27.2,
+Xcode 26.5 and Xcode 27.2 compile with no unguarded use of an interface newer than 26.0
+(none is used), and no binary has a weak import (round 5).
+
 Branches: the port is on this fork's `main` and on `macos/v1`, the integration branch for
 further work (`main` is no longer a mirror of upstream; see `CLAUDE.md`). The 1.0 exit
 criteria, criterion by criterion with evidence and limits: "Result" in
