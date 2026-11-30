@@ -993,6 +993,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         if (HadDispatchError && TotalInstructions == 0) {
           // Couldn't handle any instruction in op dispatcher
           Thread->OpDispatcher->DelayedDisownBuffer();
+#ifdef __APPLE__
+          // The decoder's buffer too: on macOS this is a clean stop the thread survives
+          // (an unsupported instruction), after which CompileCode checks both are disowned
+          // (an assertion build stops there: "ThreadPoolAllocator should have been disowned").
+          Thread->FrontendDecoder->DelayedDisownBuffer();
+#endif
           return {std::nullopt, 0, 0, 0, 0};
         }
 
