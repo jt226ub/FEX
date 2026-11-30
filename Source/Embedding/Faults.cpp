@@ -163,12 +163,22 @@ namespace {
   //    stale. A fault while it is non-zero is a fault inside the library's handler.
   //    Non-zero also diverts logging away from the log callback.
   //  - EmulatingKey: see HandleMisalignedAtomic.
+  //  - ResolvedSegvKey, ResolvedSegvCountKey: see SegvOnMappedAddress.
+  //  - PendingSentKey: sent SIGSEGV (bit 0) and SIGBUS (bit 1) that arrived while this
+  //    thread was inside the library's own fault handling, raised again when it leaves
+  //    (LibraryHandler, LeaveOwnCode).
   pthread_key_t OwnDepthKey;
   pthread_key_t EmulatingKey;
+  pthread_key_t ResolvedSegvKey;
+  pthread_key_t ResolvedSegvCountKey;
+  pthread_key_t PendingSentKey;
   pthread_once_t KeysOnce = PTHREAD_ONCE_INIT;
   void CreateKeys() {
     pthread_key_create(&OwnDepthKey, nullptr);
     pthread_key_create(&EmulatingKey, nullptr);
+    pthread_key_create(&ResolvedSegvKey, nullptr);
+    pthread_key_create(&ResolvedSegvCountKey, nullptr);
+    pthread_key_create(&PendingSentKey, nullptr);
   }
 
 #ifdef FEXMAC_TESTING
@@ -1296,7 +1306,92 @@ namespace {
     return true;
   }
 
-  bool IsSentSignal(const siginfo_t* Info, const ucontext_t* Context) {
+  // A SIGSEGV whose context says "abort at FAR, si_addr == FAR, FAR != 0" at an address
+  // that is MAPPED cannot be a real fault (round 5 gate, sent-signal.md). macOS raises
+  // SIGSEGV only for an address with no mapping at all; every fault on a mapped page is a
+  // SIGBUS, whatever refused it: PROT_NONE, a missing write or execute permission, a
+  // reserved region, a guard page, MAP_JIT write protection, a read past the end of a mapped
+  // file (measured on the M6, macOS 27.2, as built and hardened: sigprobe/kinds.c). But a
+  // signal sent from another thread that the kernel delivers as the thread returns from a
+  // fault the kernel resolved itself (a first touch of a page, a page-in of a file page or of
+  // code, copy-on-write) arrives with THAT fault's syndrome and address, si_code 2 for
+  // SIGSEGV as always: 17,920 of 20,000 signals sent to a thread touching fresh pages
+  // (sigprobe/merge.c). Such a SIGSEGV was taken for the guest's page fault at a mapped
+  // address, or handled silently as one of the library's own faults (the signal was lost).
+  //
+  // Decided here, so before any of the library's own fault handling:
+  //  - SIGSEGV only. Every protection the library or the embedder sets leaves the page
+  //    mapped, so its faults (code-write tracking, embedder limits, PROT_NONE guest pages,
+  //    the interrupt page, guard pages, the back-patch's alignment faults) are SIGBUS and
+  //    never reach this test: their paths and their cost are unchanged, and no table of the
+  //    library is needed. A sent SIGBUS that coincides with a resolved fault is NOT told
+  //    apart: it cannot be distinguished from a real protection fault whose protection
+  //    another thread lifted before the handler looked (the library lifts its own
+  //    protections from other threads all the time), and treating those as sent would hand
+  //    the embedder spurious signals; it stays a stated limit (fexmac.h).
+  //  - Data aborts and instruction aborts with a translation, access-flag or permission
+  //    status (0x04 to 0x0F); any other status (alignment, a tag check, an external abort)
+  //    keeps its classification.
+  //  - "Mapped" is asked of the kernel (mach_vm_region: a system call, safe in a signal
+  //    handler, about a microsecond; the library already asks it in this handler). Only a
+  //    SIGSEGV at a non-zero address reaches the call: a guest access to unmapped memory
+  //    (rare, and reported to the embedder anyway) or such a merged sent signal.
+  //  - The residual: a REAL SIGSEGV (no mapping when it faulted) whose address another
+  //    thread mapped before the handler looked (a guest racing its own mmap) is taken for
+  //    sent. Its instruction then runs again and, the address being mapped now, does what
+  //    it would have done a moment later; the embedder's handler, if it has one, sees one
+  //    spurious asynchronous SIGSEGV. If it has none, such a signal is not re-sent with
+  //    the default action (which would end the process for a fault that resolved itself)
+  //    but ignored (LibraryHandler, *Resolved).
+  //  - A backstop: if the same instruction keeps faulting at the same address, the 64th
+  //    time in a row is taken as a fault (a kernel that raised SIGSEGV on a mapped address
+  //    after all would otherwise loop here for ever). Not the second time: one signal is
+  //    looked at up to three times (the library's handler, fexmac_handle_fault,
+  //    fexmac_fault_access) and must be classified the same each time.
+  bool SegvOnMappedAddress(const siginfo_t* Info, const ucontext_t* Context, uint32_t ExceptionClass, uint64_t FAR) {
+    if (Info->si_signo != SIGSEGV) {
+      return false;
+    }
+    if (ExceptionClass != 0x20 && ExceptionClass != 0x21 && ExceptionClass != 0x24 && ExceptionClass != 0x25) {
+      return false;
+    }
+    const uint32_t Status = Context->uc_mcontext->__es.__esr & 0x3F;
+    if (Status < 0x04 || Status > 0x0F) {
+      return false;
+    }
+    mach_vm_address_t RegionAddress = FAR;
+    mach_vm_size_t RegionSize = 0;
+    vm_region_basic_info_data_64_t Region {};
+    mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t Object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &RegionAddress, &RegionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Region), &Count,
+                       &Object) != KERN_SUCCESS ||
+        RegionAddress > FAR) {
+      return false;
+    }
+    pthread_once(&KeysOnce, CreateKeys);
+    const uint64_t PC = Context->uc_mcontext->__ss.__pc;
+    const uintptr_t Mark = (PC * 0x9E3779B97F4A7C15ull) ^ FAR ^ 1;
+    if (GetKey(ResolvedSegvKey) != Mark) {
+      SetKey(ResolvedSegvKey, Mark);
+      SetKey(ResolvedSegvCountKey, 1);
+      return true;
+    }
+    const uintptr_t Times = GetKey(ResolvedSegvCountKey) + 1;
+    if (Times > 64) {
+      SetKey(ResolvedSegvKey, 0);
+      return false;
+    }
+    SetKey(ResolvedSegvCountKey, Times);
+    return true;
+  }
+
+  // Resolved (optional): set when the signal is taken for sent only because its address is
+  // mapped (SegvOnMappedAddress): it may also be a real fault that resolved itself.
+  bool IsSentSignal(const siginfo_t* Info, const ucontext_t* Context, bool* Resolved = nullptr) {
+    if (Resolved) {
+      *Resolved = false;
+    }
     if (Info->si_code == SI_USER || Info->si_code == SI_QUEUE || Info->si_code == SI_TIMER || Info->si_code == SI_ASYNCIO ||
         Info->si_code == SI_MESGQ) {
       return true;
@@ -1314,7 +1409,11 @@ namespace {
       return true;
     }
     if (FAR != 0) {
-      return false;
+      const bool Mapped = SegvOnMappedAddress(Info, Context, ExceptionClass, FAR);
+      if (Resolved) {
+        *Resolved = Mapped;
+      }
+      return Mapped;
     }
     // Address 0: the ambiguous case above.
     const uint64_t PC = Context->uc_mcontext->__ss.__pc;
@@ -1459,11 +1558,38 @@ namespace {
     SetKey(OwnDepthKey, GetKey(OwnDepthKey) + 1);
   }
   void LeaveOwnCode() {
-    SetKey(OwnDepthKey, GetKey(OwnDepthKey) - 1);
+    const uintptr_t Depth = GetKey(OwnDepthKey) - 1;
+    SetKey(OwnDepthKey, Depth);
+    // Signals sent to this thread while it was inside the library's own fault handling
+    // (LibraryHandler): raised again now that it has left, so each reaches the embedder's
+    // handler (or its default action) exactly once, from outside the library's code.
+    if (Depth == 0) {
+      if (const uintptr_t Pending = GetKey(PendingSentKey)) {
+        SetKey(PendingSentKey, 0);
+        if (Pending & 1) {
+          pthread_kill(pthread_self(), SIGSEGV);
+        }
+        if (Pending & 2) {
+          pthread_kill(pthread_self(), SIGBUS);
+        }
+      }
+    }
   }
 
   void LibraryHandler(int Signal, siginfo_t* Info, void* RawContext) {
     pthread_once(&KeysOnce, CreateKeys);
+    if (GetKey(OwnDepthKey) != 0 && IsSentSignal(Info, static_cast<ucontext_t*>(RawContext))) {
+      // A signal SENT to this thread while it is inside the library's own fault handling
+      // (SIGSEGV and SIGBUS cannot be blocked there). It is not a fault of that code: it
+      // used to be taken for one, and the process ended ("fault inside the fault handler";
+      // round 5 gate, sent-signal.md: fexmac_library_test sent-segv-real-faults). The
+      // embedder's handler must not run here, in the middle of the library's handling (it
+      // may hold the core's locks); the signal is raised again when the thread leaves the
+      // library's code (LeaveOwnCode), so it is neither lost nor delivered twice. Two of
+      // the same signal arriving meanwhile become one, as for any pending signal.
+      SetKey(PendingSentKey, GetKey(PendingSentKey) | (Signal == SIGBUS ? 2 : 1));
+      return;
+    }
     if (GetKey(OwnDepthKey) != 0) {
       // A fault inside the library's own handling code. Every asynchronous signal is
       // blocked there, and the handler is installed with SA_NODEFER, so the nested fault
@@ -1500,7 +1626,8 @@ namespace {
     }
 #endif
 
-    const bool Sent = IsSentSignal(Info, static_cast<ucontext_t*>(RawContext));
+    bool Resolved = false;
+    const bool Sent = IsSentSignal(Info, static_cast<ucontext_t*>(RawContext), &Resolved);
     const bool Handled = !Sent && fexmac_handle_fault(Signal, Info, RawContext) != 0;
     if (Handled) {
       LeaveOwnCode();
@@ -1528,8 +1655,11 @@ namespace {
     if (Sent) {
       // Sent with kill() or similar. Ignored before the library: ignore it now. Default
       // before: re-send it with the default action, which ends the process as it would
-      // have; the library stays installed for as long as the process lives.
-      if (!Ignored) {
+      // have; the library stays installed for as long as the process lives. Except a
+      // SIGSEGV taken for sent only because its address is mapped (SegvOnMappedAddress):
+      // it may be a real fault that resolved itself, whose instruction now succeeds, so it
+      // is ignored rather than allowed to end the process.
+      if (!Ignored && !Resolved) {
         SetDefaultAction(Signal);
         pthread_kill(pthread_self(), Signal);
       }

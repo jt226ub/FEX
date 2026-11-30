@@ -1443,6 +1443,32 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  * code keeps; it never leaves by a jump), restores the default action and lets the
  * fault happen again.
  *
+ * Signals sent to a thread (kill, pthread_kill) are told from faults by the context's
+ * syndrome and address (docs/macOS-embedding-interface.md, "Signals sent from outside").
+ * macOS gives a SIGSEGV or SIGBUS sent from another thread the syndrome and address of a
+ * fault the thread is taking at that moment if the kernel resolves that fault itself (a
+ * first touch of a page, a page-in): exactly what a real fault carries. A SIGSEGV is
+ * still told apart (since the round 5 gate; before, it was taken for the guest's page
+ * fault, or lost): macOS raises a real SIGSEGV only for an address with no mapping, so a
+ * SIGSEGV whose address is mapped when the handler looks is taken for sent. The limits:
+ *  - a REAL SIGSEGV whose address another thread mapped between the fault and the
+ *    handler's look (a guest racing its own mmap) is taken for sent: with way 1 the
+ *    previous handler, if any, receives it as a signal sent to the thread, and the
+ *    instruction runs again (it now succeeds); with no previous handler it is ignored and
+ *    the instruction runs again; with way 2, fexmac_handle_fault returns 0 for it;
+ *  - a SIGBUS sent from another thread that coincides with a fault the kernel resolves
+ *    is still taken for a fault (the guest's page fault at a mapped address, or a fault
+ *    the library handles, the signal then lost): it cannot be told from a real
+ *    protection fault whose protection another thread lifted before the handler looked,
+ *    which the library must handle as a fault. Send SIGSEGV, or another signal, to a
+ *    thread running guest code;
+ *  - a signal sent with its base register within 64K of address 0 at the interrupted
+ *    instruction (see the interface document).
+ * A SIGSEGV or SIGBUS sent while the thread is inside the library's own fault handling
+ * (way 1) is raised again when it leaves that code, and reaches the previous handler then
+ * (before the round 5 gate it was taken for a fault inside the handler and ended the
+ * process).
+ *
  * The library does not police handlers it chains to. While a previous handler runs, the
  * library is not handling anything: a fault inside that handler re-enters, is not the
  * library's, and is passed to the previous handler again, as if the library were not
