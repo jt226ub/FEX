@@ -66,7 +66,9 @@ namespace {
   // 14: round 5, 1b: an instruction whose block checks its guest bytes counts as faulting
   //    for the register-cache flush and records its rip before the check (exact state at a
   //    fetch fault in the check).
-  constexpr uint32_t PortCacheRevision = 14;
+  // 15: round 5, 1b: a block entry more than 1 MB from its block's header records the
+  //    header address PC-relatively (the far form was wrong once the block was copied).
+  constexpr uint32_t PortCacheRevision = 15;
 
   constexpr size_t FOZRecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
   constexpr size_t IndexRecordMinPayload = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);

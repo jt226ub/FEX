@@ -853,7 +853,22 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
+#ifdef __APPLE__
+  // The block is emitted into a scratch buffer and copied into the code buffer by any
+  // multiple of 16 bytes, so only PC-relative distances survive. Beyond adr's 1 MB the
+  // far form (adrp + the label's low 12 bits) depends on the page offset and was wrong
+  // after the copy: an entry more than 1 MB into a block (multiblock with a large
+  // MAXINST) recorded a wrong block header, and the guest rip of a fault or a stop after
+  // it was rebuilt from garbage (round 5, found by a stress loop under load).
+  if (adr(TMP1, &HeaderLabel) == ARMEmitter::BranchEncodeSucceeded::Failure) {
+    const uint64_t Distance = GetCursorAddress<uint64_t>() - reinterpret_cast<uint64_t>(HeaderLabel.Location);
+    adr(TMP1, 0u);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Distance);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  }
+#else
   adr_OrRestart(TMP1, &HeaderLabel);
+#endif
   str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
 
   if (CheckTF) {

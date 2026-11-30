@@ -328,6 +328,55 @@ static void TestDataProtNone(void) {
   Teardown(&G);
 }
 
+/* A block of more than 1 MB of host code with an entry point more than 1 MB from its
+ * start (a call's return, reached through the call/return stack): that entry records the
+ * block's header address with a far address sequence. It was made with adrp in the
+ * scratch buffer the block is emitted into and is wrong once the block is copied to an
+ * address with another offset within its 4K page, so a fault after that entry was
+ * reported at a stale rip, or the handler itself faulted (round 5: the stress loop of
+ * mc-other-thread-no-wait under load). The fault must be reported at its instruction. */
+static void TestFarEntryFaultState(void) {
+  for (int Shift = 0; Shift < 4; ++Shift) {
+    struct Guest G;
+    static const fexmac_option Options[] = {{"MULTIBLOCK", "1"}, {"MAXINST", "20000"}}; /* blocks this large need both */
+    SetupGuest(&G, 7 * P16K, Options, 2);
+    uint8_t* P = G.Code;
+    const uint64_t Start = A(P);
+    MovImm(&P, RCX, 7);
+    MovImm(&P, RBX, 12345);
+    uint8_t* Loop = P;
+    for (int i = 0; i < 6000; ++i) {
+      Put(&P, "48 89 d8 ba 01 00 00 00 48 f7 f1"); /* mov rax, rbx; mov edx, 1; div rcx */
+    }
+    const int32_t Rel = (int32_t)((int64_t)A(G.Code + 5 * P16K) - (int64_t)A(P + 5));
+    Put(&P, "e8");
+    Put32(&P, (uint32_t)Rel); /* call f (ret), back to the far entry */
+    Put(&P, "48 85 db 0f 84"); /* test rbx, rbx; je loop (never taken: it keeps the return in the block) */
+    const int32_t Back = (int32_t)((int64_t)A(Loop) - (int64_t)A(P + 4));
+    Put32(&P, (uint32_t)Back);
+    MovImm(&P, RSI, 0x10);
+    const uint64_t FaultRip = A(P);
+    Put(&P, "48 8b 06 f4"); /* mov rax, [rsi]: unmapped */
+    G.Code[5 * P16K] = 0xC3;
+    for (int i = 0; i <= Shift; ++i) {
+      ReturnValue(G.Code + 6 * P16K + i * 0x100, (uint32_t)i); /* small blocks first: the big one starts inside a 4K page */
+    }
+    RegisterGuest(&G);
+    fexmac_thread_create(G.Context, &G.Thread);
+    for (int i = 0; i <= Shift; ++i) {
+      const fexmac_stop Small = RunAt(&G, A(G.Code + 6 * P16K + i * 0x100));
+      Check(Small.reason == FEXMAC_STOP_HALT, "small block %d", i);
+    }
+    const fexmac_stop Stop = RunAt(&G, Start);
+    if (Stop.reason != FEXMAC_STOP_GUEST_FAULT || Stop.instruction_address != FaultRip) {
+      PrintStop("  the stop", &Stop);
+    }
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.instruction_address == FaultRip && Stop.fault_address == 0x10,
+          "after %d small blocks: the fault after the far entry is reported at its instruction", Shift + 1);
+    Teardown(&G);
+  }
+}
+
 /* A stale rep stos on a code page the host made PROT_NONE, faulting on its data: the
  * library reads the instruction's bytes to compute x86's fault address. */
 static void TestStaleRepProtNone(void) {
@@ -469,6 +518,12 @@ static void StopLoop(struct LoopGuest* L) {
   *L->Done = 1;
   pthread_join(L->Runner, NULL);
   pthread_join(L->SpinRunner, NULL);
+  if (L->Stop.reason != FEXMAC_STOP_HALT) {
+    PrintStop("  the loop's stop", &L->Stop);
+  }
+  if (L->SpinStop.reason != FEXMAC_STOP_HALT) {
+    PrintStop("  the spinner's stop", &L->SpinStop);
+  }
   Check(L->Stop.reason == FEXMAC_STOP_HALT && L->SpinStop.reason == FEXMAC_STOP_HALT, "both loops end at their hlt (stops %d, %d)", L->Stop.reason,
         L->SpinStop.reason);
   fexmac_thread_destroy(L->SpinThread);
@@ -1892,6 +1947,7 @@ const struct Subtest MemoryChangeSubtests[] = {
   {"mc-protnone-same-thread", TestProtNoneSameThread, 0, NULL, NULL, 0},
   {"mc-other-thread-wait", TestOtherThreadWait, 0, NULL, NULL, 0},
   {"mc-other-thread-no-wait", TestOtherThreadNoWait, 0, NULL, NULL, 0},
+  {"mc-far-entry-fault-state", TestFarEntryFaultState, 0, NULL, NULL, 0},
   {"mc-other-thread-no-multiblock", TestOtherThreadNoMultiblock, 0, NULL, NULL, 0},
   {"mc-other-thread-tsodeferred", TestOtherThreadTSODeferred, 0, NULL, NULL, 0},
   {"mc-from-signal-handler", TestFromSignalHandler, 0, NULL, NULL, 0},
