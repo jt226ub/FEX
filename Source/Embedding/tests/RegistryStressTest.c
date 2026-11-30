@@ -15,6 +15,18 @@
  *    index, index < count, the function is the one registered with that user data.
  * Env: RS_SECONDS (default 10), RS_THREADS (8), RS_QOS (none|super|perf|eff), RS_SEED,
  *      RS_ROUNDS (rounds per episode, 20), RS_WIDE (1: also wide-range episodes).
+ *
+ * rs-memory-churn (round 5 integration; RS_MEMORY=1 for rs-churn does the same): the same,
+ * and the guest memory changes of fexmac 2.4 meet the registry on the same pages. Each
+ * worker also stores an identical byte into a cell of the last quarter every round (a code
+ * write: the page moves to byte checks) and calls a permanent point on a page of its own; a
+ * third host thread announces changes (fexmac_memory_changed, _changed_wait), toggles the
+ * first quarter's registration between RX and RWX (fexmac_memory_protect), limits it to
+ * read-only and lifts (fexmac_memory_limit), opens write windows that rewrite a byte with
+ * its own value (fexmac_memory_write_begin/_end), and unregisters and registers the point's
+ * page (fexmac_memory_unmap/_map). Registry changes and these all take the threads lock
+ * and the invalidation lock exclusively; a lock-order fault shows as a hang (the subtest's
+ * timeout), a lost discard or a wrong binding as a call counted 0 or 2 times.
  */
 #include "ReviewAsm.h"
 #ifdef REG_HOOKS
@@ -106,6 +118,8 @@ static void SetQos(const char* Q) {
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
   }
 }
+
+static int MemMode; /* rs-memory-churn */
 
 /* ---- layout ---- */
 enum {
@@ -306,11 +320,91 @@ static void* ChurnMain(void* Arg) {
   return NULL;
 }
 
+/* rs-memory-churn's third host thread: guest memory changes on the cells' pages. */
+struct MemChurner {
+  fexmac_context* Context;
+  uint8_t* Code;
+  uint8_t* UPage;
+  volatile int* Done;
+  uint64_t Seed;
+  uint64_t Ops, Errors;
+};
+static uint64_t MemOpsTotal;
+static void MemErr(struct MemChurner* C, const char* What, fexmac_result R) {
+  if (C->Errors++ < 8) {
+    printf("    memory churn error: %s: %s\n", What, fexmac_result_string(R));
+  }
+}
+static void* MemChurnMain(void* Arg) {
+  struct MemChurner* C = Arg;
+  uint64_t S = C->Seed | 1;
+  const uint64_t Base = (uint64_t)(uintptr_t)C->Code, U = (uint64_t)(uintptr_t)C->UPage;
+  enum { HostPage = 0x4000, Pages = CellsBytes / HostPage, PPages = ZoneP * CellSize / HostPage };
+  const uint32_t RWX = FEXMAC_PROT_READ | FEXMAC_PROT_WRITE | FEXMAC_PROT_EXEC;
+  fexmac_result R;
+  while (!__atomic_load_n(C->Done, __ATOMIC_ACQUIRE)) {
+    ++C->Ops;
+    const uint64_t Page = Base + (Rand(&S) % Pages) * HostPage;
+    const uint64_t PPage = Base + (Rand(&S) % PPages) * HostPage; /* zone P: no guest stores */
+    switch (Rand(&S) % 6) {
+    case 0:
+      if ((R = fexmac_memory_changed(C->Context, Page, HostPage)) != FEXMAC_OK) {
+        MemErr(C, "changed", R);
+      }
+      break;
+    case 1:
+      if ((R = fexmac_memory_protect(C->Context, PPage, HostPage, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC)) != FEXMAC_OK) {
+        MemErr(C, "protect RX", R);
+      }
+      if ((R = fexmac_memory_protect(C->Context, PPage, HostPage, RWX)) != FEXMAC_OK) {
+        MemErr(C, "protect RWX", R);
+      }
+      break;
+    case 2:
+      if ((R = fexmac_memory_write_begin(C->Context, Page, HostPage)) != FEXMAC_OK) {
+        MemErr(C, "write_begin", R);
+        break;
+      }
+      {
+        volatile uint8_t* Byte = (volatile uint8_t*)(uintptr_t)(Page + (Rand(&S) % (HostPage / CellSize)) * CellSize);
+        *Byte = *Byte;
+      }
+      if ((R = fexmac_memory_write_end(C->Context, Page, HostPage)) != FEXMAC_OK) {
+        MemErr(C, "write_end", R);
+      }
+      break;
+    case 3:
+      if ((R = fexmac_memory_limit(C->Context, PPage, HostPage, FEXMAC_PROT_READ)) != FEXMAC_OK) {
+        MemErr(C, "limit R", R);
+      }
+      if ((R = fexmac_memory_limit(C->Context, PPage, HostPage, RWX)) != FEXMAC_OK) {
+        MemErr(C, "lift", R);
+      }
+      break;
+    case 4:
+      if ((R = fexmac_memory_changed_wait(C->Context)) != FEXMAC_OK) {
+        MemErr(C, "changed_wait", R);
+      }
+      break;
+    case 5:
+      if ((R = fexmac_memory_unmap(C->Context, U, HostPage)) != FEXMAC_OK) {
+        MemErr(C, "unmap the point's page", R);
+      }
+      if ((R = fexmac_memory_map(C->Context, U, HostPage, RWX)) != FEXMAC_OK) {
+        MemErr(C, "map the point's page", R);
+      }
+      break;
+    }
+  }
+  return NULL;
+}
+
 /* One episode: a new context, permanent points, workers and a churner. Returns failures. */
 static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int Wide, int WidePerm, double* Ms, uint64_t* CallsOut,
                    uint64_t* OpsOut) {
-  static uint8_t *Code, *Data, *Stacks, *Hole2;
+  static uint8_t *Code, *Data, *Stacks, *Hole2, *UPage;
   if (!Code) {
+    UPage = MapGuestMemory(0x4000);
     Code = MapGuestMemory(CodeBytes);
     Data = MapGuestMemory(0x10000);
     Stacks = MapGuestMemory((size_t)StackBytes * MaxWorkers);
@@ -332,6 +426,8 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
     Bytes(&A, K < ZoneP ? "f0 48 ff 47 18" : "f0 48 ff 47 08"); /* lock inc qword [rdi+24 | rdi+8] */
     Ret(&A);
   }
+  memset(UPage, 0xCC, 0x4000);
+  const uint64_t UPoint = (uint64_t)(uintptr_t)UPage + 0x100;
   /* worker programs: mov rdi, r12; mov r13, rounds; top: call ... (each cell, fall-through
    * or direct, in a per-worker order); dec r13; jnz top; hlt */
   uint64_t Starts[MaxWorkers];
@@ -348,6 +444,13 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
       const int K = (Offset + i * Step) % NCells;
       CallTo(&A, ((K + W) & 1) ? CellAddr(Code, K) : XAddr(Code, K));
     }
+    if (MemMode) {
+      /* mov rcx, cell; mov byte [rcx], 0x48 (the byte already there: a code write that changes
+       * nothing); call the permanent point on the page that is unregistered and registered */
+      MovImm(&A, RCX, CellAddr(Code, ZoneC + (int)((W * 131 + 7) % (NCells - ZoneC))));
+      Bytes(&A, "c6 01 48");
+      CallTo(&A, UPoint);
+    }
     Bytes(&A, "49 ff cd 0f 85"); /* dec r13; jnz top */
     D32(&A, (uint32_t)(Top - (Here(&A) + 4)));
     Hlt(&A);
@@ -357,6 +460,13 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
   fexmac_memory_map(Context, (uint64_t)(uintptr_t)Data, 0x10000, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   fexmac_memory_map(Context, (uint64_t)(uintptr_t)Stacks, (uint64_t)StackBytes * MaxWorkers, FEXMAC_PROT_READ | FEXMAC_PROT_WRITE);
   int Fail = 0;
+  if (MemMode) {
+    fexmac_memory_map(Context, (uint64_t)(uintptr_t)UPage, 0x4000, FEXMAC_PROT_READ | FEXMAC_PROT_EXEC | FEXMAC_PROT_WRITE);
+    if (fexmac_host_call_add(Context, UPoint, HostA, NewReg(UPoint, 1, 1, 0)) != FEXMAC_OK) {
+      printf("    the point on the unmapped page refused\n");
+      ++Fail;
+    }
+  }
   /* permanent points: zone P, as single points and as ranges of 1..32 contiguous cells */
   int PermPoints = 0;
   if (WidePerm) {
@@ -394,11 +504,15 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
     pthread_create(&T[W], NULL, WorkerMain, &Wk[W]);
   }
   struct Churner Ch = {Context, Code, Hole2, &Done, Seed * 7919 + 1, 0, 0, 0, 0, 0, 0, 0, Wide};
-  pthread_t CT;
+  pthread_t CT, MT;
+  struct MemChurner Mc = {Context, Code, UPage, &Done, Seed * 104729 + 3, 0, 0};
   usleep(10000);
   const uint64_t T0 = NowNs();
   __atomic_store_n(&Go, 1, __ATOMIC_RELEASE);
   pthread_create(&CT, NULL, ChurnMain, &Ch);
+  if (MemMode) {
+    pthread_create(&MT, NULL, MemChurnMain, &Mc);
+  }
   /* poll (do not block in join: a blocked creator lends its priority) */
   for (;;) {
     int Alive = 0;
@@ -416,6 +530,16 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
   const uint64_t T1 = NowNs();
   __atomic_store_n(&Done, 1, __ATOMIC_RELEASE);
   pthread_join(CT, NULL);
+  if (MemMode) {
+    pthread_join(MT, NULL);
+    if (Mc.Errors) {
+      ++Fail;
+    }
+    if (Fail || getenv("RS_VERBOSE")) {
+      printf("    memory changes: %" PRIu64 ", errors %" PRIu64 "\n", Mc.Ops, Mc.Errors);
+    }
+    MemOpsTotal += Mc.Ops;
+  }
   uint64_t Calls = 0, Viol = 0, Host = 0, Guest = 0;
   for (int W = 0; W < Threads; ++W) {
     const uint64_t* B = (const uint64_t*)(Data + 64 * W);
@@ -424,10 +548,11 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
     Viol += B[3];
     Host += B[2];
     Guest += B[1];
-    if (Wk[W].Stop.reason != FEXMAC_STOP_HALT || Sum != (uint64_t)Rounds * NCells) {
+    if (Wk[W].Stop.reason != FEXMAC_STOP_HALT || Sum != (uint64_t)Rounds * (NCells + (MemMode ? 1 : 0))) {
       printf("    worker %d: stop %s at %#" PRIx64 ", counted %" PRIu64 " of %" PRIu64 " (guest %" PRIu64 ", host %" PRIu64
              ", through a permanent point %" PRIu64 ")\n",
-             W, StopName(Wk[W].Stop.reason), Wk[W].Stop.instruction_address, Sum, (uint64_t)Rounds * NCells, B[1], B[2], B[3]);
+             W, StopName(Wk[W].Stop.reason), Wk[W].Stop.instruction_address, Sum, (uint64_t)Rounds * (NCells + (MemMode ? 1 : 0)), B[1], B[2],
+             B[3]);
       ++Fail;
     }
   }
@@ -469,7 +594,12 @@ static int Episode(int Threads, int Rounds, const char* Qos, uint64_t Seed, int 
   return Fail;
 }
 
+static void TestMemoryChurn(void);
 static void TestChurn(void) {
+  if (EnvInt("RS_MEMORY", 0) && !MemMode) {
+    TestMemoryChurn();
+    return;
+  }
   fexmac_install_fault_handlers();
   RegPool = calloc(1u << 22, sizeof(struct Reg));
   const int Seconds = EnvInt("RS_SECONDS", 10), Threads = EnvInt("RS_THREADS", 8), Rounds = EnvInt("RS_ROUNDS", 20);
@@ -504,8 +634,16 @@ static void TestChurn(void) {
     }
   }
   printf("\n");
+  if (MemMode) {
+    printf("  %" PRIu64 " guest memory changes beside the registry changes\n", MemOpsTotal);
+  }
   Check(Failed == 0, "%d of %d episodes failed (wrong registration, a call counted 0 or 2 times, a run through a permanent point, a churn error)",
         Failed, Episodes);
+}
+static void TestMemoryChurn(void) {
+  MemMode = 1;
+  TestChurn();
+  MemMode = 0;
 }
 
 
@@ -944,6 +1082,7 @@ static void TestFirstTranslationRace(void) {
 
 static const struct Subtest Subtests[] = {
   {"rs-churn", TestChurn, 0, NULL, NULL, 0},
+  {"rs-memory-churn", TestMemoryChurn, 0, NULL, NULL, 0},
   {"rs-wide", TestWide, 0, NULL, NULL, 0},
   {"rs-cache-2page", TestCache2Page, 0, NULL, NULL, 0},
 #ifdef REG_HOOKS
