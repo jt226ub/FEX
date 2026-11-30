@@ -5105,7 +5105,10 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
     case IR::IROps::OP_SUB: Plain = Sub(OpSize, Dest, Src); break;
     case IR::IROps::OP_XOR: Plain = _Xor(OpSize, Dest, Src); break;
     case IR::IROps::OP_OR: Plain = _Or(OpSize, Dest, Src); break;
-    default: Plain = _And(OpSize, Dest, Src); break;
+    // The byte and word forms of `and` keep OpSize at 8/16 bits (for AndWithFlags below);
+    // And itself takes 32 or 64 (an assertion build checks; the code emitted is the same,
+    // ConvertSize), and only the low bytes are stored.
+    default: Plain = _And(std::max(IR::OpSize::i32Bit, OpSize), Dest, Src); break;
     }
     StoreResultGPR_WithOpSize(Op, Op->Dest, Plain, ResultSize, OpSize::iInvalid, MemoryAccessType::DEFAULT);
     Dest = FlagOperand(Dest);
