@@ -593,6 +593,35 @@ def _review_stub_cases():
 
 CASES += _review_stub_cases()
 
+
+# Reviewer B (round 5, 1a, second review): the fused stub between TWO guest instructions
+# (a load into a register, then a store of it), its store faulting; and fused rep copies
+# backward and into a PROT_NONE page.
+def _review_b_cases():
+    cases = []
+    forms = [
+        ("pair64-st-ro", "mov rax, [rsi]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 1, "r15-0x1800+12"),
+        ("pair64-st-none", "mov rax, [rsi]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 0, "r15-0x1800+12"),
+        ("pair32-st-ro", "mov eax, [rsi]\n", "mov [rdx], eax", "r15-0x1000+14", "r15-2", 1, "r15-0x1800+14"),
+        ("pairdisp-st-ro", "mov rbx, [rsi+8]\n", "mov [rdx+16], rbx", "r15-0x1000+12-16", "r15-4-16", 1, "r15-0x1800+12-8"),
+        # the load overwrites its own base: a fault reported at the load (and resumed there)
+        # would load again from the loaded value
+        ("pairself-st-ro", "mov rax, rsi\nmov rax, [rax]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 1, "r15-0x1800+12"),
+        ("pairself-st-none", "mov rax, rsi\nmov rax, [rax]\n", "mov [rdx], rax", "r15-0x1000+12", "r15-4", 0, "r15-0x1800+12"),
+    ]
+    for name, pre, ins, first, second, prot, src in forms:
+        head = "lea rsi, [%s]\nlea rdx, [%s]\nmov ecx, 1\n1:\nadd r8, 1\n" % (src, first)
+        tail = "\nlea rdx, [%s]\nsub ecx, 1\njnc 1b\n" % second
+        cases.append(("rvw1b-" + name, head + pre + "FAULT: " + ins + tail + "hlt", prot, True, head + pre + "FAULT:\njrcxz 2f\n" + ins + tail + "2: hlt"))
+    cases.append(rep_case("rvw1b-rep-movsq-fused-dst-none", "lea rdi, [r15-20]\nlea rsi, [rdi-0x2000]", "rep movsq", 2, 3, 0))
+    cases.append(rep_case("rvw1b-rep-movsq-back-fused-dst", "std\nlea rdi, [r15+0x4000+12]\nlea rsi, [rdi+0x2000]", "rep movsq", 2, 3))
+    cases.append(rep_case("rvw1b-rep-movsd-back-fused-dst", "std\nlea rdi, [r15+0x4000+14]\nlea rsi, [rdi+0x2000]", "rep movsd", 4, 5))
+    cases.append(rep_case("rvw1b-rep-movsq-back-fused-src-none", "std\nlea rsi, [r15+0x4000+12]\nlea rdi, [rsi+0x2000]", "rep movsq", 2, 3, 0))
+    return cases
+
+
+CASES += _review_b_cases()
+
 def run(tool, path, mb, tso, prot, resume=False, env=None):
     e = dict(os.environ)
     e.update(env or {})

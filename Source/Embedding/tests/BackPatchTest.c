@@ -201,8 +201,8 @@ static void RoundSwitch(Code* C, size_t Top, int32_t RoleOffset) {
  * from [rsi] into rax, the writer stores r8 (also in xmm0's low qword) to [rsi]. The
  * reader's other registers: rdi the data, r9 its cell (r9+64 a scratch qword), r11 and
  * rcx free; the writer's likewise. */
-enum GapForm { FORM_SCALAR, FORM_MOVQ, FORM_SPLIT16, FORM_SPLIT32, FORM_STACK, FORM_REP, FORM_COUNT };
-static const char* const FormNames[FORM_COUNT] = {"scalar", "movq", "split16", "split32", "stack", "rep"};
+enum GapForm { FORM_SCALAR, FORM_MOVQ, FORM_SPLIT16, FORM_SPLIT32, FORM_STACK, FORM_REP, FORM_COPYW, FORM_REPW, FORM_COUNT };
+static const char* const FormNames[FORM_COUNT] = {"scalar", "movq", "split16", "split32", "stack", "rep", "copyw", "repw"};
 typedef struct {
   const uint8_t* Bytes;
   size_t Length;
@@ -227,13 +227,21 @@ static const uint8_t WSplit16[] = {0x66, 0x0F, 0x73, 0xF8, 0x08, 0xF3, 0x0F, 0x7
 /* pslldq xmm0, 8; vinserti128 ymm0, ymm0, xmm0, 1; vmovdqu [rsi], ymm0 */
 static const uint8_t WSplit32[] = {0x66, 0x0F, 0x73, 0xF8, 0x08, 0xC4, 0xE3, 0x7D, 0x38, 0xC0, 0x01, 0xC5, 0xFE, 0x7F, 0x06};
 /* Where the writer's flag pointer is, below the flag. */
-static const int WriterFlagOffset[FORM_COUNT] = {0, 0, 8, 24, 0, 0};
+static const int WriterFlagOffset[FORM_COUNT] = {0, 0, 8, 24, 0, 0, 0, 0};
 static const uint8_t WPush[] = {0x48, 0x8D, 0x66, 0x08, 0x41, 0x50}; /* lea rsp, [rsi+8]; push r8 */
 /* mov r11, rdi; mov rdi, rsi; mov rax, r8; mov ecx, 1; rep stosq; mov rdi, r11 */
 static const uint8_t WRep[] = {0x49, 0x89, 0xFB, 0x48, 0x89, 0xF7, 0x4C, 0x89, 0xC0, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xAB, 0x4C, 0x89, 0xDF};
+/* Reviewer B: the writer's flag store is the STORE of a fused copy (load then store of the
+ * same register): the source is a scratch qword at r9+64 with the flag's misalignment,
+ * written with movnti first. copyw: mov rcx,[src]; mov [rsi],rcx. repw: rep movsq of one. */
+static const uint8_t WCopyW[] = {0x48, 0x89, 0xF0, 0x83, 0xE0, 0x0F, 0x49, 0x8D, 0x44, 0x01, 0x40, 0x4C, 0x0F, 0xC3, 0x00,
+                                 0x48, 0x8B, 0x08, 0x48, 0x89, 0x0E};
+static const uint8_t WRepW[] = {0x48, 0x89, 0xF0, 0x83, 0xE0, 0x0F, 0x49, 0x8D, 0x44, 0x01, 0x40, 0x4C, 0x0F, 0xC3, 0x00,
+                                0x49, 0x89, 0xFB, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xC6, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x48, 0xA5,
+                                0x4C, 0x89, 0xDF};
 #define SNIP(X) {X, sizeof(X)}
-static const Snippet ReaderFlag[FORM_COUNT] = {SNIP(RScalar), SNIP(RMovq), SNIP(RSplit16), SNIP(RSplit32), SNIP(RPop), SNIP(RRep)};
-static const Snippet WriterFlag[FORM_COUNT] = {SNIP(WScalar), SNIP(WMovq), SNIP(WSplit16), SNIP(WSplit32), SNIP(WPush), SNIP(WRep)};
+static const Snippet ReaderFlag[FORM_COUNT] = {SNIP(RScalar), SNIP(RMovq), SNIP(RSplit16), SNIP(RSplit32), SNIP(RPop), SNIP(RRep), SNIP(RScalar), SNIP(RScalar)};
+static const Snippet WriterFlag[FORM_COUNT] = {SNIP(WScalar), SNIP(WMovq), SNIP(WSplit16), SNIP(WSplit32), SNIP(WPush), SNIP(WRep), SNIP(WCopyW), SNIP(WRepW)};
 static int GapFormIndex = FORM_SCALAR;
 
 static void Put(Code* C, Snippet S) {
@@ -479,7 +487,7 @@ static int RunGap(int argc, char** argv) {
    * the testing build accepts); --best adds the rest of best full. */
   const int Split16 = GapFormIndex == FORM_SPLIT16 || GapFormIndex == FORM_SPLIT32;
   const int Vector = GapFormIndex == FORM_MOVQ || Split16 || Best;
-  const int String = GapFormIndex == FORM_REP || Best;
+  const int String = GapFormIndex == FORM_REP || GapFormIndex == FORM_REPW || Best;
   fexmac_option Options[8];
   size_t OptionCount = 0;
   Options[OptionCount++] = (fexmac_option) {"TSOENABLED", TsoOn ? "1" : "0"};
@@ -1417,7 +1425,7 @@ static const CostForm CostForms[] = {
   {"movq store loop, VECTORTSOSPLIT=3", CMovqStore, sizeof(CMovqStore), OPT_VECTOR, 0, 0, 12},
   {"rep movsd, source and destination misaligned (fused copy stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 2, 2},
   {"rep movsd, destination misaligned (store stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 0, 2},
-  {"rep movsd, source misaligned (fused copy stub)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 2, 0},
+  {"rep movsd, source misaligned (fused copy stub, store aligned)", PMovsd, sizeof(PMovsd), OPT_STRING, 1, 2, 0},
   {"rep stosd, destination misaligned (store stub)", CRepStosd, sizeof(CRepStosd), OPT_STRING, 1, 0, 2},
   {"rep movsd best full, both misaligned", PMovsd, sizeof(PMovsd), OPT_BEST, 1, 2, 2},
 };
@@ -1469,7 +1477,9 @@ static int RunCost(int argc, char** argv) {
       fexmac_thread* T = CreateThreadAt(C, 0, 0);
       memset(L, 0xF4, 0x100);
       memcpy(L, F->Code, F->Length);
-      const uint64_t N = F->Rep ? 1000000 : 20000000;
+      /* rep: 400,000 dwords fit the 2 MB after the destination (second review, B7: a million ran
+       * off the mapping halfway and the copy stopped with a fault). */
+      const uint64_t N = F->Rep ? 400000 : 20000000;
       double V[7];
       for (int r = 0; r < 8; ++r) {
         fexmac_x86_state State = GetState(T);
@@ -1663,6 +1673,92 @@ static void TestStubFusedStoreFault(void) {
   fexmac_context_destroy(Context);
 }
 
+/* FusedStore's match (second review, B5): the load, then the store's slot, then the store
+ * of the same register. The slot may be a NOP or the B to that store's own stub, never any
+ * other B (a jump over the store). */
+static void TestStubFusedMatch(void) {
+  fexmac_context* Context = MakeContext(OPT_SCALAR, 0);
+  fexmac_thread* Thread = CreateThreadAt(Context, 0, 0);
+  static const uint32_t Nop[3] = {0xD9400043u, 0xD503201Fu, 0xD9000023u};      /* ldapur x3, [x2]; nop; stlur x3, [x1] */
+  static const uint32_t OtherB[3] = {0xD9400043u, 0x14000040u, 0xD9000023u};   /* ldapur x3, [x2]; b +0x100; stlur x3, [x1] */
+  static const uint32_t OtherReg[3] = {0xD9400043u, 0xD503201Fu, 0xD9000024u}; /* ... stlur x4, [x1] */
+  static const uint32_t Size32[3] = {0xD9400043u, 0xD503201Fu, 0x99000023u};   /* ... stlur w3, [x1] */
+  const int A = fexmac_testing_fused_store_matches(Thread, Nop), B = fexmac_testing_fused_store_matches(Thread, OtherB),
+            C = fexmac_testing_fused_store_matches(Thread, OtherReg), D = fexmac_testing_fused_store_matches(Thread, Size32);
+  Check(A == 1, "load; NOP; store of the same register: fused (%d)", A);
+  Check(B == 0, "load; a B that is not the store's stub; store: not fused (%d)", B);
+  Check(C == 0 && D == 0, "a store of another register or size: not fused (%d, %d)", C, D);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* Copies on fresh translations by eight threads at once (second review, B4): rep movsd with
+ * the destination alone misaligned (a store stub), then with both misaligned (the fused
+ * stub, which threads that fetched the old NOP must find again): every copy right, one
+ * stub per faulting access, nothing emulated. A build that leaves the store site without a
+ * stub, or does not recognise the fused stub on reuse, emulates. */
+typedef struct {
+  fexmac_context* Context;
+  uint64_t RIP, RSI, RDI;
+  _Atomic int* Arrived;
+  int Total;
+  int Halted;
+} CopyRacer;
+static void* RunCopyRacer(void* Arg) {
+  CopyRacer* A = Arg;
+  fexmac_thread* T = CreateThreadAt(A->Context, A->RIP, 0);
+  fexmac_x86_state S = GetState(T);
+  S.gpr[RSI] = A->RSI;
+  S.gpr[RDI] = A->RDI;
+  S.gpr[RCX] = 2000;
+  S.rflags = 0x202;
+  SetState(T, &S);
+  atomic_fetch_add(A->Arrived, 1);
+  while (atomic_load(A->Arrived) < A->Total) {
+  }
+  A->Halted = Run(T).reason == FEXMAC_STOP_HALT;
+  fexmac_thread_destroy(T);
+  return NULL;
+}
+static void TestStubCopyConcurrent(void) {
+  InstallStubHandler();
+  enum { Threads = 8, Rounds = 60 };
+  fexmac_context* Context = MakeContext(OPT_STRING, 0);
+  uint8_t* Code = MapGuestMemory((size_t)Rounds * 0x100);
+  uint8_t* Data = MapGuestMemory((size_t)Threads * 0x10000);
+  uint64_t Made0, Reused0, Emulated0, Made1, Reused1, Emulated1;
+  fexmac_testing_backpatch_counts(&Made0, &Reused0, &Emulated0);
+  int Wrong = 0;
+  for (int r = 0; r < Rounds; ++r) {
+    uint8_t* C = Code + (size_t)r * 0x100;
+    memcpy(C, PMovsd, sizeof(PMovsd));
+    const int SrcMis = (r & 1) ? 2 : 0;
+    _Atomic int Arrived = 0;
+    CopyRacer A[Threads];
+    pthread_t H[Threads];
+    for (int t = 0; t < Threads; ++t) {
+      uint8_t* Base = Data + (size_t)t * 0x10000;
+      for (int i = 0; i < 0x4000; ++i) {
+        Base[i] = (uint8_t)(i * 7 + t + r);
+      }
+      memset(Base + 0x8000, 0, 0x4000);
+      A[t] = (CopyRacer) {Context, (uint64_t)(uintptr_t)C, (uint64_t)(uintptr_t)Base + (uint64_t)SrcMis,
+                          (uint64_t)(uintptr_t)Base + 0x8000 + 2, &Arrived, Threads, 0};
+      pthread_create(&H[t], NULL, RunCopyRacer, &A[t]);
+    }
+    for (int t = 0; t < Threads; ++t) {
+      pthread_join(H[t], NULL);
+      uint8_t* Base = Data + (size_t)t * 0x10000;
+      Wrong += !A[t].Halted || memcmp(Base + 0x8000 + 2, Base + SrcMis, 2000 * 4) != 0;
+    }
+  }
+  fexmac_testing_backpatch_counts(&Made1, &Reused1, &Emulated1);
+  Check(Wrong == 0, "%d copies by %d threads on fresh translations right (%d wrong)", Threads * Rounds, Threads, Wrong);
+  Check(Emulated1 == Emulated0 && Made1 > Made0, "nothing emulated (%llu), %llu stubs made, %llu faults found the stub made",
+        (unsigned long long)(Emulated1 - Emulated0), (unsigned long long)(Made1 - Made0), (unsigned long long)(Reused1 - Reused0));
+  fexmac_context_destroy(Context);
+}
+
 static const struct Subtest Subtests[] = {
   {"stub-shapes", TestStubShapes, 0, NULL, NULL, 0},
   {"stub-exhausted", TestStubExhausted, 0, NULL, NULL, 0},
@@ -1672,6 +1768,8 @@ static const struct Subtest Subtests[] = {
   {"stub-sent-signal-decode", TestStubSentSignalDecode, 0, NULL, NULL, 0},
   {"stub-code-cache", TestStubCodeCache, 0, NULL, NULL, 0},
   {"stub-fused-store-fault", TestStubFusedStoreFault, 0, NULL, NULL, 0},
+  {"stub-fused-match", TestStubFusedMatch, 0, NULL, NULL, 0},
+  {"stub-copy-concurrent", TestStubCopyConcurrent, 0, NULL, NULL, 0},
 };
 
 int main(int argc, char** argv) {

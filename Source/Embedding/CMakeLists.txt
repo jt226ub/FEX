@@ -279,3 +279,10 @@ set_target_properties(fexmac_backpatch_test PROPERTIES C_STANDARD 11 C_STANDARD_
 target_include_directories(fexmac_backpatch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_backpatch_test PRIVATE -Wall -Wextra -Wshadow -Werror -pedantic)
 target_link_libraries(fexmac_backpatch_test PRIVATE fexmac_testing)
+
+# The second review of round 5, 1a: the fused copy stub between two guest instructions
+# (pair), its double store (dblstore-mis), mixed copies, overlaps, thread lifetimes.
+add_executable(fexmac_review1b_test tests/Review1bTest.c tests/TestSupport.c)
+set_target_properties(fexmac_review1b_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+target_include_directories(fexmac_review1b_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(fexmac_review1b_test PRIVATE fexmac_testing)
