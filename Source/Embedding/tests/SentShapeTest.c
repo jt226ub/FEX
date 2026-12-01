@@ -949,12 +949,18 @@ static void FrameUnreadable(int Way2, const char* Name) {
   while (!FiberReady) {
   }
   usleep(20000);
+  /* Each one is waited for before the next is sent: two SIGSEGV pending at once are one
+   * signal, and on a loaded machine the thread may not run for longer than any fixed pause
+   * (seen as 199 of 200 with three other test series running). One not delivered within two
+   * seconds is lost, and the count below says so. */
   const int Count = 200;
   for (int i = 0; i < Count; ++i) {
     pthread_kill(T, SIGSEGV);
-    usleep(500);
+    for (int Waited = 0; atomic_load(&FiberDelivered) <= i && Waited < 20000; ++Waited) {
+      usleep(100);
+    }
+    usleep(400);
   }
-  usleep(50000);
   FiberStop = 1;
   pthread_join(T, NULL);
   printf("  x2 = 11, x3 = the top of the thread's stack, nothing readable above: %d of %d sent SIGSEGV reached the embedder's handler\n",
@@ -1109,6 +1115,84 @@ static void TestGuardedRead(void) {
   }
   Check(atomic_load(&GuardedRestored) == 1, "the translator's read did fault once on the inaccessible page");
   fexmac_testing_set_decided_hook(NULL);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
+}
+
+/* ======== the thread's interrupt page ======== */
+
+/* The lost SIGBUS of the co-bus tests, traced with the delivery hook: pc at the store to the
+ * thread's interrupt page that ends a signal-deferring section, a fault the kernel resolved
+ * there (ESR 0x9200004b), nothing asked of the thread, and the library took the SIGBUS for a
+ * stop request answered meanwhile. Here, way 2:
+ *  1. a guest loop is asked to stop; the host's handler learns the page from that fault and
+ *     the library answers the request;
+ *  2. the test makes the page read-only itself (nothing is asked) and runs the loop again.
+ *     Its store faults, and the host's handler makes the page writable before the library
+ *     looks, which is what a sent SIGBUS merged with a resolved fault on that page looks
+ *     like. The library must say "sent" (fexmac_handle_fault 0, fexmac_fault_access 0) and
+ *     leave the context alone;
+ *  3. a stop request is then answered as ever. */
+static atomic_int IPPhase, IPLooks, IPHandled = -1, IPAccess = -1, IPPcMoved;
+static void* IPPage;
+static void IPHost(int Signal, siginfo_t* Info, void* Context) {
+  ucontext_t* U = Context;
+  atomic_fetch_add(&IPLooks, 1);
+  if (atomic_load(&IPPhase) == 0) {
+    IPPage = (void*)((uintptr_t)Info->si_addr & ~(uintptr_t)0x3FFF);
+  }
+  if (atomic_load(&IPPhase) == 1) {
+    const uint64_t PC = U->uc_mcontext->__ss.__pc;
+    mprotect(IPPage, 0x4000, PROT_READ | PROT_WRITE);
+    atomic_store(&IPHandled, fexmac_handle_fault(Signal, Info, Context));
+    atomic_store(&IPAccess, fexmac_fault_access(Signal, Info, Context));
+    atomic_store(&IPPcMoved, U->uc_mcontext->__ss.__pc != PC);
+    atomic_store(&IPPhase, 2);
+    return;
+  }
+  if (!fexmac_handle_fault(Signal, Info, Context)) {
+    _exit(7);
+  }
+}
+static fexmac_stop IPStop;
+static void* IPRun(void* Arg) {
+  IPStop = Run(Arg);
+  return NULL;
+}
+static void TestInterruptPageSent(void) {
+  struct sigaction A;
+  memset(&A, 0, sizeof A);
+  A.sa_sigaction = IPHost;
+  A.sa_flags = SA_SIGINFO;
+  sigaction(SIGBUS, &A, NULL);
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  uint8_t* Memory = MapGuestMemory(0x10000);
+  Memory[0] = 0xEB; /* jmp to itself */
+  Memory[1] = 0xFE;
+  fexmac_thread* Thread = CreateThreadAt(Context, (uint64_t)(uintptr_t)Memory, (uint64_t)(uintptr_t)(Memory + 0x10000 - 64));
+  pthread_t T;
+  pthread_create(&T, NULL, IPRun, Thread);
+  usleep(50000);
+  fexmac_thread_request_stop(Thread);
+  pthread_join(T, NULL);
+  Check(IPPage != NULL && IPStop.reason == FEXMAC_STOP_REQUESTED, "a stop request faults at the interrupt page and is answered");
+
+  atomic_store(&IPPhase, 1);
+  mprotect(IPPage, 0x4000, PROT_READ);
+  pthread_create(&T, NULL, IPRun, Thread);
+  for (int Waited = 0; atomic_load(&IPPhase) != 2 && Waited < 20000; ++Waited) {
+    usleep(100);
+  }
+  const int Phase = atomic_load(&IPPhase);
+  usleep(20000);
+  fexmac_thread_request_stop(Thread);
+  pthread_join(T, NULL);
+  printf("  %d SIGBUS looked at; the one with nothing asked and the page writable again: fexmac_handle_fault %d, fexmac_fault_access %d, pc %s; the "
+         "run ended with reason %d\n",
+         atomic_load(&IPLooks), atomic_load(&IPHandled), atomic_load(&IPAccess), atomic_load(&IPPcMoved) ? "moved" : "left", IPStop.reason);
+  Check(Phase == 2 && atomic_load(&IPHandled) == 0 && atomic_load(&IPAccess) == 0 && !atomic_load(&IPPcMoved),
+        "a SIGBUS at the interrupt page while nothing is asked and it is writable is a sent one, not the library's");
+  Check(IPStop.reason == FEXMAC_STOP_REQUESTED, "the next stop request is answered");
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);
 }
@@ -1576,6 +1660,7 @@ const struct Subtest SentShapeSubtests[] = {
   {"frame-unreadable-above-stack-way2", TestFrameUnreadableWay2, 0, NULL, NULL, 0},
   {"frame-lookalike-fault-way1", TestLookalikeWay1, SIGSEGV, NULL, NULL, 0},
   {"frame-lookalike-fault-way2", TestLookalikeWay2, 0, NULL, NULL, 64},
+  {"interrupt-page-sigbus-while-writable", TestInterruptPageSent, 0, NULL, NULL, 0},
   {"guarded-read-of-guest-code", TestGuardedRead, 0, NULL, NULL, 0},
   {"shape-rule", TestShapeRule, 0, NULL, NULL, 0},
   {"shape-rule-trampoline", TestShapeRuleTrampoline, 0, NULL, NULL, 0},
