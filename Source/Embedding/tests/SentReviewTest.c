@@ -588,11 +588,12 @@ static void TestSigbusMisaligned(void) {
 /* ---- 8. the residual: a REAL SIGSEGV whose address another thread maps and unmaps ---- */
 static atomic_int ToggleDone, ToggleTaken;
 static uint8_t* ToggleAddr;
+static int ToggleNone; /* the other thread maps the address inaccessible (re-review 2) */
 static void* Toggler(void* Arg) {
   (void)Arg;
   while (!atomic_load(&ToggleDone)) {
     /* A hint, never MAP_FIXED: if anything else took the address, stop (and say so). */
-    uint8_t* P = mmap(ToggleAddr, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t* P = mmap(ToggleAddr, 0x4000, ToggleNone ? PROT_NONE : (PROT_READ | PROT_WRITE), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (P != MAP_FAILED) {
       munmap(P, 0x4000);
     }
@@ -644,8 +645,17 @@ static void TestToggle(void) {
          Other, Now.sa_sigaction == Mine.sa_sigaction ? "yes" : "NO");
   Check(!atomic_load(&ToggleTaken), "the toggled address stayed free for the toggler");
   Check(Now.sa_sigaction == Mine.sa_sigaction && Other == 0, "the residual neither ends the process nor uninstalls the handler");
+  if (ToggleNone) {
+    /* The address is never accessible: every run is a fault (SIGSEGV unmapped, or SIGBUS on
+     * the inaccessible mapping), none may be dropped or run for ever. */
+    Check(Faults == Runs, "every load from the address, unmapped or inaccessible, is the guest's fault");
+  }
   fexmac_thread_destroy(Thread);
   fexmac_context_destroy(Context);
+}
+static void TestToggleNone(void) {
+  ToggleNone = 1;
+  TestToggle();
 }
 
 
@@ -885,13 +895,18 @@ static void TestClassifyStackGuard(void) {
 
 /* A region with the stack tag (VM_MEMORY_STACK) and the given protection: refused accesses
  * there are real SIGSEGV (as in the main thread's stack guard), so the access kind decides. */
-static uint8_t* StackTaggedRegion(vm_prot_t Protection) {
+/* A touched region tagged as stack. Maximum: Protection becomes its MAXIMUM protection (and
+ * its current one): an access that maximum refuses can never have been allowed. */
+static uint8_t* StackTaggedRegion(vm_prot_t Protection, int Maximum) {
   mach_vm_address_t A = 0;
   if (mach_vm_allocate(mach_task_self(), &A, 0x4000, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(VM_MEMORY_STACK)) != KERN_SUCCESS) {
     return NULL;
   }
   ((volatile uint8_t*)(uintptr_t)A)[0] = 0;
-  mach_vm_protect(mach_task_self(), A, 0x4000, 0, Protection);
+  mach_vm_protect(mach_task_self(), A, 0x4000, Maximum, Protection);
+  if (Maximum) {
+    mach_vm_protect(mach_task_self(), A, 0x4000, 0, Protection);
+  }
   return (uint8_t*)(uintptr_t)A;
 }
 
@@ -939,9 +954,10 @@ static void TestRuleAccessForms(void) {
   const uint32_t ExecTranslation = 0x82000007;  /* instruction abort, translation L3 */
 
   uint8_t* Rw = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  uint8_t* StackRo = StackTaggedRegion(VM_PROT_READ);
-  uint8_t* StackNone = StackTaggedRegion(VM_PROT_NONE);
-  Check(StackRo && StackNone, "stack-tagged regions made");
+  uint8_t* StackRo = StackTaggedRegion(VM_PROT_READ, 1);
+  uint8_t* StackNone = StackTaggedRegion(VM_PROT_NONE, 0);
+  uint8_t* MaxNone = StackTaggedRegion(VM_PROT_NONE, 1);
+  Check(StackRo && StackNone && MaxNone, "stack-tagged regions made");
   const uint64_t Guard = FindStackGuard();
   uint8_t* Reservation = mmap(NULL, (size_t)1 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   uint8_t* Hole = Reservation + ((size_t)1 << 29);
@@ -952,16 +968,20 @@ static void TestRuleAccessForms(void) {
   Expect(Look(SIGSEGV, ReadTranslation, (uint64_t)(uintptr_t)Rw, Ldr, 0), 1, "ldr, first touch of a writable page");
   Expect(Look(SIGSEGV, WriteTranslation, (uint64_t)(uintptr_t)Rw, Str, 0), 1, "str, first touch of a writable page");
   Expect(Look(SIGSEGV, ExecTranslation, Text, Ldr, 0), 1, "instruction abort on executable code (a page-in)");
-  /* Real SIGSEGV: no mapping (the hole; a region above the address is not its region), or a
-   * stack region that refuses the access. */
+  /* Real SIGSEGV: no mapping (the hole; a region above the address is not its region), the
+   * main thread's stack range, or an access the region's MAXIMUM protection refuses (it can
+   * never have been allowed, so no fault there was resolved). A region that refuses the
+   * access now but not at its maximum raises SIGBUS for it, tagged as stack or not: a SIGSEGV
+   * there merged with a resolved fault whose access was taken away since. */
   Expect(Look(SIGSEGV, ReadTranslation, (uint64_t)(uintptr_t)Hole + 8, Ldr, 0), 0, "ldr, unmapped (a region above it)");
   Expect(Look(SIGSEGV, ExecTranslation, (uint64_t)(uintptr_t)Hole, Ldr, 0), 0, "instruction abort, unmapped");
   Expect(Look(SIGSEGV, ReadTranslation, Guard, Ldr, 0), 0, "ldr, the main thread's stack guard (mapped, protection none)");
-  Expect(Look(SIGSEGV, ReadTranslation, (uint64_t)(uintptr_t)StackNone, Ldr, 0), 0, "ldr, a stack region with protection none");
-  Expect(Look(SIGSEGV, ExecTranslation, (uint64_t)(uintptr_t)StackRo, Ldr, 0), 0, "instruction abort, a read-only stack region (no execute)");
-  /* The access kind in a read-only stack region: reads allowed, writes refused. */
+  Expect(Look(SIGSEGV, ReadTranslation, (uint64_t)(uintptr_t)StackNone, Ldr, 0), 1, "ldr, a region tagged as stack with protection none (the tag does not matter)");
+  Expect(Look(SIGSEGV, ReadTranslation, (uint64_t)(uintptr_t)MaxNone, Ldr, 0), 0, "ldr, a region with no access at its maximum");
+  Expect(Look(SIGSEGV, ExecTranslation, (uint64_t)(uintptr_t)StackRo, Ldr, 0), 0, "instruction abort, a region read-only at its maximum (no execute)");
+  /* The access kind in a region read-only at its maximum: reads allowed, writes refused. */
   const uint64_t Ro = (uint64_t)(uintptr_t)StackRo;
-  Expect(Look(SIGSEGV, ReadTranslation, Ro, Ldr, 0), 1, "ldr, read-only stack region");
+  Expect(Look(SIGSEGV, ReadTranslation, Ro, Ldr, 0), 1, "ldr, region read-only at its maximum");
   Expect(Look(SIGSEGV, ReadTranslation, Ro, Ldp, 0), 1, "ldp");
   Expect(Look(SIGSEGV, ReadTranslation, Ro, Ldxr, 0), 1, "ldxr");
   Expect(Look(SIGSEGV, ReadTranslation, Ro, Ld1, 0), 1, "ld1");
@@ -987,6 +1007,7 @@ static void TestRuleAccessForms(void) {
   munmap(Reservation, (size_t)1 << 30);
   mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)StackRo, 0x4000);
   mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)StackNone, 0x4000);
+  mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)MaxNone, 0x4000);
 }
 
 /* ======== one decision per signal ======== */
@@ -1049,6 +1070,7 @@ static const struct Subtest Subtests[] = {
   {"rv-safe-points", TestSafePoints, 0, NULL, NULL, 0},
   {"rv-sigbus-misaligned", TestSigbusMisaligned, 0, NULL, NULL, 0},
   {"rv-toggle", TestToggle, 0, NULL, NULL, 0},
+  {"rv-toggle-none", TestToggleNone, 0, NULL, NULL, 0},
   {"review-backstop-ignored", TestBackstopIgnored, 0, NULL, NULL, 0},
   {"review-stack-guard-handler", TestStackGuardHandler, 0, NULL, NULL, 0},
   {"review-stack-guard-nohandler", TestStackGuardNoHandler, 0, NULL, NULL, 0},
@@ -1059,6 +1081,14 @@ static const struct Subtest Subtests[] = {
   {"sent-decision-once-way2", TestDecisionOnceWay2, 0, NULL, NULL, 0},
 };
 
+/* SentShapeTest.c: signals that coincide with real faults, the re-reviews' tests. */
+extern const struct Subtest SentShapeSubtests[];
+extern const size_t SentShapeSubtestCount;
+
 int main(int argc, char** argv) {
-  return RunSubtests(argc, argv, Subtests, sizeof(Subtests) / sizeof(Subtests[0]), 300);
+  const size_t Own = sizeof(Subtests) / sizeof(Subtests[0]);
+  struct Subtest* All = malloc(sizeof(struct Subtest) * (Own + SentShapeSubtestCount));
+  memcpy(All, Subtests, sizeof(Subtests));
+  memcpy(All + Own, SentShapeSubtests, sizeof(struct Subtest) * SentShapeSubtestCount);
+  return RunSubtests(argc, argv, All, Own + SentShapeSubtestCount, 300);
 }

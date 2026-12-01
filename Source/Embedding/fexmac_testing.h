@@ -80,6 +80,24 @@ FEXMAC_EXPORT int fexmac_testing_is_sent_signal(const siginfo_t* info, const voi
  * SIGBUS whose translation or access-flag fault the protection now allows is taken for
  * resolved). Neither call records a decision; the first reads one recorded in `info`. */
 FEXMAC_EXPORT int fexmac_testing_is_sent_signal_nested(const siginfo_t* info, const void* ucontext);
+/* The whole decision for a signal: bit 0 sent, bit 1 resolved (taken for sent by inference:
+ * dropped when nobody handles the signal), bit 2 run again (a real fault delivered on top of
+ * another signal's handler call that has not started: nothing is done, the instruction
+ * faults again when that handler returns). nested: as inside the library's own handling.
+ * fexmac_testing_classify decides afresh and records nothing; fexmac_testing_decide decides
+ * as the library's own handler does: it reads a decision recorded in `info`, records its
+ * own, and marks a SIGBUS waiting under a real SIGSEGV as sent. */
+FEXMAC_EXPORT int fexmac_testing_classify(const siginfo_t* info, const void* ucontext, int nested);
+FEXMAC_EXPORT int fexmac_testing_decide(siginfo_t* info, void* ucontext, int nested);
+/* Called (NULL to stop) by the library's own signal handler (fexmac_install_fault_handlers)
+ * when it has decided what a signal is that arrived outside its handling, before it acts on
+ * the decision: a test changes the mapping here to show that the decision is not made again. */
+FEXMAC_EXPORT void fexmac_testing_set_decided_hook(void (*hook)(void* fault_address));
+/* Called (NULL to stop) by the library's own signal handler for every signal that arrives
+ * while the thread is inside the library's fault handling, with what it does with it:
+ * deferred 1 (raised again when the handling is left, or dropped), 0 (taken for a fault of
+ * the handling itself: the default action is restored). Runs inside the signal handler. */
+FEXMAC_EXPORT void fexmac_testing_set_nested_hook(void (*hook)(int signal, int deferred));
 FEXMAC_EXPORT void fexmac_testing_overrun_code_buffer(fexmac_thread* thread);
 
 /* Logs a core message at info level, outside any fault handler. */

@@ -98,6 +98,8 @@ std::atomic<int> TestNoCodeWriteRecheck {};
 std::atomic<void (*)(void*)> TestFaultHook {};
 std::atomic<void (*)(void*)> TestClassifyHook {};
 std::atomic<void (*)(void*)> TestNotCodeProtectedHook {};
+std::atomic<void (*)(void*)> TestDecidedHook {};
+std::atomic<void (*)(int, int)> TestNestedHook {};
 }
 #endif
 
@@ -1703,6 +1705,11 @@ namespace {
         SetKey(NestedResolvedKey, Times);
         Sent = Times <= NestedResolvedLimit;
       }
+#ifdef FEXMAC_TESTING
+      if (auto Hook = TestNestedHook.load()) {
+        Hook(Signal, Sent ? 1 : 0);
+      }
+#endif
       if (Sent) {
         // A signal SENT to this thread while it is inside the library's own fault handling
         // (SIGSEGV and SIGBUS cannot be blocked there), or a fault inside it that the
@@ -1764,6 +1771,12 @@ namespace {
     const Decision D = DecideSignal(Info, static_cast<ucontext_t*>(RawContext), false);
     const bool Sent = D.Sent;
     const bool Resolved = D.Resolved;
+#ifdef FEXMAC_TESTING
+    // The decision is made; the handling has not started.
+    if (auto Hook = TestDecidedHook.load()) {
+      Hook(Info->si_addr);
+    }
+#endif
     const bool Handled = !Sent && fexmac_handle_fault(Signal, Info, RawContext) != 0;
     if (Handled) {
       LeaveOwnCode();
@@ -1972,6 +1985,18 @@ int fexmac_testing_is_sent_signal_nested(const siginfo_t* info, const void* ucon
   return fexmac::ClassifySignal(info, static_cast<const ucontext_t*>(ucontext), true).Sent ? 1 : 0;
 }
 
+// Tests: the whole decision for a signal (bit 0 sent, bit 1 resolved), outside (nested 0) or
+// inside (1) the library's handling: fexmac_testing_classify never records and reads no
+// record; fexmac_testing_decide decides as the library's own handler does and records.
+int fexmac_testing_classify(const siginfo_t* info, const void* ucontext, int nested) {
+  const fexmac::Decision D = fexmac::ClassifySignal(info, static_cast<const ucontext_t*>(ucontext), nested != 0);
+  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0);
+}
+int fexmac_testing_decide(siginfo_t* info, void* ucontext, int nested) {
+  const fexmac::Decision D = fexmac::DecideSignal(info, static_cast<ucontext_t*>(ucontext), nested != 0);
+  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0);
+}
+
 void fexmac_testing_fault_inside_handler(int enable, volatile uint32_t* fired) {
   fexmac::TestFaultFired.store(enable ? fired : nullptr);
   if (!enable) {
@@ -2014,6 +2039,14 @@ void fexmac_testing_set_classify_hook(void (*hook)(void* fault_address)) {
 
 void fexmac_testing_set_fault_hook(void (*hook)(void* fault_address)) {
   fexmac::TestFaultHook.store(hook);
+}
+
+void fexmac_testing_set_decided_hook(void (*hook)(void* fault_address)) {
+  fexmac::TestDecidedHook.store(hook);
+}
+
+void fexmac_testing_set_nested_hook(void (*hook)(int signal, int deferred)) {
+  fexmac::TestNestedHook.store(hook);
 }
 
 void fexmac_testing_no_safe_point_for_embedder_faults(int mode) {

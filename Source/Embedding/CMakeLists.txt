@@ -432,7 +432,7 @@ target_link_libraries(fexmac_backpatch_test PRIVATE fexmac_testing)
 # Signals sent to threads running guest code (round 5 gate): the two reviews' tests, adopted,
 # and the rule's unit tests. Linked against the fexmac_testing build (the fault hook and the
 # classification hooks).
-add_executable(fexmac_sent_review_test tests/SentReviewTest.c tests/TestSupport.c)
+add_executable(fexmac_sent_review_test tests/SentReviewTest.c tests/SentShapeTest.c tests/TestSupport.c)
 set_target_properties(fexmac_sent_review_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
 target_include_directories(fexmac_sent_review_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(fexmac_sent_review_test PRIVATE -Wall -Wextra -Wno-unused-function)

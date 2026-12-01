@@ -221,6 +221,11 @@ int RunSubtests(int argc, char** argv, const struct Subtest* Subtests, size_t Co
   Shared = mmap(NULL, (size_t)PageSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   setvbuf(stdout, NULL, _IOLBF, 0);
 
+  /* FEXMAC_TEST_TIMEOUT=seconds replaces the timeout (a subtest known to hang need not be
+   * waited for in full). */
+  if (getenv("FEXMAC_TEST_TIMEOUT") && atoi(getenv("FEXMAC_TEST_TIMEOUT")) > 0) {
+    TimeoutSeconds = (unsigned)atoi(getenv("FEXMAC_TEST_TIMEOUT"));
+  }
   if (argc > 1) {
     for (size_t i = 0; i < Count; ++i) {
       if (strcmp(argv[1], Subtests[i].Name) == 0) {
@@ -254,9 +259,28 @@ int RunSubtests(int argc, char** argv, const struct Subtest* Subtests, size_t Co
     return 2;
   }
 
+  /* FEXMAC_TEST_ONLY=name[,name...] runs only those subtests, each with every check of a full
+   * run (how it must end, its standard error, the shared page), which naming a subtest as
+   * the argument does not apply. */
+  const char* Only = getenv("FEXMAC_TEST_ONLY");
   int Failed = 0;
+  size_t Ran = 0;
   for (size_t i = 0; i < Count; ++i) {
     const struct Subtest* T = &Subtests[i];
+    if (Only) {
+      const size_t Length = strlen(T->Name);
+      int Named = 0;
+      for (const char* At = Only; (At = strstr(At, T->Name)) != NULL; At += Length) {
+        if ((At == Only || At[-1] == ',') && (At[Length] == ',' || At[Length] == '\0')) {
+          Named = 1;
+          break;
+        }
+      }
+      if (!Named) {
+        continue;
+      }
+    }
+    ++Ran;
     printf("%s\n", T->Name);
     memset((void*)Shared, 0, (size_t)PageSize);
     int Pipe[2];
@@ -327,7 +351,7 @@ int RunSubtests(int argc, char** argv, const struct Subtest* Subtests, size_t Co
     free(Errors);
     Failed += Passed ? 0 : 1;
   }
-  printf("%s: %zu subtests, %d failed\n", Failed ? "FAIL" : "PASS", Count, Failed);
+  printf("%s: %zu subtests, %d failed\n", Failed ? "FAIL" : "PASS", Ran, Failed);
   return Failed ? 1 : 0;
 }
 
