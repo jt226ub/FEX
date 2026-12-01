@@ -2468,6 +2468,16 @@ void fexmac_testing_set_nested_hook(void (*hook)(int signal, int deferred)) {
   fexmac::TestNestedHook.store(hook);
 }
 
+// Round 2's test-only calls on the handler of d65f52652: nothing is reported (the tests then
+// print no kept deliveries) and no trampoline is known.
+void fexmac_testing_set_delivery_hook(void (*hook)(const fexmac_testing_delivery* delivery)) {
+  (void)hook;
+}
+
+uint64_t fexmac_testing_signal_trampoline(void) {
+  return 0;
+}
+
 void fexmac_testing_no_safe_point_for_embedder_faults(int mode) {
   fexmac::TestNoSafePointForEmbedder.store(mode);
 }

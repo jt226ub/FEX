@@ -98,6 +98,32 @@ FEXMAC_EXPORT void fexmac_testing_set_decided_hook(void (*hook)(void* fault_addr
  * deferred 1 (raised again when the handling is left, or dropped), 0 (taken for a fault of
  * the handling itself: the default action is restored). Runs inside the signal handler. */
 FEXMAC_EXPORT void fexmac_testing_set_nested_hook(void (*hook)(int signal, int deferred));
+/* What the library's own signal handler did with one SIGSEGV or SIGBUS: the interrupted pc,
+ * the fault address and syndrome of its context when it arrived, the decision (as
+ * fexmac_testing_classify), and the outcome. Reported through the hook (NULL to stop), which
+ * runs inside the signal handler, just before the previous handler is called if it is. */
+typedef struct fexmac_testing_delivery {
+  int signal;
+  int nested; /* arrived inside the library's own fault handling */
+  int decision;
+  int outcome;
+  uint64_t pc;
+  uint64_t far;
+  uint32_t esr;
+} fexmac_testing_delivery;
+enum {
+  FEXMAC_TESTING_DELIVERY_HANDED_ON = 1,      /* the previous handler is called with it */
+  FEXMAC_TESTING_DELIVERY_HANDLED = 2,        /* the library took it for one of its faults */
+  FEXMAC_TESTING_DELIVERY_RUN_AGAIN = 3,      /* nothing done: the fault's own signal on top of a handler call */
+  FEXMAC_TESTING_DELIVERY_DROPPED = 4,        /* taken for sent, nobody to hand it to */
+  FEXMAC_TESTING_DELIVERY_DEFERRED = 5,       /* raised again when the handling is left */
+  FEXMAC_TESTING_DELIVERY_DEFAULT_ACTION = 6, /* the default action restored (and, for a sent one, the signal sent again) */
+};
+FEXMAC_EXPORT void fexmac_testing_set_delivery_hook(void (*hook)(const fexmac_testing_delivery* delivery));
+/* The return address inside the kernel's signal trampoline that fexmac_install_fault_handlers
+ * learned (a handler call that has not started has its pc less than 256 bytes before it), or
+ * 0 if it has not. */
+FEXMAC_EXPORT uint64_t fexmac_testing_signal_trampoline(void);
 FEXMAC_EXPORT void fexmac_testing_overrun_code_buffer(fexmac_thread* thread);
 
 /* Logs a core message at info level, outside any fault handler. */

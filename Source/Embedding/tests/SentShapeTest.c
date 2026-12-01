@@ -37,10 +37,12 @@
 #include "TestSupport.h"
 #include "fexmac_testing.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -107,13 +109,12 @@ static uint64_t FindMainStackGuard(void) {
   return Best;
 }
 
-/* The stated limit of a sent SIGBUS, in the one form a test that sends SIGBUS to a thread
- * running guest code has to live with: a SIGBUS that merges with a fault the kernel resolves
- * while the TRANSLATOR reads the guest's code is taken for a failure of that read, and the
- * run stops with a fetch fault at code that is there. The translation made from the failed
- * read stays, so every later run stops the same way until the code is invalidated (seen in
- * 1 run of 30 to 60 of nested-sigbus-many-pages while other tests kept the machine's memory
- * busy; in none alone). Returns 1 for such a stop, after invalidating the code. */
+/* A sent SIGBUS that merged with a fault the kernel resolved while the TRANSLATOR read the
+ * guest's code used to fail that read: the run stopped with a fetch fault at code that is
+ * there, and the translation made from the failed read stayed until the code was invalidated
+ * (1 run of 30 to 60 of nested-sigbus-many-pages while other tests kept the machine's memory
+ * busy). The read is run again now (guarded-read-*). Returns 1 for such a stop, after
+ * invalidating the code so that the test can go on and count it: there must be none. */
 static int FetchFaultByMergedBus(fexmac_context* Context, const fexmac_stop* Stop, const uint8_t* Code) {
   if (Stop->reason != FEXMAC_STOP_GUEST_FAULT || Stop->access != FEXMAC_ACCESS_EXECUTE || Stop->fault_address < (uint64_t)(uintptr_t)Code ||
       Stop->fault_address >= (uint64_t)(uintptr_t)Code + 0x10000) {
@@ -132,7 +133,39 @@ static int LibraryInstalled(int Signal, const struct sigaction* Library) {
 /* ======== signals that coincide with real faults ======== */
 
 enum { F_UNMAPPED, F_NULL, F_NONE, F_STACK_TAGGED, F_SHARED_WRITE, F_STACK_GUARD };
-enum { A_EXACT, A_TOTAL, A_COALESCED };
+enum { A_EXACT, A_COALESCED };
+
+/* What the library did with every delivery of the signal being sent that it did NOT hand to
+ * the embedder's handler (it took it for one of its faults, or did nothing with it): kept so
+ * that a signal that never arrives can be named (third review, (c)). */
+static int KeptSignal;
+static fexmac_testing_delivery Kept_[64];
+static atomic_int KeptCount;
+static void KeepDelivery(const fexmac_testing_delivery* D) {
+  if (D->signal != KeptSignal || D->outcome == FEXMAC_TESTING_DELIVERY_HANDED_ON || D->outcome == FEXMAC_TESTING_DELIVERY_DEFERRED) {
+    return;
+  }
+  const int At = atomic_fetch_add(&KeptCount, 1);
+  if (At < 64) {
+    Kept_[At] = *D;
+  }
+}
+static void PrintKept(const uint8_t* Code) {
+  const int Count = atomic_load(&KeptCount);
+  for (int i = 0; i < Count && i < 64; ++i) {
+    const fexmac_testing_delivery* D = &Kept_[i];
+    Dl_info Where;
+    memset(&Where, 0, sizeof Where);
+    dladdr((void*)(uintptr_t)D->pc, &Where);
+    printf("  kept by the library: signal %d%s, pc 0x%llx (%s%s), fault address 0x%llx, ESR 0x%x, decision %s%s, outcome %s\n", D->signal,
+           D->nested ? " inside its handling" : "", (unsigned long long)D->pc, Where.dli_sname ? Where.dli_sname : "no symbol",
+           D->pc >= (uint64_t)(uintptr_t)Code && D->pc < (uint64_t)(uintptr_t)Code + 0x10000 ? ", guest memory" : "", (unsigned long long)D->far, D->esr,
+           D->decision & 4 ? "run again" : D->decision & 1 ? "sent" : "fault", D->decision & 2 ? " (inferred)" : "",
+           D->outcome == FEXMAC_TESTING_DELIVERY_HANDLED ? "handled as the library's fault" :
+           D->outcome == FEXMAC_TESTING_DELIVERY_RUN_AGAIN ? "nothing done (run again)" :
+           D->outcome == FEXMAC_TESTING_DELIVERY_DROPPED ? "dropped" : "default action");
+  }
+}
 
 static atomic_int CoGot[NSIG];
 static atomic_int CoCoincided;
@@ -195,6 +228,10 @@ static void Coincide(const char* Name, int Fault, int Sent, int Ignored, int Acc
   fexmac_install_fault_handlers();
   struct sigaction Library;
   sigaction(SIGSEGV, NULL, &Library);
+  KeptSignal = Sent;
+  if (Sent != SIGINT && !Ignored) {
+    fexmac_testing_set_delivery_hook(KeepDelivery);
+  }
 
   const int Write = Fault == F_SHARED_WRITE;
   uint8_t* Reservation = mmap(NULL, (size_t)1 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -261,31 +298,30 @@ static void Coincide(const char* Name, int Fault, int Sent, int Ignored, int Acc
   printf("  %d %s sent; the embedder's handler got SIGSEGV %d, SIGBUS %d, SIGINT %d (%d of them carrying the fault's address); %d not seen within 1 s\n",
          atomic_load(&Sender.Sent), Sent == SIGSEGV ? "SIGSEGV" : Sent == SIGBUS ? "SIGBUS" : "SIGINT", Segv, Bus, Int, atomic_load(&CoCoincided),
          atomic_load(&Sender.Lost));
-  Check(Runs > 0 && Other == 0 && FetchFaults <= 20, "%s: every run ended with the guest's fault at its address, with the right access", Name);
+  fexmac_testing_set_delivery_hook(NULL);
+  /* With a real SIGBUS fault the library keeps that fault's own SIGBUS: nothing to name. */
+  const int RealIsSent = (Fault == F_NONE || Fault == F_STACK_TAGGED) ? SIGBUS : SIGSEGV;
+  if (!Ignored && Sent != SIGINT && Sent != RealIsSent && atomic_load(&KeptCount) > 0) {
+    printf("  %d of the sent signals were not handed on:\n", atomic_load(&KeptCount));
+    PrintKept(Code);
+  }
+  Check(Runs > 0 && Other == 0 && FetchFaults == 0, "%s: every run ended with the guest's fault at its address, with the right access", Name);
   Check(LibraryInstalled(SIGSEGV, &Library) && LibraryInstalled(SIGBUS, &Library), "%s: the library's handlers are still installed", Name);
   if (!Ignored) {
     const int Own = Sent == SIGSEGV ? Segv : Sent == SIGBUS ? Bus : Int;
     if (Accounting == A_EXACT && Sent == SIGBUS) {
       /* A sent SIGBUS that merges with a fault the kernel resolves while the library runs
-       * the guest (a page-in of translated code, say) is taken for that fault: the stated
-       * limit. Seen 1 in 2,000 in one run of 34 under load. Everything that coincides with
-       * the REAL fault must arrive. */
+       * the guest is taken for that fault if the library handles such faults there: the
+       * stated limit. Seen 1 in 2,000 in 3 runs of about 100 under load; allowed 1 in 200.
+       * Whatever the library kept is printed above with its pc, address and decision, so
+       * that the limit can be told from a loss. Everything that coincides with the REAL
+       * fault must arrive. */
       const int Lost = atomic_load(&Sender.Lost);
       Check(Own + Lost == Sender.Count && Segv + Bus + Int == Own && Lost <= Sender.Count / 200,
             "%s: every sent SIGBUS reached the embedder's handler as SIGBUS, and nothing else did (%d lost to merges with resolved faults)", Name, Lost);
     } else if (Accounting == A_EXACT) {
       Check(Own == Sender.Count && Segv + Bus + Int == Sender.Count && atomic_load(&Sender.Lost) == 0,
             "%s: every sent signal reached the embedder's handler under its own number, and nothing else did", Name);
-    } else if (Accounting == A_TOTAL) {
-      /* A real SIGSEGV at a MAPPED address under which a sent SIGBUS waits is indistinguishable
-       * from a sent SIGSEGV over a real SIGBUS: the pair is read that way round, the SIGBUS
-       * handled as the fault and the SIGSEGV handed on. One signal reaches the handler for
-       * every one sent, sometimes under the other number. */
-      /* ... except a SIGBUS lost to a merge with a resolved fault that the library handles
-       * (the stated limit, as for the exact form above): 1 of 2,000 in 2 of 40 runs. */
-      const int Lost = atomic_load(&Sender.Lost);
-      Check(Segv + Bus + Int + Lost == Sender.Count && Lost <= Sender.Count / 200,
-            "%s: one signal reached the embedder's handler for every one sent (%d lost to merges with resolved faults)", Name, Lost);
     } else {
       /* Sent and real are the same signal: the kernel keeps one pending bit, one delivery. */
       Check(Own + atomic_load(&Sender.Lost) == Sender.Count && Segv + Bus + Int == Own,
@@ -303,8 +339,8 @@ static void TestCoBusUnmapped(void) { Coincide("co-bus-on-unmapped", F_UNMAPPED,
 static void TestCoBusUnmappedIgnored(void) { Coincide("co-bus-on-unmapped-ignored", F_UNMAPPED, SIGBUS, 1, A_EXACT); }
 static void TestCoBusNull(void) { Coincide("co-bus-on-null", F_NULL, SIGBUS, 0, A_EXACT); }
 static void TestCoBusNullIgnored(void) { Coincide("co-bus-on-null-ignored", F_NULL, SIGBUS, 1, A_EXACT); }
-static void TestCoBusSharedWrite(void) { Coincide("co-bus-on-shared-write", F_SHARED_WRITE, SIGBUS, 0, A_TOTAL); }
-static void TestCoBusStackGuard(void) { Coincide("co-bus-on-stack-guard", F_STACK_GUARD, SIGBUS, 0, A_TOTAL); }
+static void TestCoBusSharedWrite(void) { Coincide("co-bus-on-shared-write", F_SHARED_WRITE, SIGBUS, 0, A_EXACT); }
+static void TestCoBusStackGuard(void) { Coincide("co-bus-on-stack-guard", F_STACK_GUARD, SIGBUS, 0, A_EXACT); }
 static void TestCoSegvNone(void) { Coincide("co-segv-on-none", F_NONE, SIGSEGV, 0, A_EXACT); }
 static void TestCoSegvStackTagged(void) { Coincide("co-segv-on-stack-tagged", F_STACK_TAGGED, SIGSEGV, 0, A_EXACT); }
 static void TestCoSegvStackTaggedIgnored(void) { Coincide("co-segv-on-stack-tagged-ignored", F_STACK_TAGGED, SIGSEGV, 1, A_EXACT); }
@@ -500,17 +536,12 @@ static void TestWay2IdenticalRepeat(void) {
 
 /* ======== nested arrivals: many in one handling, and a persistent one ======== */
 
-/* For the faults that keep arriving: Shared[0] becomes 2 once the same thing was looked at
- * more than 16 times AND for at least 0.9 s (the library gives up after more than 16 and
- * more than 1 s), else it is 1. The driver checks it after the process ended. */
-static _Atomic(uint64_t) KeepsSince;
-static atomic_int KeepsLooks;
-static void NoteLook(void) {
-  uint64_t Zero = 0;
-  atomic_compare_exchange_strong(&KeepsSince, &Zero, ShNowNs());
-  const int Looks = atomic_fetch_add(&KeepsLooks, 1) + 1;
-  Shared[0] = Looks > 16 && ShNowNs() - atomic_load(&KeepsSince) >= 900000000ull ? 2 : 1;
-  Shared[1] = (uint32_t)Looks;
+/* For the faults that never go away: Shared[0] is 1 + the number of times the library let the
+ * faulting instruction run again before it took the fault for what it is. The driver checks
+ * it after the process ended: it must be 1 (not once). */
+static atomic_int LooksBeforeGivingUp;
+static void NoteLook(int RunsAgain) {
+  Shared[0] = (uint32_t)(1 + atomic_fetch_add(&LooksBeforeGivingUp, RunsAgain) + RunsAgain);
 }
 
 static atomic_int NestedDeferred[NSIG], NestedRefused[NSIG];
@@ -522,8 +553,8 @@ static void NestedHook(int Signal, int Deferred) {
     if (Now > atomic_load(&NestedMaxInHandling)) {
       atomic_store(&NestedMaxInHandling, Now);
     }
-    NoteLook();
   }
+  NoteLook(Deferred);
 }
 
 static atomic_int CapDelivered[NSIG];
@@ -618,7 +649,7 @@ static void ManyInOneHandling(const char* Name, int Signal) {
   if (FetchFaults) {
     printf("  %d runs stopped with a fetch fault from a SIGBUS merged with the translator's read of the code (the stated limit)\n", FetchFaults);
   }
-  Check(Faults == Runs && FetchFaults <= 20, "%s: every real fault reported", Name);
+  Check(Faults == Runs && FetchFaults == 0, "%s: every real fault reported", Name);
   Check(LibraryInstalled(SIGSEGV, &Library) && LibraryInstalled(SIGBUS, &Library), "%s: the library's handlers are still installed", Name);
   Check(atomic_load(&NestedRefused[SIGSEGV]) + atomic_load(&NestedRefused[SIGBUS]) == 0, "%s: no arrival was taken for a fault of the handler", Name);
   Check(atomic_load(&NestedMaxInHandling) > 16, "%s: one handling did defer more than 16 (otherwise this run shows nothing)", Name);
@@ -630,12 +661,10 @@ static void TestNestedCap(void) { ManyInOneHandling("rv-nested-cap", SIGSEGV); }
 static void TestNestedBusMany(void) { ManyInOneHandling("nested-sigbus-many-pages", SIGBUS); }
 
 /* A fault inside the handling that never goes away although the protection allows the access:
- * a read past the end of a file. It is deferred as resolved for as long as it could be a
- * fault the kernel is still resolving (a storm of signals makes one arrive many times in a
- * row), which is more than 16 times and more than a second; then it is taken for a fault of
- * the handler: the default action is restored and the process ends by SIGBUS (the driver
- * checks the signal, the message, and that it took that long). It must neither hang nor end
- * at once. */
+ * a read past the end of a file. The kernel cannot read the byte either, so it is not taken
+ * for resolved even once: a fault of the handler, the default action is restored and the
+ * process ends by SIGBUS (the driver checks the signal, the message, and that the instruction
+ * was not run again). */
 static volatile uint8_t* PastEnd;
 static volatile uint8_t PastSink;
 static void PastEndHook(void* Address) {
@@ -732,12 +761,13 @@ static void TestHostTouchesBusIgnored(void) {
 }
 
 /* The other side: a fault in host code that never goes away although its access is allowed
- * (a read past the end of a file), with SIGBUS ignored. It is dropped while it could be a
- * fault the kernel is still resolving (more than 16 times and more than a second), then the
- * default action is restored and the process ends by SIGBUS. It must neither hang nor live. */
+ * (a read past the end of a file), with SIGBUS ignored. The kernel cannot read the byte
+ * either: the default action is restored at the first look and the process ends by SIGBUS
+ * (Shared[0] counts the looks: 1). It must neither hang nor live nor spin first. */
+static atomic_int PastLooks;
 static void PastDecided(void* Address) {
   (void)Address;
-  NoteLook();
+  Shared[0] = (uint32_t)(atomic_fetch_add(&PastLooks, 1) + 1);
 }
 static void TestHostPastEndBusIgnored(void) {
   signal(SIGBUS, SIG_IGN);
@@ -768,6 +798,319 @@ static void TestHostNoneBusIgnored(void) {
   Shared[0] = 0xDEAD;
   printf("  the read of the inaccessible page returned %u\n", Value);
   Check(0, "host-none-sigbus-ignored: the process ends");
+}
+
+/* A write to MAP_JIT memory while the thread's write protection is on (an embedder's own JIT
+ * bug), with SIGBUS ignored: the entry says rwx, so the access looks allowed, but it never
+ * works. The process ends by SIGBUS at the first look (third review, D-C: a second of spinning
+ * came first). */
+static void TestHostJitWriteBusIgnored(void) {
+  signal(SIGBUS, SIG_IGN);
+  fexmac_install_fault_handlers();
+  volatile uint8_t* Jit = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+  Check(Jit != MAP_FAILED, "a MAP_JIT page");
+  pthread_jit_write_protect_np(0);
+  Jit[0] = 1;
+  pthread_jit_write_protect_np(1);
+  fexmac_testing_set_decided_hook(PastDecided);
+  Jit[8] = 2;
+  Shared[0] = 0xDEAD;
+  printf("  the write to write-protected MAP_JIT memory went through\n");
+  Check(0, "host-jit-write-sigbus-ignored: the process ends");
+}
+
+/* Third review, G1 (reviewer 1's rr-gone-row-ignored): SIGBUS ignored, a host thread touching
+ * ONE page afresh again and again (the same pc and address every time), SIGBUS sent every
+ * 5 ms, 600 times. Each one that merges with a touch is a SIGBUS nobody claims whose access
+ * works: dropped. Counting such arrivals, however spaced, restored the default action and the
+ * next SIGBUS ended the process (13 of 14 runs). The dense form sends without a pause. */
+static atomic_int GoneStop, GoneSent;
+static pthread_t GoneTarget;
+static int GoneDense;
+static void* GoneSender(void* Arg) {
+  (void)Arg;
+  if (GoneDense) {
+    const uint64_t Start = ShNowNs();
+    while (ShNowNs() - Start < 2000000000ull) {
+      pthread_kill(GoneTarget, SIGBUS);
+      atomic_fetch_add(&GoneSent, 1);
+    }
+  } else {
+    for (int i = 0; i < 600; ++i) {
+      pthread_kill(GoneTarget, SIGBUS);
+      atomic_fetch_add(&GoneSent, 1);
+      usleep(5000);
+    }
+  }
+  atomic_store(&GoneStop, 1);
+  return NULL;
+}
+static uint8_t* GonePage;
+static atomic_int GoneMerged;
+static void GoneDecided(void* Address) {
+  if ((uint8_t*)Address >= GonePage && (uint8_t*)Address < GonePage + 0x4000) {
+    atomic_fetch_add(&GoneMerged, 1);
+  }
+}
+static void GoneRow(int Dense, const char* Name) {
+  GoneDense = Dense;
+  signal(SIGBUS, SIG_IGN);
+  fexmac_install_fault_handlers();
+  struct sigaction Library;
+  sigaction(SIGBUS, NULL, &Library);
+  GonePage = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  fexmac_testing_set_decided_hook(GoneDecided);
+  GoneTarget = pthread_self();
+  pthread_t T;
+  pthread_create(&T, NULL, GoneSender, NULL);
+  uint64_t Touches = 0;
+  while (!atomic_load(&GoneStop)) {
+    mmap(GonePage, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    *(volatile uint32_t*)(GonePage + 64) = 7; /* a first touch, same pc and address every time */
+    ++Touches;
+  }
+  pthread_join(T, NULL);
+  fexmac_testing_set_decided_hook(NULL);
+  printf("  %d SIGBUS sent, %llu touches of one page, %d SIGBUS carried the touch's address; the library's SIGBUS handler still installed: %s\n",
+         atomic_load(&GoneSent), (unsigned long long)Touches, atomic_load(&GoneMerged), LibraryInstalled(SIGBUS, &Library) ? "yes" : "NO");
+  Check(atomic_load(&GoneMerged) > 16, "%s: more than 16 sent SIGBUS did merge with a touch of the page (otherwise this run shows nothing)", Name);
+  Check(LibraryInstalled(SIGBUS, &Library), "%s: the process that ignores SIGBUS lives, the library's handler installed", Name);
+}
+static void TestGoneRowIgnored(void) { GoneRow(0, "rr-gone-row-ignored"); }
+static void TestGoneRowDenseIgnored(void) { GoneRow(1, "gone-row-dense-ignored"); }
+
+/* ======== registers that only look like a handler call ======== */
+
+/* Third review, D-A (reviewer 2's framecrash.c): a thread running near the top of its own
+ * mmap'd stack, as a fiber does, with nothing readable above it; x2 = 11 and x3 = the stack's
+ * top, an end-of-buffer pointer 512 bytes above sp. Its last exception was a first touch.
+ * SIGSEGV is sent 200 times. Every one must reach the embedder's handler; reading at x3 to
+ * see whether it is a siginfo ended the process ("fault inside the fault handler").
+ * Unlike the reviewer's probe, x4 points above the stack's top too: which of the two the
+ * library read first depended on how it was compiled (the probe as written passed against
+ * the test build of the library and failed against the production build). */
+__attribute__((naked)) static void SpinShaped(uint64_t NewSP, volatile int* Flag, uint64_t X3, volatile char* Fresh, volatile char* FreshEnd) {
+  /* Touches a fresh page every few microseconds, so that the thread's last exception is a
+   * fault whenever a signal arrives (after a signal it would otherwise be the handler's
+   * return, a system call, and such a signal is told for sent before any register is looked at). */
+  __asm__ volatile("mov x9, sp\n"
+                   "mov sp, x0\n"
+                   "mov x10, x1\n"
+                   "mov x11, x3\n"
+                   "mov x13, x4\n"
+                   "mov x3, x2\n"
+                   "mov x2, #11\n"
+                   "add x4, x3, #64\n"
+                   "1: cmp x11, x13\n"
+                   "b.hs 2f\n"
+                   "strb w2, [x11]\n"
+                   "add x11, x11, #0x4000\n"
+                   "2: mov x14, #20000\n"
+                   "3: subs x14, x14, #1\n"
+                   "b.ne 3b\n"
+                   "ldr w12, [x10]\n"
+                   "cbz w12, 1b\n"
+                   "mov sp, x9\n"
+                   "ret\n");
+}
+static volatile int FiberStop, FiberReady;
+static uint8_t* FiberRegion;
+static atomic_int FiberDelivered;
+static int FiberWay2;
+static void FiberCount(int Signal, siginfo_t* Info, void* Context) {
+  if (FiberWay2 && fexmac_handle_fault(Signal, Info, Context)) {
+    return;
+  }
+  atomic_fetch_add(&FiberDelivered, 1);
+}
+static void* FiberWorker(void* Arg) {
+  (void)Arg;
+  uint8_t* Top = FiberRegion + 0x8000; /* [0, 0x8000) rw, [0x8000, 0xC000) PROT_NONE */
+  const size_t FreshSize = (size_t)1 << 30;
+  volatile char* Fresh = mmap(NULL, FreshSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  FiberReady = 1;
+  SpinShaped((uint64_t)(uintptr_t)(Top - 512), &FiberStop, (uint64_t)(uintptr_t)Top, Fresh, Fresh + FreshSize);
+  return NULL;
+}
+static void FrameUnreadable(int Way2, const char* Name) {
+  FiberWay2 = Way2;
+  struct sigaction A;
+  memset(&A, 0, sizeof A);
+  A.sa_sigaction = FiberCount;
+  A.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &A, NULL);
+  if (!Way2) {
+    fexmac_install_fault_handlers();
+  }
+  FiberRegion = mmap(NULL, 0xC000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mprotect(FiberRegion + 0x8000, 0x4000, PROT_NONE);
+  pthread_t T;
+  pthread_create(&T, NULL, FiberWorker, NULL);
+  while (!FiberReady) {
+  }
+  usleep(20000);
+  const int Count = 200;
+  for (int i = 0; i < Count; ++i) {
+    pthread_kill(T, SIGSEGV);
+    usleep(500);
+  }
+  usleep(50000);
+  FiberStop = 1;
+  pthread_join(T, NULL);
+  printf("  x2 = 11, x3 = the top of the thread's stack, nothing readable above: %d of %d sent SIGSEGV reached the embedder's handler\n",
+         atomic_load(&FiberDelivered), Count);
+  Check(atomic_load(&FiberDelivered) == Count, "%s: every sent SIGSEGV delivered, the process alive", Name);
+}
+static void TestFrameUnreadable(void) { FrameUnreadable(0, "frame-unreadable-above-stack"); }
+/* The same with the host owning the signals: there the pc of a handler call is not known, so
+ * the check that the memory can be read is all that stands between the registers and a read. */
+static void TestFrameUnreadableWay2(void) { FrameUnreadable(1, "frame-unreadable-above-stack-way2"); }
+
+/* Third review, D-B (reviewer 2's forged.c): host code whose registers and stack look like a
+ * handler call for SIGSEGV that has not started, carrying the very fault address and syndrome
+ * of the load it then makes from an unmapped address. A real fault: with the library's
+ * handlers and no previous handler the process must end by SIGSEGV, as it does without the
+ * library. Taking it for "sent" (on top of a handler call for the same signal) ran it again
+ * for ever. Way 1: the pc is not the signal trampoline's, so this is no handler call. */
+static sigjmp_buf LookJump;
+static uint64_t LookFar, LookEsr;
+static void LookProbe(int Signal, siginfo_t* Info, void* Context) {
+  (void)Signal;
+  (void)Info;
+  const ucontext_t* U = Context;
+  LookFar = U->uc_mcontext->__es.__far;
+  LookEsr = U->uc_mcontext->__es.__esr;
+  siglongjmp(LookJump, 1);
+}
+__attribute__((naked)) static void LoadShaped(uint64_t NewSP, uint64_t X3, uint64_t X4, uint64_t Address) {
+  __asm__ volatile("mov x9, sp\n mov sp, x0\n mov x10, x3\n mov x3, x1\n mov x4, x2\n mov x2, #11\n ldr w11, [x10]\n mov sp, x9\n ret\n");
+}
+static atomic_int LookCalls;
+static void LookWay2(int Signal, siginfo_t* Info, void* Context) {
+  const int Calls = atomic_fetch_add(&LookCalls, 1) + 1;
+  Shared[0] = (uint32_t)Calls;
+  if (fexmac_handle_fault(Signal, Info, Context)) {
+    return; /* "nothing to do yet" */
+  }
+  if (!fexmac_testing_is_sent_signal(Info, Context)) {
+    _exit(0); /* the library says: a fault, not its own. The host would end here. */
+  }
+  if (Calls > 100000) {
+    _exit(5); /* taken for sent for ever */
+  }
+}
+static void Lookalike(int Way2) {
+  uint8_t* Hole = mmap(NULL, (size_t)1 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  uint8_t* Target = Hole + ((size_t)1 << 29);
+  munmap(Target, 0x4000);
+  struct sigaction A;
+  memset(&A, 0, sizeof A);
+  A.sa_sigaction = LookProbe;
+  A.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &A, NULL);
+  if (!sigsetjmp(LookJump, 1)) {
+    (void)*(volatile uint32_t*)(Target + 8);
+  }
+  printf("  the load faults with FAR 0x%llx ESR 0x%llx\n", (unsigned long long)LookFar, (unsigned long long)LookEsr);
+  fflush(stdout);
+  static uint8_t Stack[65536] __attribute__((aligned(16)));
+  uint8_t* SP = Stack + 32768;
+  siginfo_t* Info = (siginfo_t*)(void*)(SP + 0);
+  memset(Info, 0, sizeof *Info);
+  Info->si_signo = SIGSEGV;
+  ucontext_t* U = (ucontext_t*)(void*)(SP + 128);
+  memset(U, 0, sizeof *U);
+  _STRUCT_MCONTEXT64* M = (_STRUCT_MCONTEXT64*)(void*)(SP + 512);
+  memset(M, 0, sizeof *M);
+  M->__es.__far = LookFar;
+  M->__es.__esr = (uint32_t)LookEsr;
+  U->uc_mcontext = M;
+  if (Way2) {
+    memset(&A, 0, sizeof A);
+    A.sa_sigaction = LookWay2;
+    A.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &A, NULL);
+  } else {
+    signal(SIGSEGV, SIG_DFL);
+    fexmac_install_fault_handlers();
+  }
+  LoadShaped((uint64_t)(uintptr_t)SP, (uint64_t)(uintptr_t)Info, (uint64_t)(uintptr_t)U, (uint64_t)(uintptr_t)(Target + 8));
+  printf("  the load from an unmapped address returned\n");
+  Check(0, "frame-lookalike: the load does not return");
+}
+static void TestLookalikeWay1(void) { Lookalike(0); }
+/* Way 2 (the host owns the signals; the library was never told where the trampoline is): the
+ * lookalike is believed, but only 63 times in a row: the 64th delivery at one pc and address
+ * with nothing else decided in between is decided as if nothing lay under it, a fault. The
+ * host's handler leaves then (exit 0, and Shared[0] says after how many calls: 64). */
+static void TestLookalikeWay2(void) { Lookalike(1); }
+
+/* ======== the translator's own read of guest code ======== */
+
+/* Third review, (a). The guest's code page is inaccessible when the translator reads it; the
+ * read is a guarded one (the fault handler undoes it and the translator takes the bytes for
+ * not executable: a guest fetch fault). Then:
+ *  - genuinely inaccessible: a fetch fault at the code, at once, each time it is run;
+ *  - made accessible again and invalidated: runs;
+ *  - made accessible between the fault and the library's handling of it (the hook), which is
+ *    what a sent SIGBUS merged with a page-in of the code looks like to the handler: nothing
+ *    failed, the read is run again and the code runs. It used to stop with a fetch fault, and
+ *    the translation made from the failed read made every later run stop so too. */
+static uint8_t* GuardedPage;
+static atomic_int GuardedRestored, GuardedLooks;
+static void GuardedDecided(void* Address) {
+  atomic_fetch_add(&GuardedLooks, 1);
+  if (GuardedPage && (uint8_t*)Address >= GuardedPage && (uint8_t*)Address < GuardedPage + 0x4000) {
+    mprotect(GuardedPage, 0x4000, PROT_READ | PROT_WRITE);
+    atomic_fetch_add(&GuardedRestored, 1);
+  }
+}
+static fexmac_stop RunAt(fexmac_thread* Thread, const uint8_t* Code) {
+  fexmac_x86_state S = GetState(Thread);
+  S.rip = (uint64_t)(uintptr_t)Code;
+  SetState(Thread, &S);
+  return Run(Thread);
+}
+static void TestGuardedRead(void) {
+  fexmac_install_fault_handlers();
+  fexmac_context* Context = CreateContext(NULL, NULL);
+  uint8_t* Memory = MapGuestMemory(0x10000);
+  uint8_t* First = Memory;           /* genuinely inaccessible */
+  uint8_t* Second = Memory + 0x4000; /* accessible again before the library handles the fault */
+  First[0] = 0xF4;                   /* hlt */
+  Second[0] = 0xF4;
+  fexmac_thread* Thread = CreateThreadAt(Context, (uint64_t)(uintptr_t)First, (uint64_t)(uintptr_t)(Memory + 0x10000 - 64));
+  fexmac_testing_set_decided_hook(GuardedDecided);
+
+  mprotect(First, 0x4000, PROT_NONE);
+  for (int Round = 0; Round < 3; ++Round) {
+    const int Before = atomic_load(&GuardedLooks);
+    const uint64_t Start = ShNowNs();
+    fexmac_stop Stop = RunAt(Thread, First);
+    printf("  inaccessible code, run %d: reason %d trap %u address 0x%llx access %u, %d faults looked at, %.2f ms\n", Round, Stop.reason,
+           Stop.trap_number, (unsigned long long)Stop.fault_address, Stop.access, atomic_load(&GuardedLooks) - Before, (ShNowNs() - Start) / 1e6);
+    Check(Stop.reason == FEXMAC_STOP_GUEST_FAULT && Stop.trap_number == 14 && Stop.access == FEXMAC_ACCESS_EXECUTE &&
+            Stop.fault_address == (uint64_t)(uintptr_t)First,
+          "code that cannot be read is a fetch fault at it");
+    Check(atomic_load(&GuardedLooks) - Before <= 8 && ShNowNs() - Start < 500000000ull, "reported at once, the read not tried again and again");
+  }
+  mprotect(First, 0x4000, PROT_READ | PROT_WRITE);
+  fexmac_invalidate(Context, (uint64_t)(uintptr_t)First, 0x4000);
+  fexmac_stop Stop = RunAt(Thread, First);
+  Check(Stop.reason == FEXMAC_STOP_HALT, "readable again and invalidated: it runs (reason %d)", Stop.reason);
+
+  mprotect(Second, 0x4000, PROT_NONE);
+  GuardedPage = Second;
+  for (int Round = 0; Round < 2; ++Round) {
+    Stop = RunAt(Thread, Second);
+    printf("  code readable again before the fault is handled, run %d: reason %d trap %u address 0x%llx access %u (restored %d times)\n", Round,
+           Stop.reason, Stop.trap_number, (unsigned long long)Stop.fault_address, Stop.access, atomic_load(&GuardedRestored));
+    Check(Stop.reason == FEXMAC_STOP_HALT, "a read that works by the time the fault is handled did not fail: the code runs");
+  }
+  Check(atomic_load(&GuardedRestored) == 1, "the translator's read did fault once on the inaccessible page");
+  fexmac_testing_set_decided_hook(NULL);
+  fexmac_thread_destroy(Thread);
+  fexmac_context_destroy(Context);
 }
 
 /* ======== the rule, on fabricated contexts ======== */
@@ -833,6 +1176,13 @@ static void TestShapeRule(void) {
   const uint64_t StackTagged = (uint64_t)(uintptr_t)mmap(NULL, 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, VM_MAKE_TAG(VM_MEMORY_STACK), 0) + 8;
   const uint64_t SharedHole = FindSharedHole();
   const uint64_t Guard = FindMainStackGuard();
+  char Dir[512], Path[600];
+  MakeTestTempDir(Dir, sizeof Dir, "rule-past-end");
+  snprintf(Path, sizeof Path, "%s/file", Dir);
+  const int Fd = open(Path, O_RDWR | O_CREAT, 0600);
+  ftruncate(Fd, 0x8000);
+  const uint64_t PastEndOfFile = (uint64_t)(uintptr_t)mmap(NULL, 0x8000, PROT_READ, MAP_SHARED, Fd, 0) + 0x4000 + 8;
+  ftruncate(Fd, 0);
   /* Read-only at the maximum: a write there can never have been allowed. */
   mach_vm_address_t MaxRead = 0;
   mach_vm_allocate(mach_task_self(), &MaxRead, 0x4000, VM_FLAGS_ANYWHERE);
@@ -953,6 +1303,60 @@ static void TestShapeRule(void) {
   Row("  ... and the SIGBUS under it, looked at alone, is taken for a fault", Classify(&A, 0), D_FAULT);
   Row("  ... the library's handler deciding the SIGSEGV", fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0), D_AGAIN);
   Row("  ... marks the SIGBUS under it as sent", fexmac_testing_decide(FrameInfo(&A), FrameContext(&A), 0), D_RESOLVED);
+  printf("    where the kernel never raises SIGBUS for the refused access, the SIGSEGV is the fault's and the SIGBUS was sent:\n");
+  Bottom(&A, SIGBUS, ReadFault, Guard, LoadWord);
+  Over(&B, SIGSEGV, &A);
+  Row("the main thread's stack guard: run again", fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0), D_AGAIN);
+  Row("  ... and the SIGBUS under it is marked as sent", fexmac_testing_decide(FrameInfo(&A), FrameContext(&A), 0), D_RESOLVED);
+  Bottom(&A, SIGBUS, ReadFault, Inside, LoadWord);
+  Over(&B, SIGSEGV, &A);
+  Row("an untagged protection-none page in the main thread's stack range: run again", Classify(&B, 0), D_AGAIN);
+  Bottom(&A, SIGBUS, WriteFault, SharedHole, StoreWord);
+  Over(&B, SIGSEGV, &A);
+  Row("a write into the shared region's unused space: run again", fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0), D_AGAIN);
+  Row("  ... and the SIGBUS under it is marked as sent", fexmac_testing_decide(FrameInfo(&A), FrameContext(&A), 0), D_RESOLVED);
+  Bottom(&A, SIGBUS, ReadFault, SharedHole, LoadWord);
+  Over(&B, SIGSEGV, &A);
+  Row("a READ there raises SIGBUS: the SIGBUS is the fault's, the SIGSEGV was sent", Classify(&B, 0), D_RESOLVED);
+  Bottom(&A, SIGBUS, WriteFault, MaxReadOnly, StoreWord);
+  Over(&B, SIGSEGV, &A);
+  Row("a write to memory read-only at its maximum raises SIGBUS: the SIGSEGV was sent", Classify(&B, 0), D_RESOLVED);
+
+  printf("  where the pc of a handler call cannot be checked (the trampoline is not known here: way 2), the 64th in a row is decided as if nothing lay under it:\n");
+  Check(fexmac_testing_signal_trampoline() == 0, "the library's handlers are not installed in this test: no trampoline known");
+  for (int i = 1; i <= 64; ++i) {
+    Bottom(&A, SIGSEGV, ReadFault, Unmapped, LoadWord);
+    Over(&B, SIGSEGV, &A);
+    const int Got = fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0);
+    if (i == 1 || i == 63 || i == 64 || Got != D_RESOLVED) {
+      Row(i < 64 ? "SIGSEGV over SIGSEGV, no mapping: sent" : "the 64th in a row: no mapping, a fault", Got, i < 64 ? D_RESOLVED : D_FAULT);
+    }
+  }
+  for (int i = 1; i <= 64; ++i) {
+    Bottom(&A, SIGINT, ReadFault, Unmapped, LoadWord);
+    Over(&B, SIGSEGV, &A);
+    const int Got = fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0);
+    if (i == 1 || i == 63 || i == 64 || Got != D_AGAIN) {
+      Row(i < 64 ? "SIGSEGV over SIGINT, no mapping: run again" : "the 64th in a row: a fault", Got, i < 64 ? D_AGAIN : D_FAULT);
+    }
+  }
+  for (int i = 1; i <= 40; ++i) {
+    Bottom(&A, SIGINT, ReadFault, Unmapped, LoadWord);
+    Over(&B, SIGSEGV, &A);
+    (void)fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0);
+  }
+  Bottom(&A, SIGBUS, ReadFault, Refused, LoadWord);
+  Row("(40 more of them, then any other decision ends the row)", fexmac_testing_decide(FrameInfo(&A), FrameContext(&A), 0), D_FAULT);
+  for (int i = 1; i <= 40; ++i) {
+    Bottom(&A, SIGINT, ReadFault, Unmapped, LoadWord);
+    Over(&B, SIGSEGV, &A);
+    const int Got = fexmac_testing_decide(FrameInfo(&B), FrameContext(&B), 0);
+    if (i == 40 || Got != D_AGAIN) {
+      Row("so 40 more are run again", Got, D_AGAIN);
+    }
+  }
+  Bottom(&A, SIGBUS, ReadFault, Refused, LoadWord);
+  (void)fexmac_testing_decide(FrameInfo(&A), FrameContext(&A), 0);
 
   printf("  on top of a handler call for a signal of a LOWER number (SIGINT): the fault's own signal may be this one:\n");
   Bottom(&A, SIGINT, ReadFault, Unmapped, LoadWord);
@@ -1042,7 +1446,62 @@ static void TestShapeRule(void) {
   Row("inside the library's handling, a permission fault allowed now (MAP_JIT reports rwx): a fault", Classify(&A, 1), D_FAULT);
   Bottom(&A, SIGBUS, ReadFault, Refused, LoadWord);
   Row("inside the library's handling, refused now: a fault", Classify(&A, 1), D_FAULT);
+  Bottom(&A, SIGBUS, ReadFault, PastEndOfFile, LoadWord);
+  Row("inside the library's handling, past the end of a file (allowed, but the kernel cannot read it): a fault", Classify(&A, 1), D_FAULT);
   Check(RuleFailures == 0, "shape-rule: every row decided as stated (%d wrong)", RuleFailures);
+}
+
+/* With the library's handlers installed the pc of a handler call is known: the entry of the
+ * kernel's signal trampoline, a few instructions before the return address the library's
+ * handler was called with (56 bytes here). Registers and a frame that only look like a
+ * handler call, at any other pc, are not one (third review, D-B); nor is anything read at
+ * x3 or x4 that the kernel says cannot be read (D-A). */
+static void TestShapeRuleTrampoline(void) {
+  static struct Frame A, B;
+  fexmac_install_fault_handlers();
+  const uint64_t Trampoline = fexmac_testing_signal_trampoline();
+  printf("  the library's handler returns to 0x%llx in the kernel's trampoline\n", (unsigned long long)Trampoline);
+  Check(Trampoline != 0, "the trampoline was learned at install");
+  uint8_t* Reservation = mmap(NULL, (size_t)1 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const uint64_t Unmapped = (uint64_t)(uintptr_t)Reservation + ((size_t)1 << 29) + 8;
+  munmap((void*)(uintptr_t)(Unmapped - 8), 0x4000);
+  const uint32_t ReadFault = 0x92000007;
+  static const struct {
+    int64_t Before;
+    int Want;
+    const char* What;
+  } Rows[] = {
+    {56, D_AGAIN, "pc 56 bytes before it (the trampoline's entry): a handler call; the SIGSEGV over it runs again"},
+    {0, D_AGAIN, "pc at it: inside the span"},
+    {255, D_AGAIN, "pc 255 bytes before it: inside the span"},
+    {256, D_FAULT, "pc 256 bytes before it: not a handler call; no mapping, a fault"},
+    {-4, D_FAULT, "pc 4 bytes after it: not a handler call"},
+  };
+  for (unsigned i = 0; i < sizeof Rows / sizeof Rows[0]; ++i) {
+    Bottom(&A, SIGBUS, ReadFault, Unmapped, LoadWord);
+    Over(&B, SIGSEGV, &A);
+    FrameMachine(&B)->__ss.__pc = Trampoline - (uint64_t)Rows[i].Before;
+    Row(Rows[i].What, Classify(&B, 0), Rows[i].Want);
+  }
+  Bottom(&A, SIGBUS, ReadFault, Unmapped, LoadWord);
+  Over(&B, SIGSEGV, &A);
+  Row("pc somewhere in this program: not a handler call, whatever the registers and the stack say", Classify(&B, 0), D_FAULT);
+  /* x3 and x4 pointing at memory that cannot be read, at the trampoline's entry and elsewhere. */
+  uint8_t* Region = mmap(NULL, 0xC000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mprotect(Region + 0x8000, 0x4000, PROT_NONE);
+  for (int AtEntry = 0; AtEntry < 2; ++AtEntry) {
+    Bottom(&B, SIGSEGV, ReadFault, Unmapped, NopWord);
+    FrameMachine(&B)->__ss.__sp = (uint64_t)(uintptr_t)(Region + 0x8000 - 512);
+    FrameMachine(&B)->__ss.__x[2] = SIGBUS;
+    FrameMachine(&B)->__ss.__x[3] = (uint64_t)(uintptr_t)(Region + 0x8000);
+    FrameMachine(&B)->__ss.__x[4] = (uint64_t)(uintptr_t)(Region + 0x8000 + 128);
+    if (AtEntry) {
+      FrameMachine(&B)->__ss.__pc = Trampoline - 56;
+    }
+    Row(AtEntry ? "x3 and x4 point at unreadable memory, pc at the trampoline's entry: nothing is read" : "x3 and x4 point at unreadable memory: nothing is read",
+        Classify(&B, 0), D_FAULT);
+  }
+  Check(RuleFailures == 0, "shape-rule-trampoline: every row decided as stated (%d wrong)", RuleFailures);
 }
 
 /* ======== one decision: the library's handler does not decide again ======== */
@@ -1106,11 +1565,20 @@ const struct Subtest SentShapeSubtests[] = {
   {"way2-kept-identical-repeat", TestWay2IdenticalRepeat, 0, NULL, NULL, 0},
   {"rv-nested-cap", TestNestedCap, 0, NULL, NULL, 0},
   {"nested-sigbus-many-pages", TestNestedBusMany, 0, NULL, NULL, 0},
-  {"nested-sigbus-persistent", TestNestedBusPersistent, SIGBUS, "fexmac: fault inside the fault handler", NULL, 2},
+  {"nested-sigbus-persistent", TestNestedBusPersistent, SIGBUS, "fexmac: fault inside the fault handler", NULL, 1},
   {"host-touches-sigbus-ignored", TestHostTouchesBusIgnored, 0, NULL, NULL, 0},
-  {"host-past-end-sigbus-ignored", TestHostPastEndBusIgnored, SIGBUS, NULL, NULL, 2},
+  {"host-past-end-sigbus-ignored", TestHostPastEndBusIgnored, SIGBUS, NULL, NULL, 1},
   {"host-none-sigbus-ignored", TestHostNoneBusIgnored, SIGBUS, NULL, NULL, 1},
+  {"host-jit-write-sigbus-ignored", TestHostJitWriteBusIgnored, SIGBUS, NULL, NULL, 1},
+  {"rr-gone-row-ignored", TestGoneRowIgnored, 0, NULL, NULL, 0},
+  {"gone-row-dense-ignored", TestGoneRowDenseIgnored, 0, NULL, NULL, 0},
+  {"frame-unreadable-above-stack", TestFrameUnreadable, 0, NULL, NULL, 0},
+  {"frame-unreadable-above-stack-way2", TestFrameUnreadableWay2, 0, NULL, NULL, 0},
+  {"frame-lookalike-fault-way1", TestLookalikeWay1, SIGSEGV, NULL, NULL, 0},
+  {"frame-lookalike-fault-way2", TestLookalikeWay2, 0, NULL, NULL, 64},
+  {"guarded-read-of-guest-code", TestGuardedRead, 0, NULL, NULL, 0},
   {"shape-rule", TestShapeRule, 0, NULL, NULL, 0},
+  {"shape-rule-trampoline", TestShapeRuleTrampoline, 0, NULL, NULL, 0},
   {"decision-once-handling-way1", TestDecisionOnceHandling, 0, NULL, NULL, 0},
   {"co-bus-on-unmapped", TestCoBusUnmapped, 0, NULL, NULL, 0},
   {"co-bus-on-unmapped-ignored", TestCoBusUnmappedIgnored, 0, NULL, NULL, 0},
