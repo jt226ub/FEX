@@ -1527,11 +1527,12 @@ FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontex
  * code. What it cannot tell: (a) a guest read-modify-write (add [m], r; inc [m]) that does
  * not use an atomic is a load and a store on the host, and on a page the limit makes
  * inaccessible the LOAD faults first: READ, although x86 counts the instruction as a
- * write (on a read-only limit the store faults: WRITE); (b) an access that crosses from
- * an unlimited page into a limited one, when the core runs it as a misaligned access it
- * emulates (scalar ordering's default, also a plain 8-byte load), faults inside the
- * library's emulation: 0; (c) faults in host code inside a fexmac_* call
- * (fexmac_thread_call's stack writes, which are writes): 0. The hardware's own syndrome is
+ * write (on a read-only limit the store faults: WRITE); (b) faults in host code inside a
+ * fexmac_* call (fexmac_thread_call's stack writes, which are writes): 0. (Until the
+ * round 5 gate an access crossing from an unlimited page into a limited one that the core
+ * runs as an emulated misaligned access also gave 0: the fault is handed on with si_addr
+ * set to the limited page, and this function took it for a sent signal; it now reads the
+ * decision made when the fault arrived and answers its kind.) The hardware's own syndrome is
  * not enough either: Apple silicon reports an alignment fault of a misaligned atomic that
  * writes as a read, and an atomic on an inaccessible page as a read. Async-signal-safe;
  * the library recorded the faulting instruction's kind when it handed the fault over

@@ -603,8 +603,12 @@ struct AccCase {
   int Expect; /* 0 no fault, 1 read, 2 write; for limit READ, reads never fault.
                 * Adopted with the documented limits of fexmac_fault_access (fexmac.h):
                 * 3 read under NONE, write under READ (a non-atomic read-modify-write: its
-                * load faults first); 4 the access kind 0 (a crossing access the library
-                * emulates), under READ only if it writes. */
+                * load faults first); 4 a crossing access the library emulates that
+                * writes, 5 one that reads (under READ only if it writes). Until the
+                * round 5 gate these answered 0 (fexmac.h's limit (b)): the library hands
+                * the fault on with si_addr set to the inaccessible page, which differs from
+                * the alignment fault's FAR, and fexmac_fault_access took the signal for a
+                * sent one; it now reads the decision made when the fault arrived. */
 };
 static int TestAccess(int Limit) {
   struct sigaction Act;
@@ -673,8 +677,8 @@ static int TestAccess(int Limit) {
     int Want = Cases[I].Expect;
     if (Limit == 1 && Want == 1) Want = 0;
     if (Want == 3) Want = Limit == 0 ? 1 : 2;
-    if (Want == 4) Want = 9;               /* a write: faults under both limits, kind 0 */
-    if (Want == 5) Want = Limit == 0 ? 9 : 0; /* a read: faults only under NONE, kind 0 */
+    if (Want == 4) Want = 2;               /* a write: faults under both limits */
+    if (Want == 5) Want = Limit == 0 ? 1 : 0; /* a read: faults only under NONE */
     int Got = atomic_load(&AccFaults) == 0 ? 0 : atomic_load(&AccLast) == FEXMAC_ACCESS_READ ? 1 : atomic_load(&AccLast) == FEXMAC_ACCESS_WRITE ? 2 : 9;
     int Ok = S.reason == FEXMAC_STOP_HALT && Got == Want;
     Bad += !Ok;
