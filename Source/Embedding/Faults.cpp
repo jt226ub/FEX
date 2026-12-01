@@ -1417,7 +1417,10 @@ namespace {
   //     status there: MAP_JIT reports rwx while the thread's own write protection refuses,
   //     and such a fault must stay loud. (One that nothing claims and no previous handler
   //     would take: UnclaimedFaultIsGone, below. One in the translator's guarded read of
-  //     guest code: HandleFault.)
+  //     guest code: HandleFault.) And except on the thread's own interrupt page while nothing
+  //     is asked of the thread and the page is writable: only the thread itself makes it
+  //     writable, so no store of its own faulted for its protection, and the SIGBUS is
+  //     taken for SENT.
   //  e. Address 0: the instruction of the INTERRUPTED code decides whether a fault at 0 is
   //     possible ("Address 0" above); if it is, a and b apply with "no mapping".
   // THE FAULT'S OWN SIGNAL ON TOP OF ANOTHER HANDLER CALL (b, c, e) cannot be handled where it
@@ -1748,6 +1751,17 @@ namespace {
     return D;
   }
 
+  // On the thread's own interrupt page while no stop or resync is asked of it.
+  bool OnOwnInterruptPageUnasked(uint64_t Address) {
+    auto* Current = GetCurrentThread();
+    if (!Current) {
+      return false;
+    }
+    const auto Page = reinterpret_cast<uint64_t>(InterruptPage(Current));
+    return Address >= Page && Address < Page + FEXCore::Utils::FEX_HOST_PAGE_SIZE && Current->StopRequested.load() == 0 &&
+           Current->ResyncRequested.load() == 0;
+  }
+
   Decision ClassifySignal(const siginfo_t* Info, const ucontext_t* Context, bool Nested, bool IgnoreHandlerCalls = false) {
     if (Info->si_code == SI_USER || Info->si_code == SI_QUEUE || Info->si_code == SI_TIMER || Info->si_code == SI_ASYNCIO ||
         Info->si_code == SI_MESGQ) {
@@ -1843,6 +1857,18 @@ namespace {
       return FaultOnHandlerCall(nullptr, nullptr);
     }
     if (Nested && Status <= 0x0B && AccessWorksNow(Context)) {
+      return IsSentInferred;
+    }
+    if (!Nested && PageFault && OnOwnInterruptPageUnasked(FAR) && AccessWorksNow(Context)) {
+      // The thread's own interrupt page, with no request pending and writable now. Only
+      // this thread ever makes it writable, so a store of its own that really faulted (for
+      // a request answered meanwhile) finds it read-only here: this one did not fault for
+      // the page's protection. A SIGBUS sent to the thread that merged with a fault the
+      // kernel resolved there. HandleInterruptPage took it for a request answered meanwhile
+      // and the sent SIGBUS was lost (traced: co-bus-on-unmapped, pc at the store that ends
+      // a signal-deferring section, ESR 0x9200004b). With a request pending nothing is
+      // asked: that is the common real fault here, and it must not pay for a look at the
+      // mapping.
       return IsSentInferred;
     }
     return IsFault;

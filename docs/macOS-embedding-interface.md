@@ -545,7 +545,12 @@ Limits:
   whose protection another thread lifted before the library looked, which the library must
   keep handling as a fault. The library's page state does not settle it for registered
   memory either: registration itself applies the protection, and the library's own lifts
-  race the fault by design. A SIGBUS that coincides with a real SIGSEGV is recognised
+  race the fault by design. One place is settled: the thread's own interrupt page (the
+  library's page for stop requests) is made writable only by the thread itself, so a SIGBUS
+  there while nothing is asked of the thread and it is writable is a sent one (`interrupt-page-sigbus-while-writable`; this was
+  the one sent SIGBUS that the co-bus tests saw kept in 40 runs of each, traced with the
+  tests' delivery hook to the store that ends a signal-deferring section, ESR 0x9200004b).
+  A SIGBUS that coincides with a real SIGSEGV is recognised
   (`co-bus-on-unmapped`: 2,000 of 2,000);
 - a real SIGSEGV whose cause another thread removed before the library looked (it mapped
   the address) is taken for sent: the instruction runs again; the previous handler, if any,

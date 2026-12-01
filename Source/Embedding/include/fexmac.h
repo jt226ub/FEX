@@ -1513,9 +1513,10 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  *    handles, the signal then lost): at the faulting instruction it cannot be told from a
  *    real protection fault whose protection another thread lifted before the library
  *    looked, which the library must handle as a fault. (A SIGBUS that coincides with a
- *    real SIGSEGV is recognised, see above, and one in the translator's read of guest code
- *    does no harm beyond being lost.) Send SIGSEGV, or another signal, to a thread running
- *    guest code;
+ *    real SIGSEGV is recognised, see above; one in the translator's read of guest code
+ *    does no harm beyond being lost; and one on the library's own per-thread page for stop
+ *    requests is recognised while nothing is asked of the thread and that page is
+ *    writable, because only the thread itself makes it so.) Send SIGSEGV, or another signal, to a thread running guest code;
  *  - a REAL SIGSEGV whose cause another thread removed before the library looked (it mapped
  *    the address) is taken for sent: the instruction runs again; the previous handler, if
  *    any, receives one signal as if sent;
