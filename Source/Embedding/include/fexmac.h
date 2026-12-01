@@ -1443,29 +1443,95 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  * code keeps; it never leaves by a jump), restores the default action and lets the
  * fault happen again.
  *
- * Signals sent to a thread (kill, pthread_kill) are told from faults by the context's
- * syndrome and address (docs/macOS-embedding-interface.md, "Signals sent from outside"),
- * once per signal: the first look decides, every later one (fexmac_handle_fault,
- * fexmac_fault_access) gets the same answer. macOS gives a SIGSEGV or SIGBUS sent from
- * another thread the syndrome and address of a fault the thread is taking at that moment
- * if the kernel resolves that fault itself (a first touch of a page, a page-in): exactly
- * what a real fault carries. A SIGSEGV is still told apart (since the round 5 gate):
- * macOS raises a real SIGSEGV only for an address with no mapping or an access a stack
- * region refuses (the main thread's stack guard); a SIGSEGV at a mapped address whose
- * access is allowed now, or refused outside a stack region, is taken for sent. Limits:
- *  - a REAL SIGSEGV whose cause another thread removed before the library looked (it
- *    mapped the address) is taken for sent: the instruction runs again; with way 1 the
- *    previous handler, if any, receives it as a sent signal; with none (default action
- *    or ignored) it is dropped, never re-sent with the default action, and the library's
- *    handlers stay installed; with way 2 fexmac_handle_fault returns 0 for it. The same
- *    drop applies to a genuinely sent SIGSEGV of that kind when nobody handles SIGSEGV;
- *  - a SIGSEGV sent while the thread takes a REAL SIGSEGV is merged with it by the
- *    kernel: one delivery, the fault's;
- *  - a SIGBUS sent from another thread that coincides with a fault is still taken for a
- *    fault (the guest's page fault at a mapped address, or a fault the library handles,
- *    the signal then lost): it cannot be told from a real protection fault whose
- *    protection another thread lifted before the library looked, which the library must
- *    handle as a fault. Send SIGSEGV, or another signal, to a thread running guest code;
+ * Signals sent to a thread (kill, pthread_kill) are told from faults, once per delivery:
+ * the first look decides, every later one (the library's handling, fexmac_fault_access)
+ * gets the same answer. The whole reasoning and the measurements are in
+ * docs/macOS-embedding-interface.md, "Signals sent from outside". What macOS does (macOS
+ * 27.2, Apple silicon):
+ *  - a SIGSEGV or SIGBUS sent from another thread that is pending when the thread returns
+ *    from a fault carries that fault's syndrome and address: exactly what a real fault
+ *    carries. The kernel has resolved that fault (a first touch, a page-in), or has given
+ *    it up because of the pending signal, in which case the instruction takes it again;
+ *  - every signal pending at that moment is delivered at once, lowest number first, each
+ *    on top of the handler call of the one before, which has not started; the fault's own
+ *    signal is among them. So a sent SIGSEGV that coincides with a real protection fault
+ *    arrives on top of that fault's SIGBUS, and a real fault that coincides with a signal
+ *    of a lower number (a sent SIGBUS under a real SIGSEGV, a SIGINT) arrives on top of
+ *    that signal's handler call, with a pc that is not the faulting instruction;
+ *  - a real fault raises SIGSEGV for an address with no mapping, and SIGBUS for an access a
+ *    mapping refuses, except that it raises SIGSEGV for a refused access in the main
+ *    thread's stack range (64 MB of addresses below the top of the main thread's stack,
+ *    whatever is mapped there) and for a write into the shared region's unused space (about
+ *    51 GB from 0x180000000, no access even at the maximum). It never raises SIGSEGV for an
+ *    access the mapping allows.
+ * The rule:
+ *  - a SIGSEGV or SIGBUS on top of a handler call for the same signal or a higher number:
+ *    sent;
+ *  - a SIGSEGV at the faulting instruction: sent if the mapping allows the access now (it
+ *    merged with a fault the kernel resolved: a first touch, a page-in); a fault if there
+ *    is no mapping, or the mapping's maximum protection refuses the access (it can never
+ *    have been allowed, so no fault there was resolved), or the mapping refuses it in the
+ *    main thread's stack range (where the kernel raises SIGSEGV for that); otherwise sent
+ *    (it merged with a resolved fault and another thread took the access away before the
+ *    look, as the library's own protection changes do);
+ *  - a SIGSEGV on top of handler calls for lower numbers: the same, except that one whose
+ *    access is refused is sent whenever a SIGBUS's handler call is under it (that SIGBUS is
+ *    the fault's own signal);
+ *  - a SIGBUS on top of handler calls for lower numbers: sent if it is a page fault whose
+ *    access the mapping allows now, else the fault's own;
+ *  - a SIGBUS at the faulting instruction: a fault (not examined; see the limits). If the
+ *    library does not claim it, no previous handler exists, and the mapping allows the
+ *    access now, it is dropped like a signal taken for sent (it was sent and merged with a
+ *    resolved fault in host code, or its cause went away): the default action is not
+ *    restored. One that keeps arriving so at one pc and address, more than 16 times and
+ *    for more than a second, with no other fault-shaped delivery on the thread in between,
+ *    is a fault that does not go away (a read past the end of a file): the default action
+ *    is restored and the process ends.
+ * The fault's own signal on top of another handler call is not handled there, because the
+ * context it was delivered with is not the faulting instruction's: the library does nothing
+ * (with way 2 fexmac_handle_fault returns 1 and leaves the context alone), the handler
+ * calls under it run, the instruction runs again and faults again, and that delivery is
+ * handled. A SIGBUS found under a real SIGSEGV is marked as sent in its own siginfo.
+ * A signal taken for sent by this rule goes to the previous handler if there is one. With
+ * none (default action or ignored) it is DROPPED: never re-sent with the default action,
+ * and the library's handlers stay installed, because it may be a real fault whose cause
+ * went away. (Only a signal that shows no fault at all, such as one sent with kill() to a
+ * thread taking no fault, is re-sent with the default action as described under way 1.)
+ * Limits. The first five are limits of what the kernel delivers:
+ *  - a SIGSEGV sent while the thread takes a REAL SIGSEGV, or a SIGBUS sent while it takes
+ *    a real SIGBUS, is merged with it by the kernel: one delivery, the fault's;
+ *  - a SIGBUS sent from another thread that coincides with a fault the kernel resolves is
+ *    taken for a fault (the guest's page fault at a mapped address; a fault the library
+ *    handles, the signal then lost; or, when it coincides with the translator's own read
+ *    of guest code, a guest fetch fault at code that is there, which every later run of
+ *    that code repeats until fexmac_invalidate): at the faulting instruction it cannot be
+ *    told from a real protection fault whose protection another thread lifted before the
+ *    library looked, which the library must handle as a fault. (A SIGBUS that coincides with a real
+ *    SIGSEGV is recognised, see above.) Send SIGSEGV, or another signal, to a thread
+ *    running guest code;
+ *  - a REAL SIGSEGV whose cause another thread removed before the library looked (it mapped
+ *    the address) is taken for sent: the instruction runs again; the previous handler, if
+ *    any, receives one signal as if sent;
+ *  - a sent SIGSEGV that merged with a resolved fault at an address another thread
+ *    unmapped before the library looked, or left without access where the kernel raises
+ *    SIGSEGV for a refused access (see above), is taken for that fault and lost;
+ *  - a real SIGSEGV at a MAPPED address (the main thread's stack range, the shared region's
+ *    unused space) that coincides with a sent SIGBUS looks exactly like a sent SIGSEGV that
+ *    coincides with a real SIGBUS, and is read that way: the SIGBUS is handled as the fault
+ *    (the guest's page fault is reported with signal SIGBUS), the SIGSEGV goes to the
+ *    previous handler. One signal reaches it for the one sent, under the other number;
+ *  - a SIGSEGV taken for sent although its access is refused (the last case of the second
+ *    rule) four times in a row on one thread, at one pc and address and with no other
+ *    SIGSEGV or SIGBUS decided on that thread in between, is taken for a fault the fourth
+ *    time: a real fault the rule does not know of cannot run for ever. A sent signal can
+ *    only be lost to this if the protection is lifted and put back around four consecutive
+ *    runs of one instruction, each with a new signal pending;
+ *  - a handler call that has not started is recognised by the registers the kernel calls a
+ *    handler with (x2 the signal, x3 and x4 pointing just above the stack pointer at its
+ *    siginfo and context, which carry the same fault address and syndrome); a SIGBUS marked
+ *    as sent under a real SIGSEGV is recognised by fexmac_handle_fault only through the
+ *    siginfo the kernel passed (way 2: not through a copy; it is then taken for the fault,
+ *    which is reported once all the same);
  *  - a signal sent while the thread executes a load or store whose base register is
  *    within 64K of address 0 (see the interface document).
  * A SIGSEGV or SIGBUS that arrives while the thread is inside the library's own fault
@@ -1475,7 +1541,12 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  * context are then those of that raise (si_code 2 or 1, si_addr 0, pc in pthread_kill,
  * the library handler's signal mask), not the sender's or the interrupted code's. One
  * that merged with a resolved fault is raised again only if a previous handler would take
- * it. A real fault inside the library's handling ends the process as below.
+ * it. Any number of them may arrive during one handling. A real fault inside the library's
+ * handling ends the process as below; so does a SIGBUS there that keeps arriving at one pc
+ * and address although the mapping allows the access (a read past the end of a file
+ * mapped as guest memory): it is deferred as resolved while it could still be a fault the
+ * kernel gave up for a pending signal, which is up to 16 times or for a second, whichever
+ * ends later; then it is taken for the fault it is.
  *
  * The library does not police handlers it chains to. While a previous handler runs, the
  * library is not handling anything: a fault inside that handler re-enters, is not the
@@ -1496,6 +1567,25 @@ FEXMAC_EXPORT fexmac_result fexmac_install_fault_handlers(void);
 /* Handles a SIGBUS or SIGSEGV if it is one the library expects. `ucontext` is the third
  * argument of an SA_SIGINFO handler. Returns 1 if handled (return from the signal
  * handler immediately), 0 if the fault is not the library's.
+ *
+ * What way 2 must pass, and what this function does with it:
+ *  - `info` and `ucontext` are the ones the kernel passed to the handler for THIS delivery.
+ *    A copy of the siginfo is accepted if it was made for this delivery, by plain
+ *    assignment or field by field; the context must be the kernel's.
+ *  - Call it once per delivery, first. Every call decides afresh whether the signal was
+ *    sent or is a fault; nothing a previous delivery left in a siginfo the host keeps and
+ *    refills is believed.
+ *  - It WRITES into *info: the decision, in the siginfo's reserved padding (__pad, which
+ *    the kernel zeroes for every delivery), and si_addr for a fault left to the embedder
+ *    ("Guest accesses the limit refuses"). `info` must be writable.
+ *  - Every later call for the same delivery (fexmac_fault_access) must be given the SAME
+ *    siginfo, at the same address, and the same context. Given anything else it decides
+ *    again from what it is given, and may answer differently: another thread may have
+ *    changed the mapping, and si_addr was rewritten only in the siginfo passed here.
+ *  - A return of 1 can also mean "nothing to do yet": the signal is a real fault's own,
+ *    delivered on top of another signal's handler call that has not started (see "Signals
+ *    sent to a thread" above). The context is untouched; return from the handler as for
+ *    any 1. The fault is delivered again at its instruction.
  *
  * Async-signal-safe: it allocates nothing, takes no lock that code outside a fault
  * handler holds, and never calls the log callback. It can take two spin locks, each held
@@ -1536,7 +1626,9 @@ FEXMAC_EXPORT int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontex
  * not enough either: Apple silicon reports an alignment fault of a misaligned atomic that
  * writes as a read, and an atomic on an inaccessible page as a read. Async-signal-safe;
  * the library recorded the faulting instruction's kind when it handed the fault over
- * (the context's pc is its resume point by then). Since 2.4.
+ * (the context's pc is its resume point by then). It must be given the siginfo (the same
+ * address) and the context that fexmac_handle_fault was given for this delivery: it reads the
+ * decision recorded there. Since 2.4.
  * A fault the library does not claim may carry a pc inside a back-patch stub (a short piece
  * of translated code outside any block that a misaligned ordered access runs through once
  * it has faulted; round 5): an embedder that inspects the pc must not assume it lies in a

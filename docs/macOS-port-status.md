@@ -1623,7 +1623,7 @@ not built on Linux.
 | `fexmac_allocator_test` (round 5 gate) | The core allocator (rpmalloc) as the build compiles it (the patched copy, see "Found by the round 5 gate"), white box: its source is part of the test. `released-heap-owner` (a heap given back at thread exit through the library's `thread_local` path must not keep the dead thread's id), `recycled-id-not-owner` (a new thread that receives the dead thread's id, retried up to 256 creations and a failure if it never comes, must not pass the owner test for the dead thread's pages and must free through the deferred path), `free-after-own-finalize` (a thread freeing its own block after its heap was given back must take the deferred path), `release-racing-adoption` (a thread taking a heap over the moment it is queued keeps its id as the owner; `ALLOC_ADOPT_ROUNDS`, default 200), `recycled-id-stress` (a thread with the recycled id frees the dead thread's blocks while another thread takes its heap over; `ALLOC_STRESS_ROUNDS`, default 300) | not run there | round 5 gate (`macos/wp-r5-tsan`): 5 of 5, built and hardened; before the patch `released-heap-owner`, `recycled-id-not-owner` and `free-after-own-finalize` failed in 10 of 10 runs and the stress crashed in 1 of 20; `release-racing-adoption` fails on a clear moved after the queueing (10 of 10) |
 | `fexmac_memory_test`, `fexmac_memory_hook_test` (round 5, 1b: fexmac 2.4) | Guest memory changed outside the library: announced changes (`fexmac_memory_changed`, `_wait`) from the same thread, another thread and a signal handler, with and without MULTIBLOCK and with `TSODEFERRED`; an embedder's write-watch (`fexmac_memory_limit`) seeing every kind of guest write once, with both handler arrangements and three handlers chained; the limit honoured by every protection change of the library; the code cache, host-call points and a mixed page under a change; a stress of guest threads rewriting code while host threads and signal handlers announce and limit; the cases without an announcement; the protection-ownership race made deterministic with the test hooks (listed in `docs/macOS-embedding-interface.md`, "Guest memory changed outside the library"). 22 mutants: 21 caught (two of them only in some stress runs: 1 and 5 of 10), one not by design (the cache's lookup key alone ignoring the bytes; its full-bytes hash still rejects the entry) (round 5 working directory, `r5-logs/1b/mutants/final`) | not run | round 5 integration (`00593d0b7`), both, also both Xcode legs: `fexmac_memory_test` 46 (with the integration's `mc-host-call-*` and `mc-undo-*`), `_hook_test` 24, `_review_test` 23, `_review2_test` 26, `_review3_test` 17, `_review4_test` 28, `_review4_hook_test` 2, `_review5_test` 23, `_review5_hook_test` 7, `_ownership_test` 2, `_ownership_churn_test` 1. Before: each review finding's test failed before its fix (`r5-logs/1b/before`, the mutants in `r5-logs/1b/mutants/` and `pass5/mutants/`); under ThreadSanitizer 0 reports for `mc-stress` and the hook test |
 | `fexmac_library_test` (round 4) | The round 4 library tests, linked like `fexmac_c_test`: floating-point mode at the boundary (`fp-*`), logical CPU count (`cpu-count-*`), protections after destroy and unmap, the code cache across binaries (`cache-identity-*`, with four helper embedders), code on mixed host pages (`mixed-page-*`), sent signals and chained handlers (`sent-*`; the round 5 gate adds the `sent-segv-*` storms: 2,000 signals sent during faults the kernel resolves, during the library's own fault handling, and during real faults, with exact accounting); listed in `docs/macOS-embedding-interface.md`, "Round 4 tests" | not run there | 30 of 30, both, on the M6 (the dylib subtest as built only) (`macos/wp-r4-library`); 32 of 32 at the round 4 integration (`mixed-page-stack-*` added); not yet in the physical-Mac job |
-| `fexmac_sent_review_test` (round 5 gate) | Signals sent to threads running guest code, from the two reviews of the sent-signal change, adopted: nested arrivals inside the library's handling, one answer however often a signal is looked at, repeated first touches of one address (counting, ignored, way 2), embedder limits, thread start and exit, safe points, a SIGBUS storm over the handler's own work, a real SIGSEGV racing another thread's mmap/munmap (`rv-toggle`), the main thread's stack guard (with and without a handler); and the rule's unit tests on fabricated contexts (every access form the translator emits, instruction aborts, regions above the address, nested SIGBUS) and one decision per signal in ways 1 and 2. With the test hooks | not run there | round 5 gate (`macos/wp-r5-tsan`): 19 of 19, built and hardened |
+| `fexmac_sent_review_test` (round 5 gate) | Signals sent to threads running guest code, with the test hooks. From the two reviews of the sent-signal change: nested arrivals inside the library's handling, one answer however often a signal is looked at, repeated first touches of one address (counting, ignored, way 2), embedder limits, thread start and exit, safe points, a SIGBUS storm over the handler's own work, a real SIGSEGV racing another thread's mmap/munmap with accessible and inaccessible mappings (`rv-toggle`, `rv-toggle-none`), the main thread's stack guard (with and without a handler). From the two re-reviews: a guest write into the shared region's unused space (`rr-shared-region-*`), a way-2 handler that keeps and refills its siginfo (`rr-way2-*`, `way2-kept-identical-repeat`), more than 16 merged signals inside one handling (`rv-nested-cap`, `nested-sigbus-many-pages`), a persistent SIGBUS inside the handling (`nested-sigbus-persistent`: deferred for a second, then the process ends). Signals that coincide with real faults (`co-*`, 14 subtests: SIGBUS, SIGSEGV and SIGINT sent during unmapped, null, PROT_NONE, stack-tagged, shared-region and stack-guard faults, counted per signal number, and with both signals ignored). A SIGBUS nobody claims with SIGBUS ignored (`host-*`: merges with first touches in host code, a read past the end of a file, an inaccessible page). The rule on fabricated signal frames (`shape-rule`, 76 rows; `sent-rule-access-forms`: every access form the translator emits) and one decision per delivery (`sent-decision-once-way1`, `-way2`, `decision-once-handling-way1`) | not run there | round 5 gate (`macos/wp-r5-tsan`): 48 of 48, built and hardened |
 | `fexmac_library_hook_test` (round 4) | With the test hooks: a code buffer whose guard mapping the kernel refuses (first buffer: clean error, buffer freed; later: the process stops with the reason), thread creation racing code buffer replacement (shows the race only under ThreadSanitizer) | not run there | 4 of 4, both, on the M6 (one feeds MOPS and DC ZVA encodings to the decoder: never executed); not yet in the job |
 | `fexmac_backpatch_test` (round 5, 1a) | With the test hooks: the misaligned back-patch through a stub. Subtests (each in a child): every patchable form (scalar 2/4/8-byte loads and stores, sign-extending loads, push/pop/call/ret, `VECTORTSOSPLIT`, `rep movs`/`stos` elements, `MEMCPYSETTSOWIDE`, best full) leaves the stub shape with the ordering-off result; a full code buffer emulates without rewriting; the order of the steps of making a stub; eight threads on fresh translations; stop requests and signals in a stub; the sent-signal decoder at a stub; code-cache copies patched anew; a fault on the fused copy stub's store. `gap --side load\|store [--form ...] [--best] [--qos background]`: the translator-level straddle test (a writer, three readers and a patcher; must show 0 forbidden with ordering on; exit 4 when starved). `cost`: one patch event and each form's loop through the stub | not run there | round 5 integration (`00593d0b7`): 14 of 14 (with the integration's `ix-stub-*`); 18 of 18 at `44d10594f` with the merged review's `rv-stub-*`, both, `fexmac_review1b_test pair`, `dblstore-mis`, `overlap`, and the gap test 30 s per side, both; every gap form 5 s, built; also both Xcode legs (in the job patch's `backpatch` step) |
 | `Scripts/macos_cache_nospace_tests.py` (round 4) | The code cache on a small disk image filled before each write path (new database, append, rotation, a several-megabyte batch): right answers, drops counted, nothing damaged, recovery once there is space | not run there | 22 of 22 on the M6; not yet in the job |
@@ -2138,33 +2138,69 @@ and the `mc-hook-*` tests named in the design document.
 - **Fixed: a signal sent to a thread running guest code was taken for a fault** (branch
   `macos/wp-r5-tsan`; present on `macos/v1`; found as one misread in the hardened
   `fexmac_library_test sent-segv-during-guest-code`, 2 runs in 400; reworked after two
-  independent reviews; report `round1-work/r5-reports/sent-signal.md`). Two defects of the
-  sent-signal check (`Source/Embedding/Faults.cpp`):
+  independent reviews and again after two re-reviews; reports
+  `round1-work/r5-reports/sent-signal-fable.md` (current), `sent-signal.md`,
+  `sent-signal-v1-a946f5c5b.md`). The defects of the sent-signal check
+  (`Source/Embedding/Faults.cpp`, "Sent signal or fault"):
   - macOS gives a SIGSEGV or SIGBUS sent from another thread the syndrome and address of a
-    fault the thread is taking at that moment, when the kernel resolves that fault itself
-    (a first touch, a page-in): `si_addr` equals FAR, as for a real fault. Such a SIGSEGV
-    was taken for the guest's page fault at a mapped address (1,770 to 1,873 of 2,000
-    signals during first touches), handled silently as one of the library's own faults
-    (lost), or turned into a fetch fault and a hang with file-mapped guest code. Now each
-    signal is decided once (the decision recorded in the siginfo's reserved padding and
-    read by every later look), and a SIGSEGV at a mapped address is taken for sent unless
-    a stack region refuses its access (the main thread's stack guard raises a real SIGSEGV
-    at a mapped address; every other refused access on a mapped page is a SIGBUS).
+    fault the thread is taking at that moment: `si_addr` equals FAR, as for a real fault.
+    Such a SIGSEGV was taken for the guest's page fault at a mapped address (1,770 to 1,873
+    of 2,000 signals during first touches), handled silently as one of the library's own
+    faults (lost), or turned into a fetch fault and a hang with file-mapped guest code.
   - A signal sent while the thread was inside the library's own fault handling ended the
-    process ("fexmac: fault inside the fault handler"). Now it is counted and raised again
-    when the thread leaves the library's code; a SIGBUS there that merged with a fault the
-    kernel resolved (translation or access-flag status, access allowed now) is treated the
-    same.
-  Limits (fexmac.h, interface document): a real SIGSEGV whose address another thread
-  mapped before the look is taken for sent (re-run; never the default action); a SIGSEGV
-  sent during a real SIGSEGV is merged with it by the kernel; a sent SIGBUS that coincides
-  with a fault outside the library's handling is still taken for a fault. Tests:
-  `fexmac_library_test sent-segv-*` (13 storms), `fexmac_sent_review_test` (both reviews'
-  tests, the rule's unit tests, one decision per signal). A first version (`a946f5c5b`)
-  had a 64-repeat backstop and looked at each signal up to three times; the reviews showed
-  a real SIGSEGV racing an mmap then ended the process, and the backstop misread or
-  uninstalled the handler: both removed. The fault path of the library's own faults
-  (SIGBUS) is unchanged; no generated code changes: no cache revision bump.
+    process ("fexmac: fault inside the fault handler").
+  - Signals pending together are delivered lowest number first, each on top of the handler
+    call of the one before. A real fault that coincided with a signal of a lower number (a
+    sent SIGBUS under a real SIGSEGV, a SIGINT under either) therefore arrived with a pc
+    that was not the faulting instruction and was taken for a fault of host code: handed to
+    the embedder's handler as a fault, or the default action was installed and the process
+    died at the next fault (`co-bus-on-unmapped-ignored`, `co-int-on-unmapped-ignored`:
+    death on `8d90fcef8`). Found while the rule was reworked; present on `macos/v1`.
+  What decides now, once per delivery (recorded in the siginfo's reserved padding with the
+  delivery's identity, read by every later look):
+  - where the signal was delivered: on top of a handler call for the same or a higher
+    signal number it was sent; the fault's own signal on top of other handler calls is
+    left alone, the instruction runs again and the fault is handled at its instruction;
+  - for a SIGSEGV at the faulting instruction, what the kernel says of the mapping now:
+    allowed, sent (merged with a fault the kernel resolved); no mapping, a fault; refused
+    where a refused access is a real SIGSEGV (the mapping's maximum protection
+    refuses it too, so it can never have been allowed: the shared region's unused space;
+    or the main thread's stack range, 64 MB of addresses below `kern.usrstack64`), a fault;
+    refused anywhere else, sent (merged
+    with a resolved fault whose access another thread took away), at most three times in a
+    row at one pc and address;
+  - a signal that arrives inside the library's handling is counted and raised again when
+    the thread leaves the library's code, any number of them; a SIGBUS there that looks
+    resolved and keeps arriving at one pc and address (more than 16 times and for more than
+    a second) is then taken for a fault (a read past the end of a file);
+  - a SIGBUS that nothing claims, with no previous handler, whose access the mapping allows
+    now is dropped (a sent SIGBUS merged with a first touch in host code used to restore the
+    default action, and the process died at the next SIGBUS although SIGBUS was ignored:
+    `host-touches-sigbus-ignored`); one that keeps arriving at one pc and address (more
+    than 16 times and for more than a second) is a fault that does not go away and ends the
+    process as before. A count alone will not do: a fault the kernel gives up for a pending
+    signal is taken again, and under a SIGBUS storm the same address arrived up to 16 times
+    in a row.
+  The first rework (`8d90fcef8`) took every refused SIGSEGV at a mapped address outside a
+  region tagged as stack for sent, on the premise that a refused access at a mapped address
+  is always a SIGBUS. It is not: a write into the shared region's unused space (about 51 GB
+  from 0x180000000) raises SIGSEGV, and a guest store there ran again for ever (re-review
+  1; `rr-shared-region-write-*`). It also counted 16 nested arrivals of either signal per
+  handling and then installed the default action (re-review 2; `rv-nested-cap`), and read
+  another delivery's decision from a siginfo a way-2 host keeps and refills
+  (`rr-way2-kept-siginfo`). A first version (`a946f5c5b`) had a 64-repeat backstop and
+  looked at each signal up to three times.
+  Limits (fexmac.h, interface document): a signal sent during a real fault of the same
+  signal number is merged with it by the kernel; a sent SIGBUS that coincides with a fault
+  the kernel resolves is still taken for a fault; a real SIGSEGV whose address another
+  thread mapped before the look is taken for sent (re-run; never the default action); a
+  sent SIGSEGV whose resolved fault's address another thread unmapped before the look is
+  lost; a real SIGSEGV at a mapped address that coincides with a sent SIGBUS is reported
+  with signal SIGBUS and the SIGSEGV handed on. Tests: `fexmac_library_test sent-segv-*`
+  (13 storms), `fexmac_sent_review_test` (48 subtests: the reviews' and re-reviews' tests,
+  signals coinciding with every kind of real fault, the rule row by row, the nested limits,
+  one decision per delivery). The fault path of the library's own faults (SIGBUS) is
+  unchanged; no generated code changes: no cache revision bump; `fexmac.h` stays 2.4.
 
 ## Found by the round 5 integration (fixed in the integration, `macos/wp-r5-integration`)
 

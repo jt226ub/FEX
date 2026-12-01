@@ -71,7 +71,9 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace fexmac {
@@ -165,20 +167,40 @@ namespace {
   //    stale. A fault while it is non-zero is a fault inside the library's handler.
   //    Non-zero also diverts logging away from the log callback.
   //  - EmulatingKey: see HandleMisalignedAtomic.
-  //  - NestedResolvedKey: resolved faults accepted inside the current handling (see
-  //    "Sent signal or fault"); reset when the thread leaves the library's code.
+  //  - NestedRow: the pc and address at which a SIGBUS that looks resolved keeps arriving
+  //    inside the current handling, how many times in a row and since when (KeepsArriving;
+  //    see "Sent signal or fault"); reset when the thread leaves the library's code.
+  //  - RefusedRepeatKey, RefusedWhereKey: how many deliveries in a row were a SIGSEGV taken
+  //    for sent although its access is refused, at one pc and address, and which (the same
+  //    section, RefusedRepeatLimit); reset by any other decision on the thread.
+  //  - GoneRow: the same for a SIGBUS nobody claimed whose access is allowed now
+  //    (UnclaimedFaultIsGone); reset by a fault-shaped delivery at any other pc or address.
   //  - PendingSentKey: counts of sent SIGSEGV (bits 0 to 15) and SIGBUS (above) that arrived while this
   //    thread was inside the library's own fault handling, raised again when it leaves
   //    (LibraryHandler, LeaveOwnCode).
   pthread_key_t OwnDepthKey;
   pthread_key_t EmulatingKey;
-  pthread_key_t NestedResolvedKey;
+  struct RowKeys {
+    pthread_key_t Where;
+    pthread_key_t Repeat;
+    pthread_key_t Since;
+  };
+  RowKeys NestedRow;
+  RowKeys GoneRow;
+  pthread_key_t RefusedRepeatKey;
+  pthread_key_t RefusedWhereKey;
   pthread_key_t PendingSentKey;
   pthread_once_t KeysOnce = PTHREAD_ONCE_INIT;
   void CreateKeys() {
     pthread_key_create(&OwnDepthKey, nullptr);
     pthread_key_create(&EmulatingKey, nullptr);
-    pthread_key_create(&NestedResolvedKey, nullptr);
+    for (RowKeys* Row : {&NestedRow, &GoneRow}) {
+      pthread_key_create(&Row->Where, nullptr);
+      pthread_key_create(&Row->Repeat, nullptr);
+      pthread_key_create(&Row->Since, nullptr);
+    }
+    pthread_key_create(&RefusedRepeatKey, nullptr);
+    pthread_key_create(&RefusedWhereKey, nullptr);
     pthread_key_create(&PendingSentKey, nullptr);
   }
 
@@ -1309,91 +1331,192 @@ namespace {
 
   // ---- Sent signal or fault: one decision per signal ----
   //
-  // macOS delivers a SIGSEGV or SIGBUS sent from another thread (pthread_kill, kill) with
-  // the syndrome and address of a fault the thread is taking at that moment when the kernel
-  // resolves that fault itself (a first touch of a page, a page-in of a file page or of
-  // code, copy-on-write): si_addr equals FAR and the syndrome is an abort, exactly as for a
-  // real fault; si_code is 2 (SIGSEGV) or 1 (SIGBUS) as for any sent signal, and no other
-  // field of the siginfo or of the exception state differs (17,920 of 20,000 signals sent to
-  // a thread touching fresh pages; round 5 gate, r5-reports/sent-signal.md). Such a signal
-  // used to be taken for the guest's page fault at a mapped address, or handled silently as
-  // one of the library's own faults (lost), or, inside the library's handler, for a fault in
-  // the handler (the process ended).
+  // WHAT THE KERNEL DELIVERS (measured on the M6, macOS 27.2, as built and hardened; probes
+  // and logs: round1-work/r5-sent-fable/probes, r5-logs/sent-signal-fable; report
+  // r5-reports/sent-signal-fable.md).
   //
-  // THE RULE (ResolvedFault), on what the kernel says NOW of the deepest region holding the
-  // address (mach_vm_region_recurse; shared-region submaps are descended) and of the access
-  // the instruction makes (FaultingAccess: execute for an instruction abort; otherwise read,
-  // plus write when the syndrome says write (WnR) or the instruction writes (an atomic or a
-  // CAS on a protected page reports a read), never write for cache maintenance (CM), which
-  // needs read only; prefetches do not fault):
-  //  - SIGSEGV with a translation, access-flag or permission status (0x04 to 0x0F). A real
-  //    SIGSEGV is raised for an address with NO mapping, and for an access a STACK region
-  //    refuses (the main thread's stack guard: VM_MEMORY_STACK, protection none, 56 MB below
-  //    the main stack; review 1, D1); every other refused access on a mapped page raises
-  //    SIGBUS (PROT_NONE, a missing permission, a reserved region, MAP_JIT write protection,
-  //    a read past the end of a file, a pthread stack guard; measured on the M6, as built and
-  //    hardened). So: no mapping, or a stack region refusing the access: a fault. Mapped and
-  //    the access allowed now: resolved (the merge above, or a real fault whose cause another
-  //    thread removed). Mapped, refused, not a stack region: a sent SIGSEGV that merged with
-  //    a REAL protection fault taken at that moment, whose own SIGBUS is delivered separately;
-  //    it must not be consumed as that fault (requiring "allowed now" here lost 55 of 200 sent
-  //    SIGSEGV during writes to translated code). Both "sent" cases are marked Resolved;
-  //  - SIGBUS ONLY inside the library's own handling (Nested), and only with a translation or
-  //    access-flag status (0x04 to 0x0B) whose access the protection allows now: there a
-  //    resolved fault merged with a sent SIGBUS (a page-in of the handler's code, a first
-  //    touch) used to end the process (review 2, D3). Not a permission status: MAP_JIT
-  //    reports rwx while the thread's own write protection refuses, and such a fault must
-  //    stay loud.
-  // SIGBUS outside the library's handling is NOT re-examined (a stated limit, fexmac.h): a
-  // real protection fault whose protection another thread lifted before the handler looked
-  // (the library's own code-write unprotect, a lifted limit, a guest mprotect: designed
-  // races) looks the same, and the library must keep handling it as a fault. Nor can a sent
-  // SIGSEGV that arrives while the thread takes a REAL SIGSEGV be seen: the kernel delivers
-  // the two as one (without the library, 705 of 1,000 such signals were never delivered
-  // separately; sigprobe coalesce.c).
+  // 1. A SIGSEGV or SIGBUS sent from another thread (pthread_kill, kill) that is pending when
+  //    the thread returns to user space from a fault carries that fault's syndrome and
+  //    address: si_addr equals FAR and the syndrome is an abort, exactly as for a real fault;
+  //    si_code is 2 (SIGSEGV) or 1 (SIGBUS) as for any sent signal, and no other field of the
+  //    siginfo or of the exception state differs. (Sent at any other moment it has FAR 0 and
+  //    whatever syndrome the thread took last: "Address 0" above.) The kernel has resolved
+  //    that fault (a first touch, a page-in, copy-on-write), or has given it up because of
+  //    the pending signal: the instruction then takes the same fault again (KeepsArriving).
+  // 2. Every signal pending at one return to user space is delivered before the thread runs
+  //    again, LOWEST NUMBER FIRST, each on top of the last. The first one's context is the
+  //    interrupted code; every later one's context is the handler call of the one before,
+  //    which has not started: pc at the signal trampoline, x2 the signal number, x3 the
+  //    siginfo and x4 the context of that call, both just above sp, and that call's
+  //    exception state is the same (FAR and ESR equal). A signal that becomes pending while
+  //    these are being delivered goes on top, whatever its number.
+  // 3. The fault's own signal is made pending before any of them is delivered. So it is the
+  //    first delivered among those of its number or higher: a real SIGBUS (10) is delivered
+  //    at the faulting instruction, or on top of handler calls for lower numbers only (SIGINT
+  //    and the like); a real SIGSEGV (11) likewise, where the calls under it may include a
+  //    sent SIGBUS. Conversely a SIGSEGV or SIGBUS delivered on top of a handler call for the
+  //    SAME signal or a HIGHER number, with the same exception state, was sent.
+  //    Measured (shape.c, stacked.c; 20,000 faults per row): a sent SIGSEGV that coincides
+  //    with a real protection fault is delivered on top of that fault's SIGBUS every time
+  //    (1,115 and 1,375 of them; none at the faulting instruction); a real SIGSEGV that
+  //    coincides with a sent SIGBUS is delivered on top of the SIGBUS (1,250 and 1,426),
+  //    which itself arrives at the faulting instruction with the fault's address; a real
+  //    fault that coincides with a SIGINT is delivered on top of the SIGINT (268 SIGSEGV,
+  //    315 SIGBUS).
+  // 4. Which signal a real fault raises (scan2.c: every entry of the address space, submaps
+  //    descended, read, write and execute, 4,585 attempts, main thread and a pthread):
+  //    SIGSEGV for an address with no entry; SIGBUS for an access an entry's protection
+  //    refuses, EXCEPT that the kernel raises SIGSEGV for a write into the shared region's
+  //    unused entries (about 51 GB from 0x180000000, protection none, maximum none; a read
+  //    there is SIGBUS) and for a refused access in the main thread's stack range (its guard
+  //    region, and execution from the stack itself). The stack range is a range of
+  //    ADDRESSES, 64 MB down from kern.usrstack64, whatever is mapped there and whichever
+  //    thread faults (mainstack.c: this program's own untagged PROT_NONE page placed inside
+  //    it raises SIGSEGV, from a pthread too; a page just below the range, or above the
+  //    stack's top, SIGBUS); the tag has nothing to do with it (a pthread's stack guard and
+  //    memory an embedder tags as stack raise SIGBUS). So "a refused access at a mapped
+  //    address is a SIGBUS" is FALSE as a general premise (the previous rule relied on it,
+  //    with an exception for regions tagged as stack: a guest write into the shared region
+  //    then ran again for ever; re-review 1, R1). What does hold, with no exception found:
+  //    NO SIGSEGV is raised for an access that the protection of the deepest entry allows
+  //    (class A of the scan: 0 of 4,585). The kernel goes by the deepest entry: shared-cache
+  //    text is r-x under a top-level entry that says r--.
   //
-  // ONE DECISION PER SIGNAL. One signal is looked at by the library's handler, by
-  // fexmac_handle_fault, by the embedder's handler through fexmac_fault_access, and when an
-  // unhandled fault is reported; each look at the kernel's answer can differ (another
-  // thread maps or unmaps the address in between), and two different answers for one signal
-  // ended the process. So the first look decides and RECORDS the decision in the siginfo's
-  // reserved padding (__pad, which the kernel zeroes for every delivery: measured over
-  // 2,000 deliveries of real faults and sent signals, each after the previous one had
-  // written it), tied to the context pointer of that delivery; every later look at the same
-  // delivery reads it. Way 1 decides in LibraryHandler; way 2 in the first call of
-  // fexmac_handle_fault from the host's handler. A look through a const siginfo
-  // (fexmac_fault_access, the tests' hook) reads a recorded decision or decides afresh
-  // without recording.
+  // THE RULE (ClassifySignal). It uses where the signal was delivered (LookBelow: the handler
+  // calls under it, the interrupted code under those) and, for the cases that leaves open,
+  // what the kernel says NOW of the deepest entry holding the address and of the access the
+  // interrupted instruction makes (FaultingAccess: execute for an instruction abort; otherwise
+  // read, plus write when the syndrome says write or the instruction writes, never write for
+  // cache maintenance).
+  //  a. On top of a handler call for the same signal or a higher number: SENT (3).
+  //  b. SIGSEGV with a translation, access-flag or permission status (0x04 to 0x0F):
+  //     - at the interrupted instruction (nothing under it): the access is allowed now: SENT
+  //       (merged with a fault the kernel resolved, or a real fault whose cause another
+  //       thread removed). No mapping: a FAULT. Mapped and refused: a FAULT in two cases
+  //       (RaisesSegvWhenRefused). One: the entry's MAXIMUM protection refuses the access.
+  //       The access can then never have been allowed, so no fault there was resolved and
+  //       the signal is no merge; this needs no knowledge of the kernel and is what catches
+  //       the shared region's unused space. Two: the address is in the main thread's stack
+  //       range, where the kernel raises SIGSEGV for a refused access. Anywhere else a
+  //       refused access raises SIGBUS (4), so the SIGSEGV is SENT: it merged with a fault
+  //       the kernel resolved, and another thread took the access away before this look.
+  //       That is no rare race here: the library itself protects and unprotects pages that
+  //       guest code is touching (the interrupt page for a stop or a safe point, code pages
+  //       for write detection), and with that branch a fault 82 to 105 of 2,000 sent
+  //       SIGSEGV were lost in rv-safe-points. A sent SIGSEGV merged with a
+  //       REAL protection fault never arrives here at all: it arrives on top of that fault's
+  //       SIGBUS (3). This last branch is the one place that rests on knowing which refused
+  //       accesses the kernel answers with SIGSEGV (4), so it alone has a repeat limit
+  //       (below);
+  //     - on top of handler calls for lower numbers: allowed now: SENT. No mapping: the
+  //       fault's own SIGSEGV. Mapped and refused: SENT if a SIGBUS call is among those under
+  //       it (that SIGBUS is the protection fault's) or the kernel raises no SIGSEGV for a
+  //       refused access there, else the fault's own SIGSEGV.
+  //  c. SIGBUS on top of handler calls for lower numbers: a translation, access-flag or
+  //     permission fault whose access is allowed now: SENT; otherwise the fault's own SIGBUS.
+  //  d. SIGBUS at the interrupted instruction: a FAULT, not re-examined (a stated limit: a
+  //     real protection fault whose protection another thread lifted before the handler
+  //     looked, the library's own code-write unprotect, a lifted limit, a guest mprotect, all
+  //     designed races, looks the same as a sent SIGBUS merged with a resolved fault, and the
+  //     library must keep handling it as a fault). Except inside the library's own handling
+  //     (Nested), where a translation or access-flag fault (0x04 to 0x0B) whose access is
+  //     allowed now is taken for resolved: there it used to end the process (review 2, D3).
+  //     Not a permission status there: MAP_JIT reports rwx while the thread's own write
+  //     protection refuses, and such a fault must stay loud. (One that nothing claims and no
+  //     previous handler would take: UnclaimedFaultIsGone, below.)
+  //  e. Address 0: the instruction of the INTERRUPTED code decides whether a fault at 0 is
+  //     possible ("Address 0" above); if it is, a and b apply with "no mapping".
+  // THE FAULT'S OWN SIGNAL ON TOP OF ANOTHER HANDLER CALL (b, c, e) cannot be handled where it
+  // was delivered: the faulting instruction's context is the one under the handler calls.
+  // Nothing is done with it (Decision::RunAgain: the library's handler returns, and
+  // fexmac_handle_fault returns 1 with the context untouched): the handler calls under it run,
+  // the instruction runs again and faults again, and that delivery is at the instruction.
+  // (It used to be taken for a fault of host code: handed to the embedder's handler as a
+  // fault, or the default action was installed and the process died at the next fault.) When
+  // the real SIGSEGV has a SIGBUS call under it, that SIGBUS was sent (one fault raises one
+  // signal): its decision is recorded in ITS siginfo there and then (DecideSignal), so that
+  // it is handed on and not consumed as the fault, which the re-run reports.
+  // Every "sent" above is an inference from a merged delivery (Decision::Resolved): with no
+  // previous handler (default action or ignored) the signal is dropped, never re-sent with the
+  // default action, and the library's handlers stay installed.
   //
-  // A REAL fault taken for sent: one whose cause another thread removed before the look (it
-  // mapped the address, or widened its protection). The instruction is run again and now
-  // succeeds unless the mapping changes again; the previous handler, if there is one, sees
-  // one signal as if sent; with none (default action or ignored) the signal is dropped:
-  // never re-sent with the default action, the library's handlers stay installed
-  // (Decision::Resolved). A sent signal so dropped is the converse residual.
+  // WHY NO REAL FAULT RUNS AGAIN FOR EVER. A signal is not handled as a fault, and its
+  // instruction runs again, in four cases only:
+  //  - SENT at the interrupted instruction because the kernel allows the access now (b). The
+  //    re-run succeeds, or takes a fault on the mapping as it is then, decided afresh. For
+  //    this to repeat without end the kernel would have to raise SIGSEGV for an access the
+  //    entry's protection allows, each time; no access of any kind on any entry does (4,
+  //    class A); or another thread would have to unmap and map the address again between
+  //    every fault and every look, which is that thread's progress each time (rv-toggle);
+  //  - SENT at the interrupted instruction although the protection refuses the access (b,
+  //    last branch). If the kernel did raise SIGSEGV for a refused access somewhere this
+  //    rule does not know of, that fault would arrive here again at once, with the same pc
+  //    and address and nothing else decided on the thread in between: the fourth such
+  //    delivery in a row is taken for the fault it then must be (RefusedRepeatLimit;
+  //    DecideSignal). A genuine merge cannot be mistaken so in ordinary traffic: after it the
+  //    instruction runs again on a page that refuses the access and takes that fault's own
+  //    SIGBUS, which is another decision and ends the row; four in a row would need the
+  //    protection lifted and put back around four consecutive runs of one instruction, each
+  //    with a new signal pending. If that ever happened the cost is one sent signal taken
+  //    for a fault, the limit that every fault at a refused address had before;
+  //  - SENT on top of other handler calls (a, b, c), and
+  //  - the fault's own signal on top of other handler calls: each such delivery needs another
+  //    signal pending at that very return to user space. The count of these is bounded by the
+  //    count of signals other code sends; the next fault without one is decided at the
+  //    instruction.
+  // NO REPEAT COUNTER guards the first case, on purpose. A counter of consecutive "sent"
+  // decisions at one pc and address fires on ordinary traffic: a loop that maps, touches and
+  // unmaps one page while signals are sent merges 9 of 10 touches (rv-same-page-*,
+  // review-backstop-ignored), with identical pc, address and registers each time; that was
+  // the first version's 64-repeat backstop. Nothing the signal context offers tells such a
+  // loop's progress from no progress.
+  // Inside the library's own handling one limit exists, for SIGBUS only: a fault that looks
+  // resolved (d) and KEEPS ARRIVING at the same pc and address within one handling is taken
+  // for what it is (a read past the end of a file mapped as guest memory raises SIGBUS for
+  // ever although its protection allows the read): KeepsArriving, below, where it is also
+  // said why that cannot be a count. Distinct first touches in one handling, however many,
+  // do not count against it, and no SIGSEGV does (a total limit of 16 arrivals of either
+  // signal ended a process that took 17 merged first touches in one handling; re-review 2).
   //
-  // NO REPEAT LIMIT for the top-level rule (the 64-repeat backstop of the first version is
-  // gone: it counted looks, not signals, never reset, and flipped its own answer; reviews 1
-  // and 2, D2). Why no real fault can loop for ever: a "sent" decision for a real SIGSEGV
-  // means the address is mapped now. The re-run then either succeeds, or takes a fault on
-  // the mapping as it is now: if that mapping refuses the access the fault is a SIGBUS (not
-  // re-examined: handled as a fault) or, in a stack region, a SIGSEGV decided as a fault; it
-  // can be a SIGSEGV decided "sent" again only if the address became unmapped and was mapped
-  // again in between, which is another thread's progress each time. A SIGSEGV that recurs at
-  // an address mapped and allowed throughout would need a kernel raising SIGSEGV for an
-  // allowed access, which none of the measured kinds does (r5-reports/sent-signal.md). For
-  // SIGBUS, where a read past the end of a file does exactly that, the rule is not applied at
-  // top level. Inside the library's handling, where it is applied to SIGBUS, a resolved nested
-  // fault is accepted at most NestedResolvedLimit times per handling (reset when the thread
-  // leaves the library's code): a persistent one (a read past the end of a file mapped as
-  // guest memory, inside the misaligned-atomic emulation) then ends the process as before.
+  // ONE DECISION PER SIGNAL. One signal is looked at by the library's handler, by the handling
+  // it then calls, by the embedder's handler through fexmac_fault_access, and when an
+  // unhandled fault is reported; each look at the kernel's answer can differ (another thread
+  // maps or unmaps the address in between), and two different answers for one signal ended
+  // the process. So the first look decides and RECORDS the decision in the siginfo's reserved
+  // padding (__pad, which the kernel zeroes for every delivery: measured over 6,000 and 4,500
+  // deliveries of real faults and sent signals, each after the previous one had written it),
+  // together with what identifies the delivery: the siginfo's own address, the context's
+  // address, the signal, si_code, ESR and FAR. (Not si_addr, pc or sp: the library itself
+  // rewrites them when it hands a fault to the embedder, DeliverToEmbedder, and the
+  // embedder's later fexmac_fault_access must still find the record.)
+  //  - Way 1: LibraryHandler decides, records, and passes its decision to the handling
+  //    (HandleFault), which does not decide again.
+  //  - Way 2: every call of fexmac_handle_fault DECIDES AFRESH and records. It is the host
+  //    handler's first look at a delivery by contract (fexmac.h), and deciding afresh is what
+  //    makes it immune to a siginfo the host keeps and refills field by field, whose padding
+  //    still holds another delivery's record (the context's address repeats from delivery to
+  //    delivery: re-review 1, R2). It honours only a record the library itself wrote into the
+  //    kernel's own siginfo at that siginfo's address (RecordOwn: way 1's, and the SIGBUS
+  //    marked under a real SIGSEGV), which a kept copy can never hold.
+  //  - A look through a const siginfo (fexmac_fault_access, the tests) reads any record that
+  //    matches the delivery, or decides afresh without recording.
   struct Decision {
-    bool Sent;
-    bool Resolved; // taken for sent only because the access is allowed now (ResolvedFault)
+    bool Sent = false;     // not this instruction's fault: handed on, never handled as a fault
+    bool Resolved = false; // sent by inference from a merged delivery: dropped when nobody handles it
+    bool RunAgain = false; // the fault's own signal on top of another handler call: nothing is done
+    bool Repeats = false;  // a nested SIGBUS taken for resolved (d): a fault if it keeps arriving
+    bool Refused = false;  // a SIGSEGV taken for sent although its access is refused now (b): RefusedRepeatLimit
+    // A SIGBUS handler call under a real SIGSEGV: sent, to be recorded there (DecideSignal).
+    siginfo_t* SentBelow = nullptr;
+    ucontext_t* SentBelowContext = nullptr;
   };
+  constexpr Decision IsFault {};
+  constexpr Decision IsSent {true, false, false, false, false, nullptr, nullptr};
+  constexpr Decision IsSentInferred {true, true, false, false, false, nullptr, nullptr};
 
   enum class AccessKind { Read, Write, Execute };
 
+  // The access the interrupted instruction makes (Context: the interrupted code's).
   AccessKind FaultingAccess(const ucontext_t* Context) {
     const uint32_t ESR = Context->uc_mcontext->__es.__esr;
     const uint32_t ExceptionClass = ESR >> 26;
@@ -1408,13 +1531,14 @@ namespace {
     return Write ? AccessKind::Write : AccessKind::Read;
   }
 
-  // What the kernel says now of the deepest region holding Address (shared-region submaps are
-  // descended): whether there is one (a region that starts above the address is the next
-  // one, not this), whether its current protection allows the access, and its tag.
+  // What the kernel says now of the deepest entry holding Address (shared-region submaps are
+  // descended; the kernel decides a fault by that entry's protection): whether there is one
+  // (an entry that starts above the address is the next one, not this), and whether its
+  // current protection allows the access, and whether its maximum protection does.
   struct RegionNow {
     bool Mapped;
     bool Allows;
-    uint32_t Tag;
+    bool MaximumAllows;
   };
   RegionNow LookAtRegion(uint64_t Address, AccessKind Access) {
     natural_t Depth = 0;
@@ -1426,109 +1550,305 @@ namespace {
       if (mach_vm_region_recurse(mach_task_self(), &RegionAddress, &RegionSize, &Depth, reinterpret_cast<vm_region_recurse_info_t>(&Region), &Count) !=
             KERN_SUCCESS ||
           RegionAddress > Address || Address - RegionAddress >= RegionSize) {
-        return {false, false, 0};
+        return {false, false, false};
       }
       if (Region.is_submap) {
         ++Depth;
         continue;
       }
       const vm_prot_t Need = Access == AccessKind::Execute ? VM_PROT_EXECUTE : Access == AccessKind::Write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
-      return {true, (Region.protection & Need) == Need, Region.user_tag};
+      return {true, (Region.protection & Need) == Need, (Region.max_protection & Need) == Need};
     }
-    return {false, false, 0};
+    return {false, false, false};
   }
 
-  bool ResolvedFault(const siginfo_t* Info, const ucontext_t* Context, uint32_t ExceptionClass, uint64_t FAR, bool Nested) {
-    if (ExceptionClass != 0x20 && ExceptionClass != 0x21 && ExceptionClass != 0x24 && ExceptionClass != 0x25) {
+  // The main thread's stack range, where the kernel turns a refused access into SIGSEGV
+  // (see 4 above): 64 MB of addresses below the top of the main thread's stack
+  // (kern.usrstack64, a public sysctl; read once, a system call that allocates nothing).
+  // If the size ever differs, a real fault in the difference is caught by RefusedRepeatLimit
+  // and shape-rule's rows at the range's two ends fail.
+  constexpr uint64_t MainStackRange = 64ull << 20;
+  std::atomic<uint64_t> MainStackTop {};
+  bool InMainStackRange(uint64_t Address) {
+    uint64_t Top = MainStackTop.load(std::memory_order_relaxed);
+    if (Top == 0) {
+      int Name[2] = {CTL_KERN, KERN_USRSTACK64};
+      uint64_t Value = 0;
+      size_t Size = sizeof(Value);
+      Top = sysctl(Name, 2, &Value, &Size, nullptr, 0) == 0 && Value != 0 ? Value : 1;
+      MainStackTop.store(Top, std::memory_order_relaxed);
+    }
+    return Address < Top && Top - Address <= MainStackRange;
+  }
+  // Whether a SIGSEGV whose access this mapped address refuses is a real fault: the access
+  // can never have been allowed (so the signal did not merge with a resolved fault), or the
+  // kernel raises SIGSEGV, not SIGBUS, for a refused access here (rule b above).
+  bool RaisesSegvWhenRefused(const RegionNow& Region, uint64_t Address) {
+    return !Region.MaximumAllows || InMainStackRange(Address);
+  }
+
+  // Whether Context is a signal handler call that has not started, made at the same return to
+  // user space as the delivery it was found under (2 above): x2 names the signal of the
+  // siginfo x3 points to, x3 and x4 point just above the stack pointer, the machine context
+  // of x4 lies there too and holds the same FAR and ESR. Nothing else leaves the registers so
+  // (a handler that has started has its own arguments in x0 to x2; a fault inside it is
+  // another exception, with another FAR or ESR). The offsets are not relied on (this kernel
+  // puts the siginfo at sp and the context 104 bytes above).
+  struct HandlerCall {
+    int Signal;
+    siginfo_t* Info;
+    ucontext_t* Context;
+  };
+  bool HandlerCallAt(const ucontext_t* Context, HandlerCall* Out) {
+    const auto& State = Context->uc_mcontext->__ss;
+    const uint64_t SP = State.__sp;
+    const uint64_t Signal = State.__x[2];
+    const uint64_t InfoAt = State.__x[3];
+    const uint64_t ContextAt = State.__x[4];
+    constexpr uint64_t Near = 1024;
+    constexpr uint64_t MachineNear = 4096;
+    if (Signal == 0 || Signal >= NSIG || SP == 0 || (SP & 15) || ((InfoAt | ContextAt) & 7) || InfoAt < SP || InfoAt - SP >= Near || ContextAt < SP ||
+        ContextAt - SP >= Near || InfoAt == ContextAt) {
       return false;
     }
-    const uint32_t Status = Context->uc_mcontext->__es.__esr & 0x3F;
-    if (Info->si_signo == SIGSEGV) {
-      if (Status < 0x04 || Status > 0x0F) {
-        return false;
-      }
-      const RegionNow Region = LookAtRegion(FAR, FaultingAccess(Context));
-      // No mapping: a real fault. Mapped and the access allowed now: resolved. Mapped and
-      // refused: a stack region (the main thread's stack guard raises SIGSEGV) is a real
-      // fault; anywhere else a refused access raises SIGBUS, so this SIGSEGV is a sent one
-      // that merged with a real protection fault being taken at that moment, whose own
-      // SIGBUS is delivered separately (it must not be consumed as that fault: 55 of 200
-      // sent SIGSEGV were lost so during writes to translated code).
-      return Region.Mapped && (Region.Allows || Region.Tag != VM_MEMORY_STACK);
+    auto* Info = reinterpret_cast<siginfo_t*>(InfoAt);
+    auto* Below = reinterpret_cast<ucontext_t*>(ContextAt);
+    if (Info->si_signo != static_cast<int>(Signal)) {
+      return false;
     }
-    if (Info->si_signo == SIGBUS && Nested) {
-      if (Status < 0x04 || Status > 0x0B) {
-        return false;
-      }
-      return LookAtRegion(FAR, FaultingAccess(Context)).Allows;
+    const auto Machine = reinterpret_cast<uint64_t>(Below->uc_mcontext);
+    if ((Machine & 7) || Machine < SP || Machine - SP >= MachineNear) {
+      return false;
     }
-    return false;
+    const auto& Exception = Context->uc_mcontext->__es;
+    if (Below->uc_mcontext->__es.__far != Exception.__far || Below->uc_mcontext->__es.__esr != Exception.__esr) {
+      return false;
+    }
+    *Out = {static_cast<int>(Signal), Info, Below};
+    return true;
+  }
+
+  // Where a signal was delivered: the handler calls under it, down to the interrupted code.
+  struct Delivery {
+    bool OnHandlerCall = false; // on top of at least one handler call that has not started
+    bool SentForSure = false;   // ... one of them for the same signal or a higher number (3 above)
+    siginfo_t* BusBelow = nullptr; // a SIGBUS call among them, and its context
+    ucontext_t* BusBelowContext = nullptr;
+    const ucontext_t* Interrupted = nullptr; // the code under all of them
+  };
+  Delivery LookBelow(int Signal, const ucontext_t* Context) {
+    Delivery Result;
+    Result.Interrupted = Context;
+    HandlerCall Below;
+    for (int Level = 0; Level < NSIG && HandlerCallAt(Result.Interrupted, &Below); ++Level) {
+      Result.OnHandlerCall = true;
+      Result.SentForSure |= Below.Signal >= Signal;
+      if (Below.Signal == SIGBUS && !Result.BusBelow) {
+        Result.BusBelow = Below.Info;
+        Result.BusBelowContext = Below.Context;
+      }
+      Result.Interrupted = Below.Context;
+    }
+    return Result;
+  }
+
+  // The fault's own signal, delivered on top of other handler calls. SentBelow: the SIGBUS
+  // call under a real SIGSEGV, or none.
+  Decision FaultOnHandlerCall(siginfo_t* SentBelow, ucontext_t* SentBelowContext) {
+    Decision D;
+    D.RunAgain = true;
+    D.SentBelow = SentBelow;
+    D.SentBelowContext = SentBelowContext;
+    return D;
   }
 
   Decision ClassifySignal(const siginfo_t* Info, const ucontext_t* Context, bool Nested) {
     if (Info->si_code == SI_USER || Info->si_code == SI_QUEUE || Info->si_code == SI_TIMER || Info->si_code == SI_ASYNCIO ||
         Info->si_code == SI_MESGQ) {
-      return {true, false};
+      return IsSent;
     }
-    const uint32_t ExceptionClass = Context->uc_mcontext->__es.__esr >> 26;
+    const uint32_t ESR = Context->uc_mcontext->__es.__esr;
+    const uint32_t ExceptionClass = ESR >> 26;
     // Instruction abort (0x20, 0x21), PC alignment (0x22), data abort (0x24, 0x25),
     // SP alignment (0x26).
     const bool Abort = ExceptionClass == 0x20 || ExceptionClass == 0x21 || ExceptionClass == 0x22 || ExceptionClass == 0x24 ||
                        ExceptionClass == 0x25 || ExceptionClass == 0x26;
     if (!Abort) {
-      return {true, false};
+      return IsSent;
     }
     const uint64_t FAR = Context->uc_mcontext->__es.__far;
     if (reinterpret_cast<uint64_t>(Info->si_addr) != FAR) {
-      return {true, false};
+      return IsSent;
     }
-    if (FAR != 0) {
-      const bool Resolved = ResolvedFault(Info, Context, ExceptionClass, FAR, Nested);
-      return {Resolved, Resolved};
+    const int Signal = Info->si_signo;
+    const Delivery Where = LookBelow(Signal, Context);
+    const bool SegvOverBus = Signal == SIGSEGV && Where.BusBelow;
+    if (FAR == 0) {
+      // Address 0: the ambiguous case above. The interrupted instruction decides whether a
+      // fault at 0 is possible at all.
+      const uint64_t PC = Where.Interrupted->uc_mcontext->__ss.__pc;
+      bool Possible;
+      if (ExceptionClass == 0x20 || ExceptionClass == 0x21) {
+        Possible = PC == 0;
+      } else if (ExceptionClass == 0x22) {
+        Possible = (PC & 3) != 0;
+      } else if (ExceptionClass == 0x26) {
+        Possible = (Where.Interrupted->uc_mcontext->__ss.__sp & 15) != 0;
+      } else {
+        bool MayAddressZero = false;
+        Possible = PC == 0 || (IsLoadStoreAt(PC, Where.Interrupted, &MayAddressZero) && MayAddressZero);
+      }
+      if (!Possible) {
+        return IsSent;
+      }
+      if (!Where.OnHandlerCall) {
+        return IsFault;
+      }
+      // Nothing is mapped at 0: a real fault there raises SIGSEGV.
+      if (Where.SentForSure || Signal != SIGSEGV) {
+        return IsSentInferred;
+      }
+      return FaultOnHandlerCall(Where.BusBelow, Where.BusBelowContext);
     }
-    // Address 0: the ambiguous case above.
-    const uint64_t PC = Context->uc_mcontext->__ss.__pc;
-    if (ExceptionClass == 0x20 || ExceptionClass == 0x21) {
-      return {PC != 0, false};
+    if (Where.SentForSure) {
+      return IsSentInferred;
     }
-    if (ExceptionClass == 0x22) {
-      return {(PC & 3) == 0, false};
+    const bool MemoryAbort = ExceptionClass == 0x20 || ExceptionClass == 0x21 || ExceptionClass == 0x24 || ExceptionClass == 0x25;
+    const uint32_t Status = ESR & 0x3F;
+    const bool PageFault = MemoryAbort && Status >= 0x04 && Status <= 0x0F;
+    if (Signal == SIGSEGV) {
+      if (!PageFault) {
+        // An alignment fault and the like: no kernel-resolved fault has such a status, and a
+        // real one raises SIGBUS. At the instruction it is left a fault, as before; over a
+        // SIGBUS call the SIGBUS is the fault's.
+        if (!Where.OnHandlerCall) {
+          return IsFault;
+        }
+        return SegvOverBus ? IsSentInferred : FaultOnHandlerCall(nullptr, nullptr);
+      }
+      const RegionNow Region = LookAtRegion(FAR, FaultingAccess(Where.Interrupted));
+      if (Region.Mapped && Region.Allows) {
+        return IsSentInferred;
+      }
+      const bool RealIfRefused = !Region.Mapped || RaisesSegvWhenRefused(Region, FAR);
+      if (!Where.OnHandlerCall) {
+        if (RealIfRefused) {
+          return IsFault;
+        }
+        // Mapped, refused, and no SIGSEGV is raised for that here: merged with a fault the
+        // kernel resolved, whose access another thread took away since.
+        Decision D = IsSentInferred;
+        D.Refused = true;
+        return D;
+      }
+      if (!Region.Mapped) {
+        return FaultOnHandlerCall(Where.BusBelow, Where.BusBelowContext);
+      }
+      return SegvOverBus || !RealIfRefused ? IsSentInferred : FaultOnHandlerCall(nullptr, nullptr);
     }
-    if (ExceptionClass == 0x26) {
-      return {(Context->uc_mcontext->__ss.__sp & 15) == 0, false};
+    // SIGBUS.
+    if (Where.OnHandlerCall) {
+      if (PageFault && LookAtRegion(FAR, FaultingAccess(Where.Interrupted)).Allows) {
+        return IsSentInferred;
+      }
+      return FaultOnHandlerCall(nullptr, nullptr);
     }
-    bool MayAddressZero = false;
-    if (PC == 0 || !IsLoadStoreAt(PC, Context, &MayAddressZero)) {
-      return {PC != 0, false};
+    if (Nested && MemoryAbort && Status >= 0x04 && Status <= 0x0B && LookAtRegion(FAR, FaultingAccess(Context)).Allows) {
+      Decision D = IsSentInferred;
+      D.Repeats = true;
+      return D;
     }
-    return {!MayAddressZero, false};
+    return IsFault;
   }
 
-  // The recorded decision (see above): __pad[4] the delivery's context, __pad[5] a mark,
-  // __pad[6] the decision.
-  constexpr long DecisionMark = 0x6665786D61637367; // "fexmacsg"
-  bool RecordedDecision(const siginfo_t* Info, const ucontext_t* Context, Decision* Out) {
-    if (Info->__pad[5] != DecisionMark || Info->__pad[4] != reinterpret_cast<long>(Context)) {
+  // The recorded decision (see above), in the siginfo's reserved padding: __pad[1] the
+  // siginfo's own address, [2] the context's address, [3] FAR, [4] ESR, the signal and
+  // si_code, [5] a mark, [6] the decision.
+  constexpr unsigned long DecisionMark = 0x6665786D61637367; // "fexmacsg"
+  constexpr uintptr_t RefusedRepeatLimit = 4;
+  enum : unsigned long {
+    RecordSent = 1,
+    RecordResolved = 2,
+    RecordRunAgain = 4,
+    RecordRepeats = 8,
+    RecordRefused = 16,
+    RecordOwn = 32, // written by the library into the kernel's own siginfo (way 1, a SIGBUS under a real SIGSEGV)
+  };
+  unsigned long DeliveryWord(const siginfo_t* Info, const ucontext_t* Context) {
+    return (static_cast<unsigned long>(Context->uc_mcontext->__es.__esr) << 32) | (static_cast<unsigned long>(Info->si_signo & 0xFF) << 8) |
+           static_cast<unsigned long>(Info->si_code & 0xFF);
+  }
+  bool RecordedDecision(const siginfo_t* Info, const ucontext_t* Context, bool OwnOnly, Decision* Out) {
+    if (Info->__pad[5] != DecisionMark || Info->__pad[1] != reinterpret_cast<unsigned long>(Info) ||
+        Info->__pad[2] != reinterpret_cast<unsigned long>(Context) || Info->__pad[3] != Context->uc_mcontext->__es.__far ||
+        Info->__pad[4] != DeliveryWord(Info, Context) || (OwnOnly && !(Info->__pad[6] & RecordOwn))) {
       return false;
     }
-    Out->Sent = Info->__pad[6] & 1;
-    Out->Resolved = Info->__pad[6] & 2;
+    *Out = Decision {};
+    Out->Sent = Info->__pad[6] & RecordSent;
+    Out->Resolved = Info->__pad[6] & RecordResolved;
+    Out->RunAgain = Info->__pad[6] & RecordRunAgain;
+    Out->Repeats = Info->__pad[6] & RecordRepeats;
+    Out->Refused = Info->__pad[6] & RecordRefused;
     return true;
   }
-  Decision DecideSignal(siginfo_t* Info, const ucontext_t* Context, bool Nested) {
+  void RecordDecision(siginfo_t* Info, const ucontext_t* Context, const Decision& D, bool Own) {
+    Info->__pad[1] = reinterpret_cast<unsigned long>(Info);
+    Info->__pad[2] = reinterpret_cast<unsigned long>(Context);
+    Info->__pad[3] = Context->uc_mcontext->__es.__far;
+    Info->__pad[4] = DeliveryWord(Info, Context);
+    Info->__pad[6] = (D.Sent ? RecordSent : 0) | (D.Resolved ? RecordResolved : 0) | (D.RunAgain ? RecordRunAgain : 0) | (D.Repeats ? RecordRepeats : 0) |
+                     (D.Refused ? RecordRefused : 0) | (Own ? RecordOwn : 0);
+    Info->__pad[5] = DecisionMark;
+  }
+  // The pc and fault address of a delivery as one non-zero word, for the repeat limits.
+  uintptr_t DeliveryPlace(const ucontext_t* Context) {
+    return static_cast<uintptr_t>((Context->uc_mcontext->__ss.__pc * 0x9E3779B97F4A7C15ull ^ Context->uc_mcontext->__es.__far) | 1);
+  }
+
+  // The first look at a delivery. Own: the library's handler looking at the siginfo the
+  // kernel gave it; otherwise fexmac_handle_fault called by the host's handler (way 2), which
+  // decides afresh unless the library itself wrote the record there.
+  Decision DecideSignal(siginfo_t* Info, const ucontext_t* Context, bool Nested, bool Own) {
+    // The repeat limit of the one branch that needs it (see "Why no real fault runs again
+    // for ever"): how many deliveries in a row, with nothing else decided on this thread in
+    // between, were a SIGSEGV at this pc and address taken for sent although refused.
+    pthread_once(&KeysOnce, CreateKeys);
+    if (const uintptr_t Gone = GetKey(GoneRow.Where); Gone != 0 && Context->uc_mcontext->__es.__far != 0 && Gone != DeliveryPlace(Context)) {
+      SetKey(GoneRow.Where, 0); // a fault-shaped delivery elsewhere ends the row UnclaimedFaultIsGone keeps
+    }
     Decision D;
-    if (RecordedDecision(Info, Context, &D)) {
+    if (RecordedDecision(Info, Context, true, &D)) {
+      // Decided before it arrived (a SIGBUS under a real SIGSEGV), or looked at before.
+      if (GetKey(RefusedWhereKey) != 0) {
+        SetKey(RefusedWhereKey, 0);
+      }
       return D;
     }
     D = ClassifySignal(Info, Context, Nested);
-    Info->__pad[4] = reinterpret_cast<long>(Context);
-    Info->__pad[6] = (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0);
-    Info->__pad[5] = DecisionMark;
+    if (D.Refused) {
+      const uintptr_t Where = DeliveryPlace(Context);
+      const uintptr_t Times = GetKey(RefusedWhereKey) == Where ? GetKey(RefusedRepeatKey) + 1 : 1;
+      SetKey(RefusedWhereKey, Where);
+      SetKey(RefusedRepeatKey, Times);
+      if (Times >= RefusedRepeatLimit) {
+        D = IsFault;
+        SetKey(RefusedWhereKey, 0);
+      }
+    } else if (GetKey(RefusedWhereKey) != 0) {
+      SetKey(RefusedWhereKey, 0);
+    }
+    RecordDecision(Info, Context, D, Own);
+    if (D.SentBelow) {
+      // The SIGBUS under this real SIGSEGV was sent: say so where its handler will look. In
+      // the kernel's own frame, at the siginfo's own address: honoured in both ways.
+      RecordDecision(D.SentBelow, D.SentBelowContext, IsSentInferred, true);
+    }
     return D;
   }
   Decision LookUpSignal(const siginfo_t* Info, const ucontext_t* Context) {
     Decision D;
-    if (RecordedDecision(Info, Context, &D)) {
+    if (RecordedDecision(Info, Context, false, &D)) {
       return D;
     }
     return ClassifySignal(Info, Context, false);
@@ -1670,7 +1990,7 @@ namespace {
     // are raised in a fixed order, SIGSEGV then SIGBUS, before the previous handler is
     // called for the signal being handled (if it is called at all).
     if (Depth == 0) {
-      SetKey(NestedResolvedKey, 0);
+      SetKey(NestedRow.Where, 0);
       if (const uintptr_t Pending = GetKey(PendingSentKey)) {
         SetKey(PendingSentKey, 0);
         for (uintptr_t i = 0; i < (Pending & 0xFFFF); ++i) {
@@ -1691,19 +2011,86 @@ namespace {
     return (Stored->sa_flags & SA_SIGINFO) ? Stored->sa_sigaction != nullptr : (Stored->sa_handler != SIG_DFL && Stored->sa_handler != SIG_IGN);
   }
 
-  // Resolved faults accepted inside one handling before a persistent one is taken for what
-  // it is (see "Sent signal or fault").
-  constexpr uintptr_t NestedResolvedLimit = 16;
+  // A FAULT THAT LOOKS RESOLVED BUT KEEPS ARRIVING. Two places take a SIGBUS for resolved
+  // because its access is allowed now: inside the library's own handling (rule d) and for a
+  // SIGBUS nobody claims (UnclaimedFaultIsGone). One real fault looks exactly so and never
+  // goes away: a read past the end of a file raises SIGBUS for ever although the mapping
+  // allows the read. Taking that for resolved every time would run its instruction for
+  // ever, so both places stop when the same pc and address KEEP arriving.
+  // "Keep arriving" cannot be a small count. A fault the kernel is resolving is given up
+  // when a signal becomes pending meanwhile, and taken again from the start when the handler
+  // returns. Under a storm of SIGBUS, with other programs keeping the machine's memory busy,
+  // the same pc and address arrived, merged, at least 2, 4, 8 and 16 times in a row in
+  // 1,416, 248, 34 and 1 cases of 30 runs (r5-logs/sent-signal-fable/
+  // interrupted-faults-diag.txt; none in 80 runs alone on the machine), and a limit of 4 in
+  // a row restored the default action in 12 of 12 runs of host-touches-sigbus-ignored. Such
+  // a row ends as soon as the storm leaves the kernel one gap to finish the fault in. A fault
+  // that never goes away arrives a few hundred thousand times a second, for ever. So the row
+  // must be at least PersistentRepeats long AND PersistentNs old (CLOCK_UPTIME_RAW, read
+  // from the commpage: nothing a signal handler may not do). A row is ended by a delivery
+  // of the same kind at any other pc or address.
+  constexpr uintptr_t PersistentRepeats = 16;
+  constexpr uint64_t PersistentNs = 1000000000;
+  bool KeepsArriving(const RowKeys& Row, const ucontext_t* Context) {
+    const uintptr_t Where = DeliveryPlace(Context);
+    const uint64_t Now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (GetKey(Row.Where) != Where) {
+      SetKey(Row.Where, Where);
+      SetKey(Row.Repeat, 1);
+      SetKey(Row.Since, static_cast<uintptr_t>(Now));
+      return false;
+    }
+    const uintptr_t Times = GetKey(Row.Repeat) + 1;
+    SetKey(Row.Repeat, Times);
+    return Times > PersistentRepeats && Now - GetKey(Row.Since) > PersistentNs;
+  }
+
+  // A SIGBUS at the faulting instruction is not examined before the library's handling (rule
+  // d). When that handling did not claim it and NO previous handler would take it, the
+  // library used to restore the default action at once, as for any fault nobody handles. But
+  // if the access is allowed now the instruction simply runs again: the signal was sent and
+  // merged with a fault the kernel resolved or was resolving in host code (a first touch, a
+  // page-in), or a real fault's cause went away. Either way there is nothing to die of, and
+  // with the default action restored the process died at the next SIGBUS sent to it,
+  // although the embedder had SIGBUS ignored (host-touches-sigbus-ignored). So such a signal
+  // is dropped, like every other signal taken for sent by inference. A fault that does not
+  // go away although its access is allowed keeps arriving (above): then it gets the default
+  // action after all, and the process ends by SIGBUS as it did (host-past-end-sigbus-ignored).
+  bool UnclaimedFaultIsGone(const siginfo_t* Info, const ucontext_t* Context, uint64_t PCAtEntry) {
+    const uint32_t ESR = Context->uc_mcontext->__es.__esr;
+    const uint32_t ExceptionClass = ESR >> 26;
+    const uint32_t Status = ESR & 0x3F;
+    const uint64_t FAR = Context->uc_mcontext->__es.__far;
+    // Not a fault handed to the embedder (DeliverToEmbedder moved the pc and si_addr): that
+    // one is refused by the embedder's limit, and dies with its message if nobody takes it.
+    if (Context->uc_mcontext->__ss.__pc != PCAtEntry || reinterpret_cast<uint64_t>(Info->si_addr) != FAR || FAR == 0) {
+      return false;
+    }
+    if ((ExceptionClass != 0x20 && ExceptionClass != 0x21 && ExceptionClass != 0x24 && ExceptionClass != 0x25) || Status < 0x04 || Status > 0x0F) {
+      return false;
+    }
+    if (!LookAtRegion(FAR, FaultingAccess(Context)).Allows) {
+      return false;
+    }
+    return !KeepsArriving(GoneRow, Context);
+  }
+
+
+  int HandleFault(int Signal, siginfo_t* Info, ucontext_t* Context);
 
   void LibraryHandler(int Signal, siginfo_t* Info, void* RawContext) {
     pthread_once(&KeysOnce, CreateKeys);
+    auto* Context = static_cast<ucontext_t*>(RawContext);
     if (GetKey(OwnDepthKey) != 0) {
-      const Decision D = DecideSignal(Info, static_cast<ucontext_t*>(RawContext), true);
+      const Decision D = DecideSignal(Info, Context, true, true);
+      if (D.RunAgain) {
+        // The fault's own signal on top of another handler call: that call runs, then the
+        // instruction faults again and is decided where it happened.
+        return;
+      }
       bool Sent = D.Sent;
-      if (Sent && D.Resolved) {
-        const uintptr_t Times = GetKey(NestedResolvedKey) + 1;
-        SetKey(NestedResolvedKey, Times);
-        Sent = Times <= NestedResolvedLimit;
+      if (Sent && D.Repeats) {
+        Sent = !KeepsArriving(NestedRow, Context);
       }
 #ifdef FEXMAC_TESTING
       if (auto Hook = TestNestedHook.load()) {
@@ -1718,8 +2105,9 @@ namespace {
         // ended ("fault inside the fault handler"; round 5 gate, sent-signal.md). The
         // embedder's handler must not run here, in the middle of the library's handling
         // (it may hold the core's locks): the signal is raised again when the thread leaves
-        // the library's code (LeaveOwnCode), as many times as it arrived. A resolved one is raised again only if a previous handler would take
-        // it: with none, raising it would end the process for a fault that went away.
+        // the library's code (LeaveOwnCode), as many times as it arrived. One taken for
+        // sent by inference is raised again only if a previous handler would take it: with
+        // none, raising it would end the process for a fault that went away.
         if (!D.Resolved || PreviousHasHandler(Signal)) {
           // Counted (SIGSEGV in bits 0 to 15, SIGBUS above): each is raised again.
           const uintptr_t Pending = GetKey(PendingSentKey);
@@ -1740,12 +2128,14 @@ namespace {
       if (Emulating && Address + 16 >= Emulating && Address < Emulating + 32) {
         // The core was emulating a misaligned atomic and its memory became inaccessible
         // under it (see HandleMisalignedAtomic), with the split-lock lock held: end the
-        // process rather than leave the emulation. (An access the protection allows now
-        // was taken for resolved above and does not get here.)
+        // process rather than leave the emulation. (An access the protection allows now was
+        // taken for resolved above; it gets here only when it keeps faulting, as a read past
+        // the end of a file does.)
         WriteRaw(Signal == SIGBUS ? "fexmac: SIGBUS" : "fexmac: SIGSEGV");
         WriteRaw(": fault while emulating a misaligned atomic at address ");
         WriteHex(Address);
-        WriteRaw(" (the page's protection changed under it); ending the process\n");
+        WriteRaw(D.Repeats ? " (the memory keeps faulting although its protection allows the access); ending the process\n" :
+                             " (the page's protection changed under it); ending the process\n");
       } else {
         WriteRaw("fexmac: fault inside the fault handler; restoring the default action\n");
       }
@@ -1766,18 +2156,24 @@ namespace {
     }
 #endif
 
-    // The one decision for this signal (recorded in Info: fexmac_handle_fault, the previous
-    // handler's fexmac_fault_access and ReportUnhandledFault read it).
-    const Decision D = DecideSignal(Info, static_cast<ucontext_t*>(RawContext), false);
-    const bool Sent = D.Sent;
-    const bool Resolved = D.Resolved;
+    // The one decision for this signal (recorded in Info: the previous handler's
+    // fexmac_fault_access and ReportUnhandledFault read it; the handling below is given it).
+    const uint64_t PCAtEntry = Context->uc_mcontext->__ss.__pc;
+    const Decision D = DecideSignal(Info, Context, false, true);
+    bool Sent = D.Sent;
+    bool Resolved = D.Resolved;
 #ifdef FEXMAC_TESTING
     // The decision is made; the handling has not started.
     if (auto Hook = TestDecidedHook.load()) {
       Hook(Info->si_addr);
     }
 #endif
-    const bool Handled = !Sent && fexmac_handle_fault(Signal, Info, RawContext) != 0;
+    if (D.RunAgain) {
+      // As in the nested branch: nothing is done with the fault's own signal here.
+      LeaveOwnCode();
+      return;
+    }
+    const bool Handled = !Sent && HandleFault(Signal, Info, Context) != 0;
     if (Handled) {
       LeaveOwnCode();
       return;
@@ -1788,12 +2184,18 @@ namespace {
     struct sigaction* Stored = PreviousAction(Signal);
     const bool HasHandler = PreviousHasHandler(Signal);
     const bool Ignored = !(Stored->sa_flags & SA_SIGINFO) && Stored->sa_handler == SIG_IGN;
+    if (!Sent && !HasHandler && Signal == SIGBUS && UnclaimedFaultIsGone(Info, Context, PCAtEntry)) {
+      // Nobody's fault any more, and nobody to hand it to: dropped below, as a signal taken
+      // for sent by inference is.
+      Sent = true;
+      Resolved = true;
+    }
     if (!Sent) {
-      ReportCodeBufferOverrun(Signal, Info, static_cast<ucontext_t*>(RawContext));
+      ReportCodeBufferOverrun(Signal, Info, Context);
     }
     if (!HasHandler && !Sent) {
       // Written while still in the library's own code.
-      ReportUnhandledFault(Signal, Info, static_cast<ucontext_t*>(RawContext));
+      ReportUnhandledFault(Signal, Info, Context);
     }
     LeaveOwnCode();
     if (HasHandler) {
@@ -1804,8 +2206,8 @@ namespace {
       // Sent with kill() or similar. Ignored before the library: ignore it now. Default
       // before: re-send it with the default action, which ends the process as it would
       // have; the library stays installed for as long as the process lives. Except a
-      // signal taken for sent only because its access is allowed now (Resolved): it may be
-      // a real fault whose cause went away, whose instruction now runs again, so it is
+      // signal taken for sent by inference from a merged delivery (Resolved): it may be a
+      // real fault whose cause went away, whose instruction now runs again, so it is
       // dropped rather than allowed to end the process.
       if (!Ignored && !Resolved) {
         SetDefaultAction(Signal);
@@ -1816,6 +2218,90 @@ namespace {
     // A real fault cannot be ignored: let it happen again with the default action, so the
     // process dies with the usual signal.
     SetDefaultAction(Signal);
+  }
+
+  // The handling of a signal decided to be a fault (not sent, not to be run again): the
+  // fixed sequence of checks at the top of this file. Returns non-zero when the fault was
+  // the core's or the guest's and is dealt with.
+  int HandleFault(int signal, siginfo_t* info, ucontext_t* Context) {
+    // A read of guest code by the translator (FEXCore::Utils::GuardedCopy) from memory made
+    // inaccessible meanwhile, on any thread: the read fails, and the translator treats the
+    // bytes as not executable (a guest fetch fault). Nothing to undo: the loads hold nothing.
+    if (FEXCore::Utils::IsGuardedCopyFault(Context->uc_mcontext->__ss.__pc)) {
+      Context->uc_mcontext->__ss.__pc = FEXCore::Utils::GuardedCopyFixupAddress();
+      return 1;
+    }
+    // Only faults on a host thread that is running guest code can be the core's.
+    auto* Current = GetCurrentThread();
+    if (!Current) {
+      return 0;
+    }
+    auto* Thread = Current->Thread;
+
+    // macOS keeps x0 to x28 in an array followed directly by the frame pointer (x29),
+    // link register (x30) and stack pointer, so the array serves as x0 to x31 for the
+    // core's helpers.
+    static_assert(offsetof(__darwin_arm_thread_state64, __fp) == 29 * sizeof(uint64_t));
+    static_assert(offsetof(__darwin_arm_thread_state64, __lr) == 30 * sizeof(uint64_t));
+    static_assert(offsetof(__darwin_arm_thread_state64, __sp) == 31 * sizeof(uint64_t));
+
+    pthread_once(&KeysOnce, CreateKeys);
+    if (GetKey(EmulatingKey) != 0) {
+      // A fault inside the core's emulation of a misaligned atomic, with its split-lock
+      // lock held (only possible if the embedder changed the page's protection directly at
+      // that moment; see HandleMisalignedAtomic). It must not reach the host's handler,
+      // which might leave it with siglongjmp and the lock held: every later split locked
+      // operation would then spin forever. End the process instead: claim it and let it
+      // fault again with the default action.
+      WriteRaw("fexmac: fault while emulating a misaligned atomic (the page's protection changed under it); "
+                       "ending the process\n");
+      SetDefaultAction(signal);
+      return 1;
+    }
+    EnterOwnCode();
+
+    const auto Kind = ClassifyFault(Context);
+    // A fault on a back-patch stub's access (ArchHelpers/Arm64.cpp: a misaligned ordered
+    // access is run from a 16-byte stub outside its block once it has faulted) is handled
+    // as the fault of the access the stub stands for: same registers, same address, and
+    // that pc is in its block, where the guest state is found. Put back if not handled AND
+    // the context was left as it was: a fault handed to the embedder (DeliverToEmbedder)
+    // also returns 0, with the context made to return into the library's resume trampoline,
+    // which must stay (round 5 integration: putting the pc back there left the thread in the
+    // middle of its block, marked as in the embedder's handler for good).
+    const uint64_t InterruptedPC = Context->uc_mcontext->__ss.__pc;
+    uint64_t HandledPC = InterruptedPC;
+    if (Kind.Kind == FaultKind::Access && Thread->CTX->IsAddressInCodeBuffer(Thread, InterruptedPC)) {
+      if (const auto Site = FEXCore::ArchHelpers::Arm64::BackPatchStubSite(Thread, InterruptedPC)) {
+        Context->uc_mcontext->__ss.__pc = *Site;
+        HandledPC = *Site;
+      }
+    }
+    int Handled = 0;
+    if (HandleScratchBufferOverflow(Current, Kind, info, Context) || HandleCallRetStackGuard(Current, Kind, info, Context) ||
+        HandleInterruptPage(Current, Kind, info, Context)) {
+      Handled = 1;
+    } else if (LeftToEmbedder(Current, Kind, info, Context)) {
+      DeliverToEmbedder(Current, Kind, Context);
+      Handled = 0;
+    } else {
+  #ifdef FEXMAC_TESTING
+      // Between the first look at the embedder's limit and the handling that follows.
+      if (auto Hook = TestFaultHook.load()) {
+        Hook(info->si_addr);
+      }
+  #endif
+      if (HandleMisalignedAtomic(Current, Kind, info, Context) || HandleCodeWrite(Current, Kind, info, Context) ||
+          HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
+        Handled = 1;
+      }
+    }
+    if (!Handled && Context->uc_mcontext->__ss.__pc == HandledPC) {
+      Context->uc_mcontext->__ss.__pc = InterruptedPC;
+    }
+
+    LeaveOwnCode();
+    return Handled;
   }
 } // namespace
 
@@ -1836,91 +2322,21 @@ int fexmac_handle_fault(int signal, siginfo_t* info, void* ucontext) {
     return 0;
   }
   auto* Context = static_cast<ucontext_t*>(ucontext);
-  // A signal sent to the thread is never one of the core's faults, whatever the stale
-  // syndrome in its context says. Decided once per signal: with the library's handlers
-  // (way 1) LibraryHandler has decided and recorded it; called from the host's own handler
-  // (way 2) this first call decides and records it for any later look.
-  if (fexmac::DecideSignal(info, Context, false).Sent) {
+  // Way 2: the host handler's first look at this delivery. Decided here, afresh (see "One
+  // decision per signal"), and recorded in *info for fexmac_fault_access.
+  const fexmac::Decision D = fexmac::DecideSignal(info, Context, false, false);
+  if (D.Sent) {
+    // A signal sent to the thread is never one of the core's faults, whatever the syndrome
+    // in its context says.
     return 0;
   }
-  // A read of guest code by the translator (FEXCore::Utils::GuardedCopy) from memory made
-  // inaccessible meanwhile, on any thread: the read fails, and the translator treats the
-  // bytes as not executable (a guest fetch fault). Nothing to undo: the loads hold nothing.
-  if (FEXCore::Utils::IsGuardedCopyFault(Context->uc_mcontext->__ss.__pc)) {
-    Context->uc_mcontext->__ss.__pc = FEXCore::Utils::GuardedCopyFixupAddress();
+  if (D.RunAgain) {
+    // The fault's own signal, delivered on top of another handler call that has not
+    // started: nothing to do, and nothing for the host's handler to do either. That call
+    // runs, the instruction faults again, and that delivery is handled.
     return 1;
   }
-  // Only faults on a host thread that is running guest code can be the core's.
-  auto* Current = fexmac::GetCurrentThread();
-  if (!Current) {
-    return 0;
-  }
-  auto* Thread = Current->Thread;
-
-  // macOS keeps x0 to x28 in an array followed directly by the frame pointer (x29),
-  // link register (x30) and stack pointer, so the array serves as x0 to x31 for the
-  // core's helpers.
-  static_assert(offsetof(__darwin_arm_thread_state64, __fp) == 29 * sizeof(uint64_t));
-  static_assert(offsetof(__darwin_arm_thread_state64, __lr) == 30 * sizeof(uint64_t));
-  static_assert(offsetof(__darwin_arm_thread_state64, __sp) == 31 * sizeof(uint64_t));
-
-  pthread_once(&fexmac::KeysOnce, fexmac::CreateKeys);
-  if (fexmac::GetKey(fexmac::EmulatingKey) != 0) {
-    // A fault inside the core's emulation of a misaligned atomic, with its split-lock
-    // lock held (only possible if the embedder changed the page's protection directly at
-    // that moment; see HandleMisalignedAtomic). It must not reach the host's handler,
-    // which might leave it with siglongjmp and the lock held: every later split locked
-    // operation would then spin forever. End the process instead: claim it and let it
-    // fault again with the default action.
-    fexmac::WriteRaw("fexmac: fault while emulating a misaligned atomic (the page's protection changed under it); "
-                     "ending the process\n");
-    fexmac::SetDefaultAction(signal);
-    return 1;
-  }
-  fexmac::EnterOwnCode();
-
-  const auto Kind = fexmac::ClassifyFault(Context);
-  // A fault on a back-patch stub's access (ArchHelpers/Arm64.cpp: a misaligned ordered
-  // access is run from a 16-byte stub outside its block once it has faulted) is handled
-  // as the fault of the access the stub stands for: same registers, same address, and
-  // that pc is in its block, where the guest state is found. Put back if not handled AND
-  // the context was left as it was: a fault handed to the embedder (DeliverToEmbedder)
-  // also returns 0, with the context made to return into the library's resume trampoline,
-  // which must stay (round 5 integration: putting the pc back there left the thread in the
-  // middle of its block, marked as in the embedder's handler for good).
-  const uint64_t InterruptedPC = Context->uc_mcontext->__ss.__pc;
-  uint64_t HandledPC = InterruptedPC;
-  if (Kind.Kind == fexmac::FaultKind::Access && Thread->CTX->IsAddressInCodeBuffer(Thread, InterruptedPC)) {
-    if (const auto Site = FEXCore::ArchHelpers::Arm64::BackPatchStubSite(Thread, InterruptedPC)) {
-      Context->uc_mcontext->__ss.__pc = *Site;
-      HandledPC = *Site;
-    }
-  }
-  int Handled = 0;
-  if (fexmac::HandleScratchBufferOverflow(Current, Kind, info, Context) || fexmac::HandleCallRetStackGuard(Current, Kind, info, Context) ||
-      fexmac::HandleInterruptPage(Current, Kind, info, Context)) {
-    Handled = 1;
-  } else if (fexmac::LeftToEmbedder(Current, Kind, info, Context)) {
-    fexmac::DeliverToEmbedder(Current, Kind, Context);
-    Handled = 0;
-  } else {
-#ifdef FEXMAC_TESTING
-    // Between the first look at the embedder's limit and the handling that follows.
-    if (auto Hook = fexmac::TestFaultHook.load()) {
-      Hook(info->si_addr);
-    }
-#endif
-    if (fexmac::HandleMisalignedAtomic(Current, Kind, info, Context) || fexmac::HandleCodeWrite(Current, Kind, info, Context) ||
-        fexmac::HandleGuestMemoryFault(Current, signal, Kind, info, Context)) {
-      Handled = 1;
-    }
-  }
-  if (!Handled && Context->uc_mcontext->__ss.__pc == HandledPC) {
-    Context->uc_mcontext->__ss.__pc = InterruptedPC;
-  }
-
-  fexmac::LeaveOwnCode();
-  return Handled;
+  return fexmac::HandleFault(signal, info, Context);
 }
 
 int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext) {
@@ -1928,7 +2344,8 @@ int fexmac_fault_access(int signal, const siginfo_t* info, const void* ucontext)
     return 0;
   }
   const auto* Context = static_cast<const ucontext_t*>(ucontext);
-  if (fexmac::IsSentSignal(info, Context)) {
+  const fexmac::Decision D = fexmac::LookUpSignal(info, Context);
+  if (D.Sent || D.RunAgain) {
     return 0;
   }
   auto* Current = fexmac::GetCurrentThread();
@@ -1952,9 +2369,11 @@ fexmac_result fexmac_install_fault_handlers(void) {
   if (fexmac::Installed.exchange(true)) {
     return FEXMAC_OK;
   }
-  // Create the per-thread keys now rather than inside the first signal.
+  // Create the per-thread keys now rather than inside the first signal, and read the main
+  // thread's stack top (InMainStackRange) outside a signal handler.
   (void)fexmac::GetCurrentThread();
   pthread_once(&fexmac::KeysOnce, fexmac::CreateKeys);
+  (void)fexmac::InMainStackRange(0);
 
   struct sigaction Action {};
   Action.sa_sigaction = fexmac::LibraryHandler;
@@ -1990,11 +2409,11 @@ int fexmac_testing_is_sent_signal_nested(const siginfo_t* info, const void* ucon
 // record; fexmac_testing_decide decides as the library's own handler does and records.
 int fexmac_testing_classify(const siginfo_t* info, const void* ucontext, int nested) {
   const fexmac::Decision D = fexmac::ClassifySignal(info, static_cast<const ucontext_t*>(ucontext), nested != 0);
-  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0);
+  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0) | (D.RunAgain ? 4 : 0);
 }
 int fexmac_testing_decide(siginfo_t* info, void* ucontext, int nested) {
-  const fexmac::Decision D = fexmac::DecideSignal(info, static_cast<ucontext_t*>(ucontext), nested != 0);
-  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0);
+  const fexmac::Decision D = fexmac::DecideSignal(info, static_cast<ucontext_t*>(ucontext), nested != 0, true);
+  return (D.Sent ? 1 : 0) | (D.Resolved ? 2 : 0) | (D.RunAgain ? 4 : 0);
 }
 
 void fexmac_testing_fault_inside_handler(int enable, volatile uint32_t* fired) {
