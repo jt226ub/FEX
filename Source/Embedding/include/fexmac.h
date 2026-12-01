@@ -1529,6 +1529,12 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  *    time: a real fault the rule does not know of cannot run for ever. A sent signal can
  *    only be lost to this if the protection is lifted and put back around four consecutive
  *    runs of one instruction, each with a new signal pending;
+ *  - SIGSEGV or SIGBUS sent to one thread faster than a handler can return (about a
+ *    million a second, without a pause) nest handler calls until the thread's stack is
+ *    used up, and the kernel ends the process with SIGILL. The library's handlers do not
+ *    block the two signals while they run (a fault inside them must arrive), as any handler
+ *    installed with SA_NODEFER does not; with a pause of 50 microseconds between signals
+ *    nothing nests;
  *  - a handler call that has not started is recognised by its pc (the entry of the kernel's
  *    signal trampoline, which fexmac_install_fault_handlers learns by sending its own
  *    thread one SIGBUS that nothing else sees) and by the registers the kernel calls a

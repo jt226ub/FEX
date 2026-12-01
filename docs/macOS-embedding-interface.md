@@ -565,6 +565,14 @@ Limits:
   fault in MAP_JIT memory in host code would restore the default action for SIGBUS (as any
   merged SIGBUS in host code did before): such a fault is taken to be the thread's write
   protection. None was seen: resolved faults there carried an access-flag status;
+- SIGSEGV or SIGBUS sent to one thread without any pause, about a million a second, arrive
+  faster than a handler can return: the handler calls nest until the thread's stack is used
+  up and the kernel ends the process with SIGILL. The library's handlers do not block the
+  two signals while they run (a fault inside them must arrive). Any handler installed with
+  SA_NODEFER behaves so with no library (measured, `flood.c`: a handler that works for 2 us
+  dies in every run, one that returns at once nested 358 to 913 KB deep); the library's
+  nested 47 to 304 KB deep in passing runs of such a flood and died in 5 of 20 runs while
+  three other test series ran. At 18,000 a second nothing nests (`gone-row-dense-ignored`);
 - the main thread's stack range is taken to be 64 MB below `kern.usrstack64`, as measured.
   If a kernel used another size, a real fault in the difference would be ended by the
   repeat limit (three signals handed on as sent first) and `shape-rule` would fail at the

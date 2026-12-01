@@ -823,7 +823,12 @@ static void TestHostJitWriteBusIgnored(void) {
  * ONE page afresh again and again (the same pc and address every time), SIGBUS sent every
  * 5 ms, 600 times. Each one that merges with a touch is a SIGBUS nobody claims whose access
  * works: dropped. Counting such arrivals, however spaced, restored the default action and the
- * next SIGBUS ended the process (13 of 14 runs). The dense form sends without a pause. */
+ * next SIGBUS ended the process (13 of 14 runs). The dense form sends every 50 us or so, about
+ * 18,000 a second for two seconds. (Not without any pause: a million a second arrive faster
+ * than a handler installed with SA_NODEFER can return, the handler calls nest until the stack
+ * is used up and the kernel ends the process with SIGILL. That is so for any such handler,
+ * with no library: probes/flood.c, and it happened to this test in 5 of 20 runs while three
+ * other test series ran.) */
 static atomic_int GoneStop, GoneSent;
 static pthread_t GoneTarget;
 static int GoneDense;
@@ -834,6 +839,7 @@ static void* GoneSender(void* Arg) {
     while (ShNowNs() - Start < 2000000000ull) {
       pthread_kill(GoneTarget, SIGBUS);
       atomic_fetch_add(&GoneSent, 1);
+      usleep(50);
     }
   } else {
     for (int i = 0; i < 600; ++i) {
