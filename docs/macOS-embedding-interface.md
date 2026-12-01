@@ -570,7 +570,8 @@ Limits:
   up and the kernel ends the process with SIGILL. The library's handlers do not block the
   two signals while they run (a fault inside them must arrive). Any handler installed with
   SA_NODEFER behaves so with no library (measured, `flood.c`: a handler that works for 2 us
-  dies in every run, one that returns at once nested 358 to 913 KB deep); the library's
+  or more died in all 6 runs, one that returns at once nested 136 and 358 KB deep, one that
+  works for 0.5 us 437 and 913 KB); the library's
   nested 47 to 304 KB deep in passing runs of such a flood and died in 5 of 20 runs while
   three other test series ran. At 18,000 a second nothing nests (`gone-row-dense-ignored`);
 - the main thread's stack range is taken to be 64 MB below `kern.usrstack64`, as measured.
