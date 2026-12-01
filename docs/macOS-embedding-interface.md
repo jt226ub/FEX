@@ -593,7 +593,9 @@ Limits:
     its real fault taken for sent for ever (D-B; `frame-lookalike-fault-way1`: the process
     now ends by SIGSEGV as without the library).
   - With way 2 the library is never told where the trampoline is, and the same holds with
-    way 1 if the installing thread had SIGBUS blocked. Then the pc is not checked, and a
+    way 1 if the installing thread had SIGBUS blocked (nothing reports that at run time;
+    under lldb or Xcode, which stop on SIGBUS by default, the process stops once at the
+    install-time SIGBUS: continue, or `process handle SIGBUS -s false`). Then the pc is not checked, and a
     lookalike is believed 63 times in a row: the 64th decision of that kind at one pc and
     address, with nothing else decided on the thread in between, is made as if nothing lay
     under the signal (`frame-lookalike-fault-way2`: the fault is seen at the 64th call). A

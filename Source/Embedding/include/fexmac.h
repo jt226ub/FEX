@@ -1545,7 +1545,10 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  *    (it must hold the current fault's address and syndrome just above its stack pointer)
  *    then has a real fault taken for sent, or left alone, 63 times in a row before the
  *    64th is decided as if nothing lay under it. The same holds with way 1 if the
- *    installing thread had SIGBUS blocked. A SIGBUS marked as sent under a real SIGSEGV is
+ *    installing thread had SIGBUS blocked (nothing reports that at run time). Under a
+ *    debugger that stops on SIGBUS (lldb and Xcode do by default) the process stops once
+ *    at that install-time SIGBUS: continue, or tell the debugger to pass SIGBUS
+ *    (`process handle SIGBUS -s false`). A SIGBUS marked as sent under a real SIGSEGV is
  *    recognised by fexmac_handle_fault only through the siginfo the kernel passed (way 2:
  *    not through a copy; it is then taken for the fault, which is reported once all the
  *    same);
