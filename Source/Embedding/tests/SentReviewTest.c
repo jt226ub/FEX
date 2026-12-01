@@ -23,6 +23,7 @@
 #include "TestSupport.h"
 #include "fexmac_testing.h"
 
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -390,8 +391,15 @@ static void ChurnDestructor(void* Value) {
   while (atomic_load(&ChurnSending)) {
   }
 }
+/* The worker starts once the main thread has published it (ChurnTarget, ChurnAlive). Without
+ * this a worker that ran to its end before the main thread got that far (the main thread
+ * descheduled for half a millisecond: 1 run in 20 to 300 with other tests loading the
+ * machine) left the main thread waiting for ever for a worker that was gone. */
+static atomic_int ChurnGo;
 static void* ChurnWorker(void* Arg) {
   (void)Arg;
+  while (!atomic_load(&ChurnGo)) {
+  }
   pthread_setspecific(ChurnKey, (void*)1);
   fexmac_thread* Thread = NULL;
   if (fexmac_thread_create(ChurnContext, &Thread) != FEXMAC_OK) {
@@ -428,6 +436,43 @@ static void* ChurnSender(void* Arg) {
   }
   return NULL;
 }
+/* Says where the test stands when no worker has finished for 5 seconds (a hang, or signals
+ * that each cost the sender its 1 s wait), so that a timeout names its cause. */
+static atomic_int ChurnFinished;
+static void* ChurnWatch(void* Arg) {
+  (void)Arg;
+  int Last = -1, Quiet = 0;
+  while (!atomic_load(&ChurnDone)) {
+    usleep(1000000);
+    const int Now = atomic_load(&ChurnFinished);
+    Quiet = Now == Last ? Quiet + 1 : 0;
+    Last = Now;
+    if (Quiet >= 5 && Quiet % 5 == 0) {
+      fprintf(stderr, "  no worker finished for %d s: %d finished, worker alive %d, in its destructor %d, sender in pthread_kill %d, sent %d, delivered %d\n", Quiet,
+              Now, atomic_load(&ChurnAlive), atomic_load(&ChurnInDtor), atomic_load(&ChurnSending), atomic_load(&ChurnSent), Delivered());
+      /* Where the worker is: its run state and registers (it is this process's own thread). */
+      const mach_port_t Port = pthread_mach_thread_np(ChurnTarget);
+      arm_thread_state64_t State;
+      mach_msg_type_number_t Count = ARM_THREAD_STATE64_COUNT;
+      thread_basic_info_data_t Basic;
+      mach_msg_type_number_t BasicCount = THREAD_BASIC_INFO_COUNT;
+      const kern_return_t K1 = thread_info(Port, THREAD_BASIC_INFO, (thread_info_t)&Basic, &BasicCount);
+      const kern_return_t K2 = thread_get_state(Port, ARM_THREAD_STATE64, (thread_state_t)&State, &Count);
+      Dl_info Where;
+      memset(&Where, 0, sizeof Where);
+      if (K2 == KERN_SUCCESS) {
+        dladdr((void*)(uintptr_t)arm_thread_state64_get_pc(State), &Where);
+      }
+      fprintf(stderr, "  worker: pthread_kill(0) %d, thread_info %d (run state %d, flags %#x, suspend count %d), thread_get_state %d: pc %#llx (%s + %#llx) lr %#llx sp %#llx\n",
+              pthread_kill(ChurnTarget, 0), K1, K1 == KERN_SUCCESS ? Basic.run_state : -1, K1 == KERN_SUCCESS ? (unsigned)Basic.flags : 0,
+              K1 == KERN_SUCCESS ? Basic.suspend_count : -1, K2,
+              K2 == KERN_SUCCESS ? (unsigned long long)arm_thread_state64_get_pc(State) : 0, Where.dli_sname ? Where.dli_sname : "?",
+              K2 == KERN_SUCCESS && Where.dli_saddr ? (unsigned long long)(arm_thread_state64_get_pc(State) - (uint64_t)(uintptr_t)Where.dli_saddr) : 0,
+              K2 == KERN_SUCCESS ? (unsigned long long)arm_thread_state64_get_lr(State) : 0, K2 == KERN_SUCCESS ? (unsigned long long)arm_thread_state64_get_sp(State) : 0);
+    }
+  }
+  return NULL;
+}
 static void TestThreadChurn(void) {
   Install(0);
   pthread_key_create(&ChurnKey, ChurnDestructor);
@@ -437,16 +482,19 @@ static void TestThreadChurn(void) {
   const uint8_t Loop[] = {0x89, 0x03, 0x48, 0x81, 0xC3, 0x00, 0x40, 0x00, 0x00, 0x48, 0xFF, 0xC9, 0x75, 0xF2, 0xF4};
   memcpy(ChurnCode, Loop, sizeof Loop);
   ChurnData = mmap(NULL, (size_t)1 << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  pthread_t Sender;
+  pthread_t Sender, Watch;
   pthread_create(&Sender, NULL, ChurnSender, NULL);
+  pthread_create(&Watch, NULL, ChurnWatch, NULL);
   const int Threads = getenv("FEXMAC_CHURN_THREADS") ? atoi(getenv("FEXMAC_CHURN_THREADS")) : 1500;
   int Bad = 0;
   for (int i = 0; i < Threads; ++i) {
     pthread_t W;
     atomic_store(&ChurnInDtor, 0);
+    atomic_store(&ChurnGo, 0);
     pthread_create(&W, NULL, ChurnWorker, NULL);
     ChurnTarget = W;
     atomic_store(&ChurnAlive, 1);
+    atomic_store(&ChurnGo, 1);
     void* Result = NULL;
     /* The destructor closes the window (ChurnAlive = 0) and waits for the sender to be
      * outside pthread_kill: the join cannot free the thread under the sender. */
@@ -454,9 +502,11 @@ static void TestThreadChurn(void) {
     }
     pthread_join(W, &Result);
     Bad += Result != NULL;
+    atomic_fetch_add(&ChurnFinished, 1);
   }
   atomic_store(&ChurnDone, 1);
   pthread_join(Sender, NULL);
+  pthread_join(Watch, NULL);
   /* Let the last signals land. */
   usleep(100000);
   printf("  %d threads, %d bad runs; %d signals sent while a worker lived, %d delivered (%d inside the late key destructor)\n", Threads, Bad,
