@@ -800,6 +800,21 @@ static void TestHostNoneBusIgnored(void) {
   Check(0, "host-none-sigbus-ignored: the process ends");
 }
 
+/* The same for a write to a page that can only be read: the kernel can read the byte, so
+ * only the mapping's refusal of the write says that the access does not work. */
+static void TestHostReadOnlyWriteBusIgnored(void) {
+  signal(SIGBUS, SIG_IGN);
+  fexmac_install_fault_handlers();
+  volatile uint8_t* Page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  Page[0] = 1;
+  mprotect((void*)Page, 0x4000, PROT_READ);
+  fexmac_testing_set_decided_hook(PastDecided);
+  Page[8] = 2;
+  Shared[0] = 0xDEAD;
+  printf("  the write to the read-only page went through\n");
+  Check(0, "host-readonly-write-sigbus-ignored: the process ends");
+}
+
 /* A write to MAP_JIT memory while the thread's write protection is on (an embedder's own JIT
  * bug), with SIGBUS ignored: the entry says rwx, so the access looks allowed, but it never
  * works. The process ends by SIGBUS at the first look (third review, D-C: a second of spinning
@@ -894,7 +909,10 @@ static void TestGoneRowDenseIgnored(void) { GoneRow(1, "gone-row-dense-ignored")
  * see whether it is a siginfo ended the process ("fault inside the fault handler").
  * Unlike the reviewer's probe, x4 points above the stack's top too: which of the two the
  * library read first depended on how it was compiled (the probe as written passed against
- * the test build of the library and failed against the production build). */
+ * the test build of the library and failed against the production build). It points where
+ * the kernel puts the context, a siginfo's size above x3, so that only the question "can
+ * this be read" stands between these registers and a read (with way 2; with way 1 the pc
+ * does too). */
 __attribute__((naked)) static void SpinShaped(uint64_t NewSP, volatile int* Flag, uint64_t X3, volatile char* Fresh, volatile char* FreshEnd) {
   /* Touches a fresh page every few microseconds, so that the thread's last exception is a
    * fault whenever a signal arrives (after a signal it would otherwise be the handler's
@@ -906,7 +924,7 @@ __attribute__((naked)) static void SpinShaped(uint64_t NewSP, volatile int* Flag
                    "mov x13, x4\n"
                    "mov x3, x2\n"
                    "mov x2, #11\n"
-                   "add x4, x3, #64\n"
+                   "add x4, x3, #104\n"
                    "1: cmp x11, x13\n"
                    "b.hs 2f\n"
                    "strb w2, [x11]\n"
@@ -1659,6 +1677,7 @@ const struct Subtest SentShapeSubtests[] = {
   {"host-touches-sigbus-ignored", TestHostTouchesBusIgnored, 0, NULL, NULL, 0},
   {"host-past-end-sigbus-ignored", TestHostPastEndBusIgnored, SIGBUS, NULL, NULL, 1},
   {"host-none-sigbus-ignored", TestHostNoneBusIgnored, SIGBUS, NULL, NULL, 1},
+  {"host-readonly-write-sigbus-ignored", TestHostReadOnlyWriteBusIgnored, SIGBUS, NULL, NULL, 1},
   {"host-jit-write-sigbus-ignored", TestHostJitWriteBusIgnored, SIGBUS, NULL, NULL, 1},
   {"rr-gone-row-ignored", TestGoneRowIgnored, 0, NULL, NULL, 0},
   {"gone-row-dense-ignored", TestGoneRowDenseIgnored, 0, NULL, NULL, 0},
