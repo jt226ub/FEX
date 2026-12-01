@@ -339,45 +339,80 @@ M6 has neither): tested by feeding the encodings to the decoder
 (`fexmac_library_hook_test sent-decode-mops-not-executed`). Tests: `fexmac_library_test sent-segv-during-guest-code` (2,000 of 2,000
 reach the handler; real guest accesses to 0 and 0x10 stay page faults).
 
-**A sent signal that coincides with a fault the kernel resolves** (round 5 gate). macOS
-delivers a SIGSEGV or SIGBUS sent from another thread with the syndrome and address of a
-fault the thread is taking at that moment when the kernel resolves that fault itself (a
-first touch of a page, a page-in of a file page): `si_addr` equals FAR, the syndrome is a
-data or instruction abort, exactly as for a real fault (17,920 of 20,000 signals sent to
-a thread touching fresh pages, a probe without the library). Before the fix the library
-took such a SIGSEGV for the guest's page fault at a mapped address (1,770 to 1,873 of
-2,000 in `sent-segv-fresh-pages`; `sent-segv-during-guest-code` in 2 runs of 400), or
-handled it silently as one of its own faults, the signal lost (`sent-segv-fresh-pages-registered`:
-1 of 2,000 every run). Now a SIGSEGV whose address is MAPPED when the handler looks is
-taken for sent: macOS raises a real SIGSEGV only for an address with no mapping; every
-fault on a mapped page, whatever refused it (PROT_NONE, a missing permission, a reserved
-region, a guard page, MAP_JIT write protection, a read past the end of a mapped file), is
-a SIGBUS (measured on the M6, as built and hardened). The question is asked of the kernel
-(`mach_vm_region`, about a microsecond) only for a SIGSEGV with an abort syndrome at a
-non-zero address; the library's own faults (code-write tracking, limits, guard and
-interrupt pages, alignment faults) are SIGBUS and do not reach it. Limits:
-- a real SIGSEGV whose address another thread mapped before the handler looked (a guest
-  racing its own mmap) is taken for sent: the previous handler, if any, sees one signal as
-  if sent, and the instruction runs again (it now succeeds); with no previous handler it is
-  ignored (not re-sent with the default action) and the instruction runs again;
-- a SIGBUS sent from another thread in the same situation is still taken for a fault (a
-  page fault at a mapped address, or a fault the library handles, the signal then lost;
-  `sent-sigbus-fresh-pages` measures it): it cannot be told from a real protection fault
-  whose protection another thread lifted before the handler looked, which the library
-  must keep handling as a fault.
+**A sent signal that coincides with a fault the kernel resolves** (round 5 gate, reworked
+after two reviews). macOS delivers a SIGSEGV or SIGBUS sent from another thread with the
+syndrome and address of a fault the thread is taking at that moment when the kernel
+resolves that fault itself (a first touch, a page-in of a file page or of code): `si_addr`
+equals FAR, the syndrome is an abort, `si_code` is 2 or 1; no other field of the siginfo or
+of the exception state differs (17,920 of 20,000 signals sent to a thread touching fresh
+pages, a probe without the library). Before the fix the library took such a SIGSEGV for the
+guest's page fault at a mapped address (1,770 to 1,873 of 2,000 in `sent-segv-fresh-pages`),
+handled it silently as one of its own faults (lost), or, inside its own handling, for a
+fault in the handler (the process ended).
+
+The decision, made ONCE per signal and recorded in the siginfo's reserved padding (which the
+kernel zeroes for every delivery) so that `fexmac_handle_fault`, `fexmac_fault_access` and
+the library's own reports all see the same answer (two looks that disagreed ended the
+process when another thread mapped or unmapped the address in between: review 2's
+`rv-toggle`):
+- A SIGSEGV is a real fault only for an address with no mapping, or for an access a stack
+  region refuses: macOS raises SIGSEGV for those (the main thread's stack guard, a 56 MB
+  `VM_MEMORY_STACK` region with no access below the main stack, gives SIGSEGV at a mapped
+  address) and SIGBUS for every other refused access on a mapped page (PROT_NONE, a missing
+  permission, a reserved region, MAP_JIT write protection, a read past the end of a file, a
+  pthread stack guard; measured on the M6, as built and hardened). So a SIGSEGV at a mapped
+  address whose access the current protection allows (the kernel resolved the fault), or
+  refuses outside a stack region (it merged with a real protection fault, whose own SIGBUS
+  is delivered separately), is taken for sent. The access is execute for an instruction
+  abort, otherwise read, plus write when the syndrome or the instruction writes (an atomic
+  on a protected page reports a read), never write for cache maintenance. The kernel is
+  asked (`mach_vm_region_recurse`, 0.4 µs) only for a SIGSEGV with an abort syndrome at a
+  non-zero address.
+- A SIGBUS is re-examined only when it arrives inside the library's own fault handling:
+  there a translation or access-flag fault whose access the protection allows now was
+  resolved by the kernel, and the signal is a sent one (it used to end the process).
+- No repeat limit: a SIGSEGV taken for sent is at an address mapped at that moment; the
+  re-run succeeds or takes a fault on the mapping as it is then, decided afresh.
+
+Limits:
+- a real SIGSEGV whose cause another thread removed before the library looked (it mapped
+  the address) is taken for sent: the instruction runs again (it now succeeds); the
+  previous handler, if any, sees one signal as if sent; with no previous handler (default
+  action or ignored) the signal is dropped, never re-sent with the default action, and the
+  library's handlers stay installed (`rv-toggle`: 20,000 runs of a guest load racing
+  another thread's mmap/munmap, the process lives). A genuinely sent SIGSEGV of that kind is
+  dropped the same way when nobody handles SIGSEGV (before the fix it was misread as the
+  guest's page fault: not worse);
+- a SIGSEGV sent while the thread takes a REAL SIGSEGV is merged with it by the kernel (one
+  delivery, the fault's: without the library, 705 of 1,000 such signals were never
+  delivered separately);
+- a SIGBUS sent from another thread that coincides with a fault, outside the library's
+  handling, is still taken for a fault (a page fault at a mapped address, or a fault the
+  library handles, the signal then lost; `sent-sigbus-fresh-pages`, `rv-limit-bus`,
+  `rv-sigbus-misaligned` measure it): it cannot be told from a real protection fault whose
+  protection another thread lifted before the library looked, which the library must keep
+  handling as a fault. The library's page state does not settle it for registered memory
+  either: registration itself applies the protection, so "never protected by the library"
+  holds for no registered page, and the library's own lifts race the fault by design.
 
 **A signal sent while the library handles a fault.** SIGSEGV and SIGBUS cannot be blocked
-in the library's handler, so one sent to a thread while it is inside the library's own
-fault handling re-enters it. It was taken for a fault inside the handler, and the process
-ended ("fexmac: fault inside the fault handler"; `sent-segv-real-faults` and
-`sent-segv-code-writes` ended so every run). Now a sent signal there is remembered and
-raised again when the thread leaves the library's code, so the previous handler sees it
-once, outside the library (two of the same signal meanwhile become one, as for any pending
-signal). Tests: `fexmac_library_test sent-segv-*` (storms of 2,000 signals during first
-touches with memory registered and not, file-mapped guest code, writes to translated code,
-misaligned locked operations, and real faults: every signal reaches the handler, none
-stops the run, none is lost, and every real fault is reported once with its address and
-access kind).
+in the library's handler, so one that arrives while the thread is inside the library's own
+fault handling (way 1) re-enters it. It was taken for a fault inside the handler, and the
+process ended ("fexmac: fault inside the fault handler"; `sent-segv-real-faults`,
+`sent-segv-code-writes`, `sent-segv-misaligned-atomics` ended so every run). Now a sent one
+(or one merged with a fault the kernel resolved there) is counted and raised again when the
+thread leaves the library's code: once per arrival, all SIGSEGV first, then all SIGBUS, and
+before the previous handler is called for the fault being handled. What the previous handler
+then sees is the raise: `si_code` 2 (SIGSEGV) or 1 (SIGBUS), `si_addr` 0, the context of
+`pthread_kill` inside the library (pc in `__pthread_kill`) with the library handler's signal
+mask; the sender's siginfo and the interrupted pc are gone. One that merged with a resolved
+fault is raised again only if a previous handler would take it (with none, raising it would
+end the process for a fault that went away). Tests: `fexmac_library_test sent-segv-*`
+(2,000-signal storms during first touches with memory registered and not, file-mapped guest
+code, writes to translated code, a page's move to byte checks, misaligned locked operations,
+a fused back-patch stub, host calls with nested guest calls, code-cache loads, and real
+faults: exact accounting), `fexmac_sent_review_test` (both reviews' tests and the rule's
+unit tests).
 
 ### What the library claims
 

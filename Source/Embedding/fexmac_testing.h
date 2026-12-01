@@ -76,6 +76,10 @@ FEXMAC_EXPORT fexmac_result fexmac_testing_fail_code_buffer_guards(fexmac_contex
  * context (whose pc points at readable memory holding an instruction) for a signal sent
  * from outside (1) rather than a fault (0). For decoding cases this host cannot execute. */
 FEXMAC_EXPORT int fexmac_testing_is_sent_signal(const siginfo_t* info, const void* ucontext);
+/* The same decision for a signal arriving inside the library's own fault handling (where a
+ * SIGBUS whose translation or access-flag fault the protection now allows is taken for
+ * resolved). Neither call records a decision; the first reads one recorded in `info`. */
+FEXMAC_EXPORT int fexmac_testing_is_sent_signal_nested(const siginfo_t* info, const void* ucontext);
 FEXMAC_EXPORT void fexmac_testing_overrun_code_buffer(fexmac_thread* thread);
 
 /* Logs a core message at info level, outside any fault handler. */

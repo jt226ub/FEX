@@ -1444,30 +1444,38 @@ FEXMAC_EXPORT fexmac_result fexmac_memory_limit(fexmac_context* context, uint64_
  * fault happen again.
  *
  * Signals sent to a thread (kill, pthread_kill) are told from faults by the context's
- * syndrome and address (docs/macOS-embedding-interface.md, "Signals sent from outside").
- * macOS gives a SIGSEGV or SIGBUS sent from another thread the syndrome and address of a
- * fault the thread is taking at that moment if the kernel resolves that fault itself (a
- * first touch of a page, a page-in): exactly what a real fault carries. A SIGSEGV is
- * still told apart (since the round 5 gate; before, it was taken for the guest's page
- * fault, or lost): macOS raises a real SIGSEGV only for an address with no mapping, so a
- * SIGSEGV whose address is mapped when the handler looks is taken for sent. The limits:
- *  - a REAL SIGSEGV whose address another thread mapped between the fault and the
- *    handler's look (a guest racing its own mmap) is taken for sent: with way 1 the
- *    previous handler, if any, receives it as a signal sent to the thread, and the
- *    instruction runs again (it now succeeds); with no previous handler it is ignored and
- *    the instruction runs again; with way 2, fexmac_handle_fault returns 0 for it;
- *  - a SIGBUS sent from another thread that coincides with a fault the kernel resolves
- *    is still taken for a fault (the guest's page fault at a mapped address, or a fault
- *    the library handles, the signal then lost): it cannot be told from a real
- *    protection fault whose protection another thread lifted before the handler looked,
- *    which the library must handle as a fault. Send SIGSEGV, or another signal, to a
- *    thread running guest code;
- *  - a signal sent with its base register within 64K of address 0 at the interrupted
- *    instruction (see the interface document).
- * A SIGSEGV or SIGBUS sent while the thread is inside the library's own fault handling
- * (way 1) is raised again when it leaves that code, and reaches the previous handler then
- * (before the round 5 gate it was taken for a fault inside the handler and ended the
- * process).
+ * syndrome and address (docs/macOS-embedding-interface.md, "Signals sent from outside"),
+ * once per signal: the first look decides, every later one (fexmac_handle_fault,
+ * fexmac_fault_access) gets the same answer. macOS gives a SIGSEGV or SIGBUS sent from
+ * another thread the syndrome and address of a fault the thread is taking at that moment
+ * if the kernel resolves that fault itself (a first touch of a page, a page-in): exactly
+ * what a real fault carries. A SIGSEGV is still told apart (since the round 5 gate):
+ * macOS raises a real SIGSEGV only for an address with no mapping or an access a stack
+ * region refuses (the main thread's stack guard); a SIGSEGV at a mapped address whose
+ * access is allowed now, or refused outside a stack region, is taken for sent. Limits:
+ *  - a REAL SIGSEGV whose cause another thread removed before the library looked (it
+ *    mapped the address) is taken for sent: the instruction runs again; with way 1 the
+ *    previous handler, if any, receives it as a sent signal; with none (default action
+ *    or ignored) it is dropped, never re-sent with the default action, and the library's
+ *    handlers stay installed; with way 2 fexmac_handle_fault returns 0 for it. The same
+ *    drop applies to a genuinely sent SIGSEGV of that kind when nobody handles SIGSEGV;
+ *  - a SIGSEGV sent while the thread takes a REAL SIGSEGV is merged with it by the
+ *    kernel: one delivery, the fault's;
+ *  - a SIGBUS sent from another thread that coincides with a fault is still taken for a
+ *    fault (the guest's page fault at a mapped address, or a fault the library handles,
+ *    the signal then lost): it cannot be told from a real protection fault whose
+ *    protection another thread lifted before the library looked, which the library must
+ *    handle as a fault. Send SIGSEGV, or another signal, to a thread running guest code;
+ *  - a signal sent while the thread executes a load or store whose base register is
+ *    within 64K of address 0 (see the interface document).
+ * A SIGSEGV or SIGBUS that arrives while the thread is inside the library's own fault
+ * handling (way 1), sent or merged with a fault the kernel resolved there, is raised again,
+ * once for each arrival, when the thread leaves that code (all SIGSEGV, then all SIGBUS,
+ * before any previous handler is called for the fault being handled). Its siginfo and
+ * context are then those of that raise (si_code 2 or 1, si_addr 0, pc in pthread_kill,
+ * the library handler's signal mask), not the sender's or the interrupted code's. One
+ * that merged with a resolved fault is raised again only if a previous handler would take
+ * it. A real fault inside the library's handling ends the process as below.
  *
  * The library does not police handlers it chains to. While a previous handler runs, the
  * library is not handling anything: a fault inside that handler re-enters, is not the
