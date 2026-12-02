@@ -1,3 +1,5 @@
+> **Archived.** Work on this macOS port of FEX has moved out of this repository and nothing here will change. Upstream FEX is [FEX-Emu/FEX](https://github.com/FEX-Emu/FEX).
+
 > **About this fork (`jt226ub/FEX`).** This repository's `main` branch is an independent
 > port of the FEX translator core to macOS on Apple silicon. It is not the upstream FEX
 > project, is not affiliated with or endorsed by FEX-Emu, and nothing from it is submitted
